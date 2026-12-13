@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
+import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {execute} from '../hub-workspace.mjs';
@@ -14,7 +15,9 @@ test('runner configure has no project side effects; preflight/run freeze and sta
  const pluginDir=path.join(root,'test-tools/plugins/hub-workspace-demo'),context={pluginDir,dataRoot,project:'default',testId:'HubWorkspaceDemo',params:{}};
  const overlay=path.join(dataRoot,'overlay.json');fs.writeFileSync(overlay,JSON.stringify({config:{id:'candidate'}}));
  const server=http.createServer((req,res)=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify({ok:true,version:'1.2.0',data:{version:'1.2.0'}}));});await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
- const base=['--plugin','hub-workspace-demo','--data-root',dataRoot,'--url',`http://127.0.0.1:${server.address().port}`];
+ const manifestFile=path.join(pluginDir,'plugin.json');
+ const sha=createHash('sha256').update(fs.readFileSync(manifestFile)).digest('hex');
+ const base=['--plugin','hub-workspace-demo','--expected-manifest',manifestFile,sha,'--data-root',dataRoot,'--url',`http://127.0.0.1:${server.address().port}`];
  const configure=await launch([...base,'--lifecycle','configure','--overlay',overlay]);assert.equal(configure.code,0,configure.output);assert.equal(fs.existsSync(path.join(dataRoot,'projects')),false);
  const draft=execute({context,method:'config.create',params:{config_id:'a'},internal:true});execute({context,method:'config.save',params:{...draft,expected_revision:0,expected_sha256:''},internal:true});
  // Force actual inter-process contention, releasing only after the runner has

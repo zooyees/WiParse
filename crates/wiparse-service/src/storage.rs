@@ -1,4 +1,3 @@
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -21,35 +20,33 @@ impl Drop for RootLock {
         let _ = fs::remove_file(&self.path);
     }
 }
-pub fn atomic_json(path: &Path, value: &Value) -> Result<(), String> {
+pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut f = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
-    f.write_all(
-        serde_json::to_string_pretty(value)
-            .map_err(|e| e.to_string())?
-            .as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    drop(f);
-    let bak = path.with_extension("json.bak");
-    if path.exists() {
-        fs::copy(path, &bak).map_err(|e| e.to_string())?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&bak)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
-    }
-    if let Err(e) = replace(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
+    let result = (|| {
+        let mut writer = std::io::BufWriter::new(&mut f);
+        serde_json::to_writer(&mut writer, value).map_err(|e|e.to_string())?;
+        writer.flush().map_err(|e|e.to_string())?;
+        drop(writer);
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        let bak = path.with_extension("json.bak");
+        if path.exists() {
+            fs::copy(path, &bak).map_err(|e| e.to_string())?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&bak)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        replace(&tmp, path).map_err(|e| e.to_string())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
 }
 #[cfg(windows)]
 fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {

@@ -4,6 +4,13 @@
 //! browser/PDF engine, which is out of scope for this egui shell.
 
 mod inline_images;
+mod navigation;
+mod pages;
+mod path_audit;
+mod tree;
+mod details;
+#[cfg(test)] mod hub_tests;
+#[cfg(all(test,windows))] mod capture;
 mod ai_read;
 use inline_images::{local_image, parse_report_md};
 
@@ -46,6 +53,7 @@ pub enum ReportAction {
         overlay: bool,
     },
     GoHub,
+    HubPaths,
     ProjectChanged(String),
 }
 
@@ -309,6 +317,9 @@ fn text_markdown_inline(ui: &mut egui::Ui, text: &str, size: f32, strong: bool, 
 }
 
 pub struct TestReportPanel {
+    paths: path_audit::Audit,
+    pages:pages::Pager,
+    nav: navigation::Navigation,
     pub(crate) ai_state: (bool, bool),
     project_id: String,
     project_source_lease: wiparse_core::ai::source_lease::SourceLease,
@@ -325,7 +336,7 @@ pub struct TestReportPanel {
     preview: Option<PreviewKind>,
     status: String,
     /// Textures for `![alt](path)` relative to the open report file.
-    image_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    image_textures: ImageTextures,
     add_test_open: bool,
     new_project_open: bool,
     index_dirty: bool,
@@ -338,7 +349,15 @@ impl TestReportPanel {
         self.project_source_lease = lease;
     }
     fn commit_project_id(&mut self, id: String) {
-        if self.project_id != id {
+        if self.project_id != id {self.clear_context(id);}
+    }
+    fn clear_context(&mut self,id:String){
+        self.nav.reset();
+        self.new_project_open=false;self.new_project_id.clear();self.add_test_open=false;
+        self.index_dirty=true;
+        self.last_index_at=None;
+        self.projects.clear();
+        {
             let version=uuid::Uuid::new_v4();
             let old=self.project_source_lease.clone().mutate_always(|| {
                 let index=std::mem::replace(&mut self.index,IndexedProject{id:id.clone(),name:String::new(),tests:Vec::new()});
@@ -364,7 +383,6 @@ impl TestReportPanel {
         let old=self.project_source_lease.clone().mutate_always(|| {self.open_revision=self.open_revision.saturating_add(1);self.preview.replace(preview)});
         drop(old);
     }
-    #[cfg(test)]
     fn commit_preview_status(&mut self, preview: PreviewKind, status: String) {
         let old=self.project_source_lease.clone().mutate_always(|| {
             self.open_revision=self.open_revision.saturating_add(1);
@@ -405,6 +423,7 @@ impl TestReportPanel {
     pub fn new(cfg: &AppConfig) -> Self {
         let project_id = sanitize_id(&cfg.apps.project.active_id, "default");
         Self {
+            nav:Default::default(),
             ai_state: (false, false),
             project_id: project_id.clone(),
             project_source_lease: Default::default(),
@@ -417,13 +436,14 @@ impl TestReportPanel {
             },
             index_version: uuid::Uuid::new_v4(),
             selected: None,
-            open_revision: 0,
+            paths:Default::default(),
+            pages:Default::default(),open_revision: 0,
             project_root: None, integrity: None,
             preview_title: String::new(),
             return_report: None,
             preview: None,
             status: String::new(),
-            image_textures: HashMap::new(),
+            image_textures: ImageTextures::new(),
             add_test_open: false,
             new_project_open: false,
             index_dirty: true,
@@ -451,8 +471,13 @@ impl TestReportPanel {
                 "selected".into(),
                 serde_json::json!(self.selected.as_ref().map(|p| p.display().to_string())),
             );
+            obj.insert("coverage".into(),self.pages.coverage(self.selected.as_deref()));
             obj.insert("status".into(), serde_json::json!(self.status));
             obj.insert("integrity".into(),serde_json::json!(self.integrity_status()));
+            let texture_bytes: usize = self.image_textures.values().filter_map(|entry| match entry {
+                ImagePreview::Ready(texture) => Some(texture.byte_size()), _ => None,
+            }).sum();
+            obj.insert("image_texture_bytes".into(), texture_bytes.into());
             obj.insert("file_count".into(), serde_json::json!(self.file_count()));
         }
         tree
@@ -466,12 +491,12 @@ impl TestReportPanel {
             .iter()
             .take(30)
             .map(|test| {
-                let latest = test.results.last();
+                let latest = test.results.first();
                 serde_json::json!({
                     "name": if test.name_zh.is_empty() { test.name.as_str() } else { test.name_zh.as_str() },
                     "id": test.id,
                     "runs": test.results.len(),
-                    "latest_ok": latest.and_then(|result| result.ok),
+                    "latest_outcome":latest.map(IndexedResult::outcome),"latest_ok": latest.and_then(|result| result.ok),
                     "latest_stamp": latest.map(|result| result.stamp.as_str()).unwrap_or(""),
                 })
             })
@@ -489,7 +514,7 @@ impl TestReportPanel {
             "test_count": self.index.tests.len(),
             "tests": tests,
             "open_file": open_file,
-            "open_title": self.preview_title.chars().take(160).collect::<String>(),
+            "coverage":self.pages.coverage(self.selected.as_deref()),"open_title": self.preview_title.chars().take(160).collect::<String>(),
             "open_excerpt": self.preview.as_ref().map(preview_excerpt).unwrap_or_default(),
         })
     }
@@ -525,12 +550,9 @@ impl TestReportPanel {
         if self.status.is_empty() {
             self.commit_status(tr(lang, "report.status_ready"));
         }
-        if hub_project != self.project_id && wiparse_core::project::is_valid_id(hub_project) {
-            self.commit_project_id(hub_project.to_owned());
-            self.index_dirty = true;
-        }
-        self.maybe_rebuild(data_root, plugins, running_id.is_some(), hub_epoch);
-
+        self.sync_context(data_root,hub_project);
+        self.refresh_background(ui.ctx(),data_root,plugins,running_id.is_some(),hub_epoch);
+        self.paths.show(ui.ctx(),lang,self.index_version);
         let avail = ui.available_size();
         let (full, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
         if !full.is_positive() {
@@ -570,6 +592,7 @@ impl TestReportPanel {
     }
 
     fn rebuild_index(&mut self, data_root: &Path, plugins: &[PluginMeta]) {
+        self.sync_context(data_root,&self.project_id.clone());
         let doc = ensure_project(data_root, &self.project_id, None);
         self.commit_project_id(doc.id.clone());
         self.refresh_project_list(data_root);
@@ -607,31 +630,7 @@ impl TestReportPanel {
         }
     }
 
-    fn maybe_rebuild(
-        &mut self,
-        data_root: &Path,
-        plugins: &[PluginMeta],
-        running: bool,
-        hub_epoch: u64,
-    ) {
-        if hub_epoch != self.seen_hub_epoch {
-            self.seen_hub_epoch = hub_epoch;
-            self.index_dirty = true;
-        }
-        let interval = if running {
-            Duration::from_millis(800)
-        } else {
-            Duration::from_millis(2500)
-        };
-        let stale = self
-            .last_index_at
-            .map(|t| t.elapsed() >= interval)
-            .unwrap_or(true);
-        if self.index_dirty || stale {
-            self.rebuild_index(data_root, plugins);
-        }
-    }
-
+    pub(crate) fn set_project_locked(&mut self,locked:bool){self.nav.locked=locked;}
     fn persist_project(&self) {
         if let Ok(mut cfg) = wiparse_core::config::load_config() {
             cfg.apps.project.active_id = self.project_id.clone();
@@ -693,6 +692,8 @@ impl TestReportPanel {
         lang: Lang,
         action: &mut ReportAction,
     ) {
+        self.nav.item=None;
+        if !self.allowed(&path){self.fail_open("REPORT.MISSING_OR_UNSAFE",lang);return;}
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -704,7 +705,7 @@ impl TestReportPanel {
         }
         let view = open_view_for_file(view, view, name);
         if is_markdown(&path) { self.open_report(path, lang); return; }
-        if view == ArtifactView::Log || is_text_file(&path) { self.open_text(path, lang); return; }
+        if is_text_file(&path) && view!=ArtifactView::Wave { self.open_text(path, lang); return; }
         let project=self.project_id.clone();let revision=self.open_revision;
         let title=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||path.display().to_string());
         if view == ArtifactView::Wave || is_wave_file(&path) {
@@ -719,17 +720,8 @@ impl TestReportPanel {
             if self.commit_prepared_open(&project,revision,path,title,PreviewKind::Image,status,None) { self.image_textures.clear(); }
             return;
         }
-        if view == ArtifactView::External {
-            let opened=open_path_external(&path);
-            let status=if opened {format!("{} · {}",tr(lang, "report.open_external"),title)} else {tr(lang, "report.status_open_err")};
-            let preview=PreviewKind::EmptyHint(status.clone());
-            self.commit_prepared_open(&project,revision,path,title,preview,status,None);
-            return;
-        }
-        let status=tr(lang,"report.open_external");
-        if self.commit_prepared_open(&project,revision,path.clone(),title,PreviewKind::EmptyHint(status.clone()),status,None) {
-            *action = ReportAction::Open { path, view, overlay };
-        }
+        let status=if lang==Lang::Zh{"此格式不支持内嵌预览。可通过路径菜单定位文件。"}else{"No embedded preview. Locate this file from Paths."}.to_owned();
+        self.commit_prepared_open(&project,revision,path,title,PreviewKind::EmptyHint(status.clone()),status,None);
     }
 
     pub fn remove_hub_test(
@@ -756,18 +748,19 @@ impl TestReportPanel {
         if !path.is_file() {
             return Err("not a file".into());
         }
-        let view = view
-            .map(ArtifactView::parse)
-            .unwrap_or_else(|| ArtifactView::from_filename(&path.display().to_string()));
+        let hint=view.map(ArtifactView::parse).unwrap_or_else(||ArtifactView::from_filename(&path.display().to_string()));
+        let view=open_view_for_file(hint,hint,&path.display().to_string());
         Ok((path.to_path_buf(), view))
     }
 
     pub fn open_markdown(&mut self, path: PathBuf, lang: Lang) {
         self.return_report = None;
+        self.bind_manual(&path);
         self.open_report(path, lang);
     }
 
     pub fn open_in_pane(&mut self, path: PathBuf, view: ArtifactView, overlay: bool, lang: Lang) {
+        self.bind_manual(&path);
         let mut action = ReportAction::None;
         self.apply_open(path, view, overlay, lang, &mut action);
         let _ = action;
@@ -782,7 +775,6 @@ impl TestReportPanel {
         plugins: &[PluginMeta],
         running_id: Option<&str>,
     ) -> ReportAction {
-        self.refresh_project_list(data_root);
         let mut action = ReportAction::None;
         let card_w = ui.available_width();
         let inner_w = (card_w - f32::from(CARD_MARGIN_X) * 2.0).max(80.0);
@@ -801,7 +793,7 @@ impl TestReportPanel {
                 let cap = tr(lang, "report.project");
                 ui.horizontal(|ui|{
                     ui.label(RichText::new(&cap).size(ui_theme::FONT_TITLE).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui_theme::secondary_btn_sized(ui,tokens,"⟳",egui::vec2(28.,28.)).on_hover_text(tr(lang,"btn.refresh_browser")).clicked(){self.index_dirty=true;self.rebuild_index(data_root,plugins);}});
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui_theme::secondary_btn_sized(ui,tokens,"⟳",egui::vec2(28.,28.)).on_hover_text(tr(lang,"btn.refresh_browser")).clicked(){self.index_dirty=true;}});
                 });
                 let (combo_rect,_)=ui.allocate_exact_size(egui::vec2(ctrl_w,ui_theme::CTRL_H),egui::Sense::hover());
                 let current_label = self
@@ -818,19 +810,20 @@ impl TestReportPanel {
                     .unwrap_or_else(|| self.project_id.clone());
                 let mut picked = self.project_id.clone();
                 let mut open_new_project = false;
-                let projects = self.projects.clone();
+                let projects = &self.projects;
                 crate::theme::scope_in_allocated_rect(ui,
                     egui::UiBuilder::new()
                         .max_rect(combo_rect)
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
                         ui.spacing_mut().interact_size.y = ui_theme::CTRL_H;
-                        egui::ComboBox::from_id_salt("report_project")
+                        if self.nav.locked {ui.disable();}
+                        egui::ComboBox::from_id_salt("report_project").truncate()
                             .selected_text(&current_label)
                             .width(combo_rect.width().max(1.0))
                             .height(280.0)
                             .show_ui(ui, |ui| {
-                                for p in &projects {
+                                for p in projects {
                                     let label = if p.name != p.id {
                                         format!("{}  ({})", p.name, p.id)
                                     } else {
@@ -852,13 +845,10 @@ impl TestReportPanel {
                     self.new_project_open = true;
                 }
                 if picked != self.project_id {
-                    self.commit_project_id(picked);
-                    self.persist_project();
-                    self.rebuild_index(data_root, plugins);
-                    action = ReportAction::ProjectChanged(self.project_id.clone());
+                    action = ReportAction::ProjectChanged(picked);
                 }
 
-                if self.new_project_open {
+                if self.new_project_open && !self.nav.locked {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let edit_w = ctrl_w;
@@ -879,12 +869,10 @@ impl TestReportPanel {
                             let raw = self.new_project_id.trim().to_owned();
                             if wiparse_core::project::is_valid_id(&raw) {
                                 let doc = ensure_project(data_root, &raw, Some(&raw));
-                                self.commit_project_id(doc.id);
+
                                 self.new_project_id.clear();
                                 self.new_project_open = false;
-                                self.persist_project();
-                                self.rebuild_index(data_root, plugins);
-                                action = ReportAction::ProjectChanged(self.project_id.clone());
+                                action = ReportAction::ProjectChanged(doc.id);
                             } else {
                                 self.commit_status(tr(lang, "report.project_id_invalid").to_string());
                             }
@@ -916,6 +904,7 @@ impl TestReportPanel {
 
                 if self.add_test_open {
                     let mut added: Option<wiparse_core::project::ProjectTestRef> = None;
+                    egui::ScrollArea::vertical().id_salt("report.add").max_height((ui.available_height()*0.36).clamp(55.,215.)).show(ui,|ui|{
                     for p in plugins {
                         let entry = test_ref_from_report(&p.id, p.report_slug());
                         if self.index.tests.iter().any(|t| t.id == entry.id) {
@@ -952,221 +941,19 @@ impl TestReportPanel {
                                 .color(tokens.text_muted),
                         );
                     }
+                    });
                     if let Some(entry) = added {
                         let shown = entry.display_name().to_owned();
                         if add_test_entry(data_root, &self.project_id, entry).is_ok() {
                             self.add_test_open = false;
-                            self.rebuild_index(data_root, plugins);
+                            self.index_dirty=true;
                             self.commit_status(format!("{} · {shown}", tr(lang, "report.add_test")));
                         }
                     }
                 }
 
                 ui.add_space(2.);ui.separator();
-                ui.label(RichText::new(if lang==Lang::Zh{"测试记录"}else{"Test records"}).strong());
-                let results_n: usize = self.index.tests.iter().map(|t| t.results.len()).sum();
-                ui.label(
-                    RichText::new(format!(
-                        "{} {} · {} {}",
-                        self.index.tests.len(),
-                        tr(lang, "report.test_count"),
-                        results_n,
-                        tr(lang, "report.result_count"),
-                    ))
-                    .size(ui_theme::FONT_CAPTION)
-                    .color(tokens.text_muted),
-                );
-
-                if self.index.tests.is_empty() {
-                    ui.label(
-                        RichText::new(if lang==Lang::Zh{"尚无测试记录。添加测试项目，或先运行集成测试。"}else{"No records yet. Add a test or run it in Testing Hub."})
-                            .size(ui_theme::FONT_CAPTION)
-                            .color(tokens.text_muted),
-                    );
-                    if ui_theme::secondary_btn_sized(
-                        ui,
-                        tokens,
-                        tr(lang, "report.go_hub"),
-                        egui::vec2(ctrl_w, ui_theme::CTRL_H),
-                    )
-                    .clicked()
-                    {
-                        action = ReportAction::GoHub;
-                    }
-                } else {
-                    ui.add_space(4.0);
-                    ui.painter().hline(
-                        ui.max_rect().x_range(),
-                        ui.cursor().top(),
-                        Stroke::new(1.0_f32, tokens.divider),
-                    );
-                    ui.add_space(6.0);
-                    let list_h = ui.available_height().max(72.0);
-                    let mut open_file: Option<(PathBuf, ArtifactView, bool)> = None;
-                    let mut remove_id: Option<String> = None;
-                    let selected = self.selected.as_ref().filter(|p| is_markdown(p)).cloned()
-                        .or_else(|| self.return_report.clone());
-                    let tests = self.index.tests.clone();
-                    ui.spacing_mut().scroll.floating = false;
-                    egui::ScrollArea::vertical()
-                        .id_salt("report_project_tests")
-                        .max_height(list_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for (ti, test) in tests.iter().enumerate() {
-                                if ti > 0 {
-                                    ui.add_space(6.0);
-                                }
-                                let title = test_display_name(test, plugins, lang);
-                                let running = running_id == Some(test.id.as_str())
-                                    || running_id == Some(test.plugin_id.as_str());
-                                let trail = if running {
-                                    Some(TreeTrail::Status {
-                                        text: tr(lang, "report.running"),
-                                        color: tokens.accent,
-                                    })
-                                } else if !test.installed {
-                                    Some(TreeTrail::Status {
-                                        text: tr(lang, "report.missing_plugin"),
-                                        color: tokens.text_muted,
-                                    })
-                                } else {
-                                    None
-                                };
-                                let color = if test.installed {
-                                    tokens.text_primary
-                                } else {
-                                    tokens.text_muted
-                                };
-                                let (open, header_resp) = tree_branch_row(
-                                    ui,
-                                    tokens,
-                                    ("report-test", test.id.as_str()),
-                                    0,
-                                    &title,
-                                    color,
-                                    true,
-                                    true,
-                                    ti == 0 || running,
-                                    false,
-                                    trail.as_ref(),
-                                );
-                                header_resp.context_menu(|ui| {
-                                    if ui.button(tr(lang, "report.remove_test")).clicked() {
-                                        remove_id = Some(test.id.clone());
-                                        ui.close_menu();
-                                    }
-                                });
-                                if header_resp.double_clicked() {
-                                    if let Some(f) = test.latest_report() {
-                                        open_file = Some((f.path.clone(), ArtifactView::Report, false));
-                                    }
-                                }
-                                if !open {
-                                    continue;
-                                }
-                                if !test.installed {
-                                    tree_hint_row(
-                                        ui,
-                                        tokens,
-                                        1,
-                                        &tr(lang, "report.test_missing"),
-                                    );
-                                }
-                                if test.results.is_empty() {
-                                    tree_hint_row(
-                                        ui,
-                                        tokens,
-                                        1,
-                                        &tr(lang, "report.test_no_runs"),
-                                    );
-                                    continue;
-                                }
-                                let stamps: Vec<&str> =
-                                    test.results.iter().map(|r| r.stamp.as_str()).collect();
-                                let titles = run_row_titles(&stamps);
-                                for (ri, result) in test.results.iter().enumerate() {
-                                    let rtitle = titles.get(ri).map(String::as_str).unwrap_or("");
-                                    let trail = result.ok.map(|ok| {
-                                        TreeTrail::Dot(if ok {
-                                            tokens.success
-                                        } else {
-                                            tokens.stop_bg
-                                        })
-                                    });
-                                    let reports = report_files(result);
-                                    let run_selected = selected.as_ref().is_some_and(|p| {
-                                        reports.iter().any(|f| same_path(p, &f.path))
-                                    });
-                                    let (ropen, rresp) = tree_branch_row(
-                                        ui,
-                                        tokens,
-                                        ("report-result", test.id.as_str(), result.stamp.as_str()),
-                                        1,
-                                        rtitle,
-                                        tokens.text_primary,
-                                        false,
-                                        true,
-                                        ri == 0,
-                                        run_selected,
-                                        trail.as_ref(),
-                                    );
-                                    if rresp.clicked() && !tree_chevron_clicked(&rresp, 1) {
-                                        if let Some(f) = result.latest_report() {
-                                            open_file = Some((f.path.clone(), ArtifactView::Report, false));
-                                        } else {
-                                            let title=wiparse_core::project::format_run_stamp(&result.stamp);
-                                            let hint = if lang == Lang::Zh {
-                                                "此批次尚未生成 MD 报告。波形、图片和日志在报告生成后通过正文链接查看。"
-                                            } else {
-                                                "No Markdown report for this run yet. Evidence is opened through links in the generated report."
-                                            };
-                                            self.commit_empty_run(title,hint.into());
-                                        }
-                                    }
-                                    if let Some(target) = result.latest_report() {
-                                        let path = target.path.clone();
-                                        rresp.context_menu(|ui| {
-                                            if ui.button(tr(lang, "report.open_external")).clicked()
-                                            {
-                                                let _ = open_path_external(&path);
-                                                ui.close_menu();
-                                            }
-                                            if ui.button(tr(lang, "report.reveal")).clicked() {
-                                                reveal_in_folder(&path);
-                                                ui.close_menu();
-                                            }
-                                        });
-                                    }
-                                    if ropen {
-                                        paint_report_files(
-                                            ui,
-                                            lang,
-                                            tokens,
-                                            result,
-                                            &selected,
-                                            &mut open_file,
-                                            &test.id,
-                                            &result.stamp,
-                                            2,
-                                        );
-                                    }
-                                }
-                            }
-                            ui.add_space(8.0);
-                        });
-                    if let Some(id) = remove_id {
-                        if self.remove_hub_test(data_root, plugins, &id).is_ok() {
-                            self.commit_status(format!("{} · {id}", tr(lang, "report.remove_test")));
-                        }
-                    }
-                    if let Some((path, view, overlay)) = open_file {
-                        self.return_report = None;
-                        self.apply_open(path, view, overlay, lang, &mut action);
-                    }
-                }
+                self.record_tree(ui,lang,tokens,data_root,plugins,running_id,&mut action);
                 let rest = ui.available_height();
                 if rest > 1.0 {
                     ui.allocate_exact_size(egui::vec2(inner_w, rest), egui::Sense::hover());
@@ -1182,6 +969,7 @@ impl TestReportPanel {
         tokens: &Tokens,
         mut waveform: Option<&mut WaveformAnalysisPanel>,
     ) -> ReportAction {
+        self.poll_page(ui.ctx());
         let mut action = ReportAction::None;
         Frame::NONE
             .fill(tokens.surface_bg)
@@ -1191,93 +979,12 @@ impl TestReportPanel {
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 if let Some(status)=self.integrity_status(){ui.small(status);if self.integrity.as_ref().is_some_and(|(_,v)|v.get().is_none()){ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));}}
-                let title = if self.preview_title.is_empty() {
-                    tr(lang, "report.viewer_title")
-                } else {
-                    self.preview_title.clone()
-                };
-                let row_w = ui.available_width().max(1.0);
-                let button_w = if self.return_report.is_some() {
-                    224.0
-                } else if self.selected.is_some() {
-                    120.0
-                } else {
-                    0.0
-                };
-                let gap = if button_w > 0.0 { 8.0 } else { 0.0 };
-                let (row, _) = ui
-                    .allocate_exact_size(egui::vec2(row_w, ui_theme::CTRL_H), egui::Sense::hover());
-                let button_rect = egui::Rect::from_min_max(
-                    egui::pos2((row.right() - button_w).max(row.left()), row.top()),
-                    row.max,
-                );
-                let title_rect = egui::Rect::from_min_max(
-                    row.min,
-                    egui::pos2((button_rect.left() - gap).max(row.left()), row.bottom()),
-                );
-                crate::theme::scope_in_allocated_rect(
-                    ui,
-                    egui::UiBuilder::new()
-                        .max_rect(title_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    |ui| {
-                        ui.set_clip_rect(title_rect.intersect(ui.clip_rect()));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(title)
-                                    .size(ui_theme::FONT_TITLE)
-                                    .strong()
-                                    .color(tokens.text_primary),
-                            )
-                            .truncate()
-                            .selectable(false),
-                        );
-                    },
-                );
-                let mut back = false;
-                if button_w > 0.0 {
-                    let mut open_external = false;
-                    crate::theme::scope_in_allocated_rect(
-                        ui,
-                        egui::UiBuilder::new()
-                            .max_rect(button_rect)
-                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                        |ui| {
-                            open_external = ui_theme::secondary_btn_sized(
-                                ui,
-                                tokens,
-                                tr(lang, "report.open_external"),
-                                egui::vec2(120.0, ui_theme::CTRL_H),
-                            )
-                            .clicked();
-                            if self.return_report.is_some() {
-                                back = ui_theme::secondary_btn_sized(
-                                    ui,
-                                    tokens,
-                                    if lang == Lang::Zh {
-                                        "返回报告"
-                                    } else {
-                                        "Back"
-                                    },
-                                    egui::vec2(96.0, ui_theme::CTRL_H),
-                                )
-                                .clicked();
-                            }
-                        },
-                    );
-                    if open_external {
-                        self.open_external(lang);
-                    }
-                }
-                ui.add_space(6.0);
-                ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    ui.cursor().top(),
-                    Stroke::new(1.0_f32, tokens.divider),
-                );
-                ui.add_space(8.0);
-
-                let content_h = ui.available_height().max(40.0);
+                let back=self.header(ui,lang,tokens,&mut action);
+                self.page_controls(ui,lang);
+                ui.separator();
+                let space=ui.available_height().max(1.);
+                let drawer=if self.active_result().is_none(){0.}else if self.nav.drawer{(space*0.42).min(246.)}else{42.};
+                let content_h=(space-drawer-6.).max(1.);
                 let mut open_ext = false;
                 let mut md_open: Option<(PathBuf, ArtifactView, bool)> = None;
                 let preview = self.preview.clone();
@@ -1287,6 +994,9 @@ impl TestReportPanel {
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()));
                 let selected_path = self.selected.clone();
                 let ctrl_hint = tr(lang, "report.ctrl_open");
+                let (content,_) = ui.allocate_exact_size(egui::vec2(ui.available_width(),content_h),egui::Sense::hover());
+                panel_in_rect(ui,content,|ui|{
+                ui.set_clip_rect(ui.clip_rect().intersect(content));
                 if matches!(preview, Some(PreviewKind::Wave)) {
                     ui.set_min_height(content_h);
                     if let Some(wave) = waveform.as_mut() {
@@ -1311,15 +1021,21 @@ impl TestReportPanel {
                                 None => {
                                     ui.centered_and_justified(|ui| {
                                         ui.label(
-                                            RichText::new(tr(lang, "report.viewer_empty"))
+                                            RichText::new(if !self.status.is_empty() && self.preview.is_none() && !self.preview_title.is_empty() {
+                                                self.status.clone()
+                                            } else if self.nav.scanning() && self.index.tests.is_empty(){if lang==Lang::Zh{"正在读取项目记录…"}else{"Reading project records…"}.into()} else if self.index.tests.iter().all(|test| test.results.is_empty()) {
+                                                if lang == Lang::Zh { "暂无测试报告" } else { "No test reports yet" }.into()
+                                            } else { tr(lang, "report.viewer_empty") })
                                                 .size(ui_theme::FONT_BODY)
                                                 .color(tokens.text_muted),
                                         );
                                     });
                                 }
                                 Some(PreviewKind::Markdown(doc)) => {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("report_md_view")
+                                    let scroll=egui::ScrollArea::vertical();
+                                    #[cfg(test)]
+                                    let scroll=if let Some(offset)=ui.ctx().data_mut(|d|d.remove_temp::<f32>(egui::Id::new("report.capture.offset"))){scroll.vertical_scroll_offset(offset)}else{scroll};
+                                    scroll.id_salt(("report_md_view",&selected_path))
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             ui.set_min_width(
@@ -1338,7 +1054,7 @@ impl TestReportPanel {
                                 }
                                 Some(PreviewKind::Text(body)) => {
                                     egui::ScrollArea::both()
-                                        .id_salt("report_text_view")
+                                        .id_salt(("report_text_view",&selected_path))
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             ui.set_min_width(
@@ -1371,7 +1087,7 @@ impl TestReportPanel {
                                                 .color(tokens.text_muted),
                                         );
                                         ui.add_space(10.0);
-                                        if ui_theme::primary_btn_sized(
+                                        if selected_path.as_deref().is_some_and(external_document) && ui_theme::primary_btn_sized(
                                             ui,
                                             tokens,
                                             tr(lang, "report.open_external"),
@@ -1386,27 +1102,47 @@ impl TestReportPanel {
                             }
                         });
                 }
+                });
+                self.evidence(ui,lang,tokens,&mut md_open);
                 if open_ext {
                     self.open_external(lang);
                 }
                 if back {
                     if let Some(path) = self.return_report.take() {
                         self.open_report(path, lang);
+                    }else if let Some((test,stamp))=self.nav.active.clone(){
+                        self.select_run(test,stamp,None,lang);
                     }
                 } else if let Some((path, view, overlay)) = md_open {
-                    if self.selected.as_ref().is_some_and(|p| is_markdown(p)) {
+                    if is_markdown(&path){self.return_report=None;self.nav.back_to_run=false;}
+                    else if self.selected.as_ref().is_some_and(|p| is_markdown(p)) {
                         self.return_report = self.selected.clone();
-                    }
+                    }else if self.nav.active.is_some()&&self.return_report.is_none(){self.nav.back_to_run=true;}
+                    self.nav.drawer=false;
                     self.apply_open(path, view, overlay, lang, &mut action);
                 }
             });
         action
     }
 
+    fn bind_result_text(&mut self,path:&Path,raw:&str){
+        if path.ends_with("result.json")&&!self.nav.historic{
+            if let (Some((test,_)),Some(r),Ok(v))=(&self.nav.active,self.active_result(),serde_json::from_str::<serde_json::Value>(raw)){
+                self.nav.item=navigation::Item::read(&v,&r.info.run_id,test,&self.project_id);
+            }
+        }
+    }
     fn open_text(&mut self, path: PathBuf, lang: Lang) {
         let project=self.project_id.clone();let revision=self.open_revision;
         let title=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||path.display().to_string());
-        let (preview,status)=match read_text_capped(&path) {
+        if self.start_large(&path,&title,false){return}
+        let (preview,status)=match read_text_capped(&path).map(|raw| {
+            self.bind_result_text(&path,&raw);
+            if file_ext_path(&path)=="json" && raw.len()<=128*1024 {
+                if let Some(pretty)=serde_json::from_str::<serde_json::Value>(&raw).ok().and_then(|v|serde_json::to_string_pretty(&v).ok()).filter(|s|s.len()<=MAX_PREVIEW_CHARS){return pretty;}
+            }
+            raw
+        }) {
             Ok(text) => {
                 (PreviewKind::Text(std::sync::Arc::new(text)),format!("{} · {}",tr(lang, "report.status_loaded"),title))
             }
@@ -1421,6 +1157,8 @@ impl TestReportPanel {
         self.integrity.as_ref().filter(|(p,_)|self.selected.as_ref()==Some(p)).map(|(_,v)|v.get().map(String::as_str).unwrap_or("正在核验报告及附件…"))
     }
     fn open_report(&mut self, path: PathBuf, lang: Lang) {
+        self.nav.item=None;
+        if !self.allowed(&path){self.fail_open("REPORT.MISSING_OR_UNSAFE",lang);return;}
         let project=self.project_id.clone();let revision=self.open_revision;
         let title=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||path.display().to_string());
         let mut integrity=None;
@@ -1438,6 +1176,7 @@ impl TestReportPanel {
                 }
             }
         }
+        if is_markdown(&path)&&self.start_large(&path,&title,true){self.integrity=integrity;return}
         let (preview,status)=if !is_markdown(&path) {
             (PreviewKind::EmptyHint(tr(lang, "report.status_not_md")),tr(lang, "report.status_not_md"))
         } else { match read_text_capped(&path) {
@@ -1457,6 +1196,7 @@ impl TestReportPanel {
             return;
         };
         let project=self.project_id.clone();let revision=self.open_revision;
+        if !self.allowed(&path){self.fail_open("REPORT.MISSING_OR_UNSAFE",lang);return;}
         let status=if open_path_external(&path) {format!("{} · {}", tr(lang, "report.open_external"), path.display())} else {tr(lang, "report.status_open_err")};
         self.project_source_lease.clone().mutate_always(|| {
             if self.project_id==project && self.open_revision==revision && self.selected.as_ref()==Some(&path) && revision!=u64::MAX {
@@ -1470,110 +1210,6 @@ fn panel_in_rect(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui
     crate::theme::in_allocated_rect(ui, rect, egui::Layout::top_down(egui::Align::Min), add);
 }
 
-/// Only Markdown reports are navigable here. Waves/images/logs remain linked
-/// evidence inside the report, never sibling rows in the report browser.
-fn report_files(result: &IndexedResult) -> Vec<&IndexedFile> {
-    result.markdown_reports()
-}
-
-fn paint_report_files(
-    ui: &mut egui::Ui,
-    lang: Lang,
-    tokens: &Tokens,
-    result: &IndexedResult,
-    selected: &Option<PathBuf>,
-    open_file: &mut Option<(PathBuf, ArtifactView, bool)>,
-    name_prefix: &str,
-    stamp: &str,
-    depth: u8,
-) {
-    let reports = report_files(result);
-    if reports.is_empty() {
-        tree_hint_row(
-            ui,
-            tokens,
-            depth,
-            if lang == Lang::Zh {
-                "尚无 MD 报告"
-            } else {
-                "No Markdown report"
-            },
-        );
-        return;
-    }
-    let labels: Vec<_> = reports
-        .iter()
-        .map(|f| {
-            let label = short_artifact_label(&f.name, name_prefix, stamp);
-            if let Some(suffix) = label.strip_prefix("summary") {
-                let suffix = suffix.strip_suffix(".md").unwrap_or(suffix);
-                format!(
-                    "{}{suffix}",
-                    if lang == Lang::Zh {
-                        "总报告"
-                    } else {
-                        "Summary"
-                    }
-                )
-            } else {
-                label
-            }
-        })
-        .collect();
-    let titles = numbered_labels(&labels);
-    for (file, title) in reports.into_iter().zip(titles) {
-        paint_file_row(
-            ui,
-            lang,
-            tokens,
-            depth,
-            &title,
-            file,
-            ArtifactView::Report,
-            selected,
-            open_file,
-        );
-    }
-}
-
-fn paint_file_row(
-    ui: &mut egui::Ui,
-    lang: Lang,
-    tokens: &Tokens,
-    depth: u8,
-    title: &str,
-    file: &IndexedFile,
-    group_view: ArtifactView,
-    selected: &Option<PathBuf>,
-    open_file: &mut Option<(PathBuf, ArtifactView, bool)>,
-) {
-    let is_sel = selected.as_ref().is_some_and(|p| same_path(p, &file.path));
-    let row = tree_file_row(ui, tokens, depth, title, is_sel);
-    let view = open_view_for_file(file.view, group_view, &file.name);
-    if row.clicked() {
-        let overlay = row.ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-        *open_file = Some((file.path.clone(), view, overlay));
-    }
-    row.context_menu(|ui| {
-        if ui.button(tr(lang, "report.open_external")).clicked() {
-            let _ = open_path_external(&file.path);
-            ui.close_menu();
-        }
-        if ui.button(tr(lang, "report.reveal")).clicked() {
-            reveal_in_folder(&file.path);
-            ui.close_menu();
-        }
-    });
-    row.on_hover_text(format!(
-        "{}\n{}  {}",
-        file.path.display(),
-        format_size(file.size),
-        format_mtime(file.mtime)
-    ));
-}
-
-/// Drop `{prefix}_` and `{YYYYMMDD}_HHMMSS` so `lot_timeout_20260915_143738.isf`
-/// becomes `timeout  14:37:38`.
 fn short_artifact_label(name: &str, prefix: &str, stamp: &str) -> String {
     let ext = file_ext(name);
     let stem = Path::new(name)
@@ -1586,7 +1222,12 @@ fn short_artifact_label(name: &str, prefix: &str, stamp: &str) -> String {
             body = rest.trim_start_matches('_').to_owned();
         }
     }
-    if stamp.len() == 15 && stamp.as_bytes().get(8) == Some(&b'_') {
+    if !stamp.is_empty() && (body==stamp || body.starts_with(&format!("{stamp}_"))){
+        let suffix=body[stamp.len()..].trim_start_matches('_');
+        if suffix.is_empty(){return "summary".into();}
+        return suffix.into();
+    }
+    if wiparse_core::project::is_run_stamp(stamp) {
         let date = &stamp[..8];
         let token = format!("_{date}_");
         if let Some(idx) = body.find(&token) {
@@ -1616,8 +1257,9 @@ fn short_artifact_label(name: &str, prefix: &str, stamp: &str) -> String {
 }
 
 fn format_result_stamp(stamp: &str) -> String {
-    let full = wiparse_core::project::format_run_stamp(stamp);
-    if full.len() >= 16 && full.as_bytes().get(4) == Some(&b'-') {
+    let prefix=stamp.get(..15).filter(|s|wiparse_core::project::is_run_stamp(s)).unwrap_or(stamp);
+    let full = wiparse_core::project::format_run_stamp(prefix);
+    if full.is_ascii() && full.len() >= 16 && full.as_bytes().get(4) == Some(&b'-') {
         // "YYYY-MM-DD HH:MM:SS" → "MM-DD HH:MM"
         let md = &full[5..10];
         let hm = if full.len() >= 16 { &full[11..16] } else { "" };
@@ -1632,8 +1274,9 @@ fn format_result_stamp(stamp: &str) -> String {
 }
 
 fn format_result_stamp_secs(stamp: &str) -> String {
-    let full = wiparse_core::project::format_run_stamp(stamp);
-    if full.len() >= 19 && full.as_bytes().get(4) == Some(&b'-') {
+    let prefix=stamp.get(..15).filter(|s|wiparse_core::project::is_run_stamp(s)).unwrap_or(stamp);
+    let full = wiparse_core::project::format_run_stamp(prefix);
+    if full.is_ascii() && full.len() >= 19 && full.as_bytes().get(4) == Some(&b'-') {
         format!("{}  {}", &full[5..10], &full[11..19])
     } else {
         format_result_stamp(stamp)
@@ -1725,7 +1368,6 @@ fn test_display_name(
 
 enum TreeTrail {
     Status { text: String, color: Color32 },
-    Dot(Color32),
 }
 
 fn tree_x(depth: u8) -> f32 {
@@ -1745,22 +1387,10 @@ fn tree_branch_row(
     selected: bool,
     trail: Option<&TreeTrail>,
 ) -> (bool, egui::Response) {
-    let eid = ui.make_persistent_id(id);
-    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-        ui.ctx(),
-        eid,
-        default_open,
-    );
-    let (rect, resp) = allocate_tree_row(ui);
-    paint_tree_bg(ui, tokens, rect, resp.hovered(), selected);
-    if expandable && resp.clicked() {
-        if strong || tree_chevron_clicked(&resp, depth) {
-            state.toggle(ui);
-        } else {
-            state.set_open(true);
-        }
-    }
-    let open = expandable && state.is_open();
+    let _=id;
+    let (rect,resp)=allocate_tree_row(ui);
+    paint_tree_bg(ui,tokens,rect,resp.hovered(),selected);
+    let open=expandable&&default_open;
     let x = rect.min.x + tree_x(depth);
     let y = rect.center().y;
     let title_x = if expandable {
@@ -1794,7 +1424,6 @@ fn tree_branch_row(
         ui_theme::FONT_BODY
     });
     paint_elided(ui, egui::pos2(title_x, y), title, font, color, max_w);
-    state.store(ui.ctx());
     (open, resp)
 }
 
@@ -1913,11 +1542,6 @@ fn paint_tree_trail(
             );
             w + 16.0
         }
-        TreeTrail::Dot(color) => {
-            ui.painter()
-                .circle_filled(egui::pos2(rect.max.x - 12.0, y), 3.5, *color);
-            22.0
-        }
     }
 }
 
@@ -1974,12 +1598,6 @@ fn format_mtime(mtime: Option<SystemTime>) -> String {
     dt.format("%m-%d %H:%M").to_string()
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    let na = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
-    let nb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
-    na == nb
-}
-
 fn is_markdown(path: &Path) -> bool {
     matches!(file_ext_path(path).as_str(), "md" | "markdown")
 }
@@ -1995,6 +1613,9 @@ fn is_text_file(path: &Path) -> bool {
     )
 }
 
+fn external_document(path:&Path)->bool{
+    is_markdown(path)||is_image_file(path)||is_text_file(path)||is_wave_file(path)||file_ext_path(path)=="pdf"
+}
 fn is_image_file(path: &Path) -> bool {
     matches!(
         file_ext_path(path).as_str(),
@@ -2019,7 +1640,7 @@ fn file_ext(name: &str) -> String {
 
 /// Per-file open target. PNG/PDF/HTML never jump to wave/log; `.txt` follows the group.
 fn open_view_for_file(
-    file_view: ArtifactView,
+    _file_view: ArtifactView,
     group_view: ArtifactView,
     name: &str,
 ) -> ArtifactView {
@@ -2030,8 +1651,9 @@ fn open_view_for_file(
         }
         "isf" | "wfm" | "csv" => ArtifactView::Wave,
         "log" | "json" | "jsonl" => ArtifactView::Log,
-        "txt" => group_view,
-        _ => file_view,
+        "txt" if group_view==ArtifactView::Wave => ArtifactView::Wave,
+        "txt" => ArtifactView::Log,
+        _ => ArtifactView::External,
     }
 }
 
@@ -2058,26 +1680,8 @@ fn reveal_in_folder(path: &Path) {
     }
 }
 
-fn read_text_capped(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    file.take((MAX_PREVIEW_CHARS + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let slice = if bytes.len() > MAX_PREVIEW_CHARS {
-        &bytes[..MAX_PREVIEW_CHARS]
-    } else {
-        &bytes
-    };
-    let mut text = String::from_utf8_lossy(slice).into_owned();
-    if let Some(stripped) = text.strip_prefix('\u{feff}') {
-        text = stripped.to_owned();
-    }
-    if bytes.len() > MAX_PREVIEW_CHARS {
-        text.push_str("\n\n...");
-    }
-    Ok(text)
+fn read_text_capped(path:&Path)->Result<String,String>{
+    pages::read(path,0,None).map(|v|v.0)
 }
 
 #[cfg(target_os = "windows")]
@@ -2301,7 +1905,7 @@ fn paint_md_doc(
     doc: &MdDoc,
     tokens: &Tokens,
     base_dir: Option<&Path>,
-    textures: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    textures: &mut ImageTextures,
     open: &mut Option<(PathBuf, ArtifactView, bool)>,
     ctrl_hint: &str,
 ) {
@@ -2691,6 +2295,10 @@ fn try_follow_md_ref(
     open: &mut Option<(PathBuf, ArtifactView, bool)>,
     hint: &str,
 ) {
+    #[cfg(test)]
+    if path.ends_with("result.json") && resp.interact_rect.contains(resp.rect.center()){
+        resp.ctx.data_mut(|d|d.insert_temp(egui::Id::new("report.link.rect"),(resp.rect,path.to_path_buf())));
+    }
     resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.clone().on_hover_text(hint);
     if !resp.clicked() {
@@ -2743,6 +2351,13 @@ fn resolve_md_asset(base_dir: Option<&Path>, src: &str) -> Option<PathBuf> {
             return None;
         }
     }
+    if let Some(base)=base_dir{
+        let jail=md_asset_jail(base);
+        if let Some(project)=jail.ancestors().find(|d|d.parent().is_some_and(|p|p.ends_with("projects"))){
+            let root=project.parent()?.parent()?;
+            if !wiparse_core::project::checked_child(root,&resolved){return None;}
+        }
+    }
     let canonical = resolved.canonicalize().unwrap_or(resolved);
     if let Some(base) = base_dir {
         let jail = md_asset_jail(base);
@@ -2756,19 +2371,60 @@ fn resolve_md_asset(base_dir: Option<&Path>, src: &str) -> Option<PathBuf> {
     Some(canonical)
 }
 
+type ImageTextures = HashMap<PathBuf, ImagePreview>;
+
+enum ImagePreview {
+    Loading(std::sync::mpsc::Receiver<Option<egui::ColorImage>>),
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+// Limit concurrent reads/decoders across project changes. Dropping the map
+// discards old receivers, so stale completions cannot replace a new image.
+fn poll_image(ctx: &egui::Context, path: &Path, textures: &mut ImageTextures) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    if let Some(entry) = textures.get_mut(path) {
+        if let ImagePreview::Loading(rx) = entry {
+            *entry = match rx.try_recv() {
+                Ok(Some(image)) => ImagePreview::Ready(ctx.load_texture(path.display().to_string(), image, Default::default())),
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => ImagePreview::Failed,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            };
+        }
+        return;
+    }
+    if ACTIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 2).then_some(n + 1)).is_err() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let file = path.to_owned();
+    let ctx = ctx.clone();
+    let worker = std::thread::Builder::new().name("report-image".into()).spawn(move || {
+        struct Permit;
+        impl Drop for Permit { fn drop(&mut self) { ACTIVE.fetch_sub(1, Ordering::AcqRel); } }
+        let _permit = Permit;
+        let _ = tx.send(decode_report_image(&file));
+        ctx.request_repaint();
+    });
+    let state = if worker.is_ok() { ImagePreview::Loading(rx) } else {
+        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        ImagePreview::Failed
+    };
+    textures.insert(path.to_owned(), state);
+}
+
 fn paint_preview_image(
     ui: &mut egui::Ui,
     path: &Path,
     tokens: &Tokens,
-    textures: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    textures: &mut ImageTextures,
 ) {
-    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if !textures.contains_key(&key) {
-        let tex = load_md_texture(ui.ctx(), path);
-        textures.insert(key.clone(), tex);
-    }
+    let key = path.to_owned();
+    poll_image(ui.ctx(), &key, textures);
     let avail = ui.available_size();
-    if let Some(Some(tex)) = textures.get(&key) {
+    if let Some(ImagePreview::Ready(tex)) = textures.get(&key) {
         let size = tex.size_vec2();
         let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0).max(0.05);
         let show = egui::vec2(size.x * scale, size.y * scale);
@@ -2786,13 +2442,22 @@ fn paint_preview_image(
     }
 }
 
-fn load_md_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
-    if fs::metadata(path).ok()?.len() > 12 * 1024 * 1024 { return None; }
-    let bytes = fs::read(path).ok()?;
-    if bytes.len() > 12 * 1024 * 1024 {
-        return None;
-    }
-    let img = image::load_from_memory(&bytes).ok()?.into_rgba8();
+fn decode_report_image(path: &Path) -> Option<egui::ColorImage> {
+    use std::io::{Cursor, Read};
+    const BYTE_LIMIT: u64 = 12 * 1024 * 1024;
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > BYTE_LIMIT { return None; }
+    let mut bytes = Vec::new();
+    file.take(BYTE_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > BYTE_LIMIT { return None; }
+    let reader = || image::ImageReader::new(Cursor::new(bytes.as_slice())).with_guessed_format().ok();
+    let (width, height) = reader()?.into_dimensions().ok()?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 16_777_216 { return None; }
+    let mut reader = reader()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     let img = if w.max(h) > MAX_MD_IMAGE_EDGE {
         let (tw, th) = if w >= h {
@@ -2812,15 +2477,14 @@ fn load_md_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHand
     };
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img);
-    let name = format!("md-img-{}", path.display());
-    Some(ctx.load_texture(name, color, Default::default()))
+    Some(color)
 }
 
 fn paint_md_image(
     ui: &mut egui::Ui,
     tokens: &Tokens,
     base_dir: Option<&Path>,
-    textures: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    textures: &mut ImageTextures,
     alt: &str,
     src: &str,
 ) -> Option<PathBuf> {
@@ -2834,23 +2498,19 @@ fn paint_md_image(
     };
     let avail_w = ui.available_width().max(40.0);
     let layout_id = egui::Id::new(("report-image-size", &path));
-    let native_size = textures.get(&path).and_then(|tex| tex.as_ref()).map(|tex| tex.size_vec2())
+    let native_size = textures.get(&path).and_then(|entry| match entry { ImagePreview::Ready(tex) => Some(tex.size_vec2()), _ => None })
         .or_else(|| ui.ctx().data_mut(|data| data.get_temp::<egui::Vec2>(layout_id)))
         .unwrap_or(egui::vec2(800.0, 500.0));
     let ratio = ((avail_w - 8.0).max(1.0) / native_size.x).min(1.0);
-    let reserve_h = if matches!(textures.get(&path), Some(None)) { ui_theme::FONT_CAPTION + 4.0 }
+    let reserve_h = if matches!(textures.get(&path), Some(ImagePreview::Failed)) { ui_theme::FONT_CAPTION + 4.0 }
         else { native_size.y * ratio + 8.0 + if alt.is_empty() { 0.0 } else { ui_theme::FONT_CAPTION + 5.0 } };
     let reserve = egui::vec2(avail_w, reserve_h);
     if !ui.is_rect_visible(egui::Rect::from_min_size(ui.next_widget_position(), reserve)) {
         ui.allocate_space(reserve);
         return None;
     }
-    if !textures.contains_key(&path) {
-        let tex = load_md_texture(ui.ctx(), &path);
-        textures.insert(path.clone(), tex);
-    }
-
-    if let Some(Some(tex)) = textures.get(&path) {
+    poll_image(ui.ctx(), &path, textures);
+    if let Some(ImagePreview::Ready(tex)) = textures.get(&path) {
         let size = tex.size_vec2();
         ui.ctx().data_mut(|data| data.insert_temp(layout_id, size));
         let scale = ((avail_w - 8.0).max(1.0) / size.x).min(1.0);
@@ -2877,10 +2537,14 @@ fn paint_md_image(
                     );
                 }
             });
+    } else if !matches!(textures.get(&path), Some(ImagePreview::Failed)) {
+        let (_, rect) = ui.allocate_space(reserve);
+        ui.painter().text(rect.left_top(), egui::Align2::LEFT_TOP, format!("… {alt}"),
+            egui::FontId::proportional(ui_theme::FONT_CAPTION), tokens.text_muted);
     } else {
         ui.add(
             egui::Label::new(
-                RichText::new(format!("[img missing] {alt}"))
+                RichText::new(format!("[图片不可用 / Image unavailable] {alt}"))
                     .size(ui_theme::FONT_CAPTION)
                     .color(tokens.text_muted),
             )
@@ -2902,32 +2566,18 @@ fn paint_md_table(
     if rows.is_empty() {
         return;
     }
-    let cols = rows[0].len().max(1);
-    let avail = (ui.available_width() - 4.0).max(80.0);
-
-    let mut weights = vec![1.0_f32; cols];
-    for row in rows {
-        for (c, cell) in row.iter().enumerate().take(cols) {
-            let w = (cell.chars().count() as f32).max(1.0);
-            if w > weights[c] {
-                weights[c] = w;
-            }
-        }
+    let cols=rows[0].len().max(1);
+    let avail=(ui.available_width()-4.).max(80.);
+    let col_w=report_column_widths(rows,avail);
+    if col_w.iter().sum::<f32>()+8.*(cols-1) as f32>avail{
+        ui.small("横向滚动查看更多列 / Scroll horizontally for more columns");
     }
-    for w in &mut weights {
-        *w = w.clamp(4.0, 48.0);
-    }
-    let sum: f32 = weights.iter().sum::<f32>().max(1.0);
-    let col_w: Vec<f32> = weights
-        .iter()
-        .map(|w| ((avail - 8.0) * (*w / sum)).max(36.0))
-        .collect();
-
-    egui::ScrollArea::horizontal()
+    let _table=egui::ScrollArea::horizontal()
         .id_salt(("md_table", id))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             egui::Grid::new(("md_table_grid", id))
+                .min_col_width(0.)
                 .striped(true)
                 .spacing(egui::vec2(8.0, 8.0))
                 .show(ui, |ui| {
@@ -2969,6 +2619,42 @@ fn paint_md_table(
                     }
                 });
         });
+    #[cfg(test)]
+    ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("table.bounds",id)),(_table.content_size.x,_table.inner_rect.width())));
+}
+
+fn report_column_widths(rows:&[Vec<String>],avail:f32)->Vec<f32>{
+    let cols = rows[0].len().max(1);
+
+
+    let mut weights = vec![1.0_f32; cols];
+    for row in rows {
+        for (c, cell) in row.iter().enumerate().take(cols) {
+            let w=cell.chars().take(48).map(|c|if c.is_ascii(){1.0f32}else{1.8}).sum::<f32>().max(1.);
+            if w > weights[c] {
+                weights[c] = w;
+            }
+        }
+    }
+    for w in &mut weights {
+        *w = w.clamp(4.0, 48.0);
+    }
+    // Budget minima before distributing the remainder, so short unit/status
+    // columns do not push the final evidence column off screen on a desktop.
+    let floor=if cols>5{43.0}else{68.0};
+    let space=(avail-8.*(cols-1) as f32-12.).max(0.);
+    let mut widths=vec![floor;cols];
+    let mut free=space;
+    let mut remaining=weights.iter().sum::<f32>();
+    let mut order=(0..cols).collect::<Vec<_>>();
+    order.sort_by(|&a,&b|weights[a].total_cmp(&weights[b]));
+    for c in order{
+        if remaining<=0.{break;}
+        widths[c]=(free*weights[c]/remaining).max(floor).floor();
+        free-=widths[c];
+        remaining-=weights[c];
+    }
+    widths
 }
 
 fn split_indent(line: &str) -> (usize, &str) {
@@ -3525,6 +3211,7 @@ mod tests {
                     files.push(report.clone());
                 }
                 IndexedResult {
+                    info:Default::default(),
                     stamp: stamp.into(),
                     ok: Some(true),
                     groups: vec![wiparse_core::project::IndexedGroup {
@@ -3922,7 +3609,7 @@ mod tests {
     fn txt_follows_output_group() {
         assert_eq!(
             open_view_for_file(ArtifactView::Log, ArtifactView::Report, "notes.txt"),
-            ArtifactView::Report
+            ArtifactView::Log
         );
         assert_eq!(
             open_view_for_file(ArtifactView::Log, ArtifactView::Log, "hub.txt"),
@@ -4122,7 +3809,7 @@ impl TestReportPanel {
   let files=self.agent_report_files();let total_reports=files.len();
   let files=files.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
   let total=self.index.tests.len();
-  let tests=self.index.tests.iter().skip(offset).take(limit).map(|test|serde_json::json!({"id":test.id,"name":if test.name_zh.is_empty(){&test.name}else{&test.name_zh},"run_count":test.results.len(),"latest_ok":test.results.last().and_then(|r|r.ok),"latest_stamp":test.results.last().map(|r|&r.stamp)})).collect::<Vec<_>>();
+  let tests=self.index.tests.iter().skip(offset).take(limit).map(|test|serde_json::json!({"id":test.id,"name":if test.name_zh.is_empty(){&test.name}else{&test.name_zh},"run_count":test.results.len(),"latest_outcome":test.results.first().map(IndexedResult::outcome),"latest_ok":test.results.first().and_then(|r|r.ok),"latest_stamp":test.results.first().map(|r|&r.stamp)})).collect::<Vec<_>>();
   let project=self.project_id.clone();let root=root.to_owned();
   crate::ai::agent::spawn_work(ctx,move||{
    let mut reports=Vec::with_capacity(files.len());

@@ -6,12 +6,7 @@ fn fixture(count: usize) -> TestToolPanel {
     p.select_plugin("fpga-firmware-test".into());
     p.workspace = previous;
     let plugin = p.selected_plugin().unwrap().clone();
-    p.workspace.key = format!(
-        "{}:{}:{}",
-        plugin.id,
-        p.effective_project_id(),
-        p.hub_report_name(&plugin)
-    );
+    p.workspace.key=p.workspace_identity(&plugin);
     p.workspace.parameter_fingerprint = serde_json::to_string(
         &p.param_values
             .iter()

@@ -1,8 +1,12 @@
 use serde_json::{json, Value};
 
+pub const RESULT_MAX_BYTES:usize=16*1024*1024;
+pub const RESULT_GUIDE:&str="Result files are local CLI only. For parse.file use limit, offset and next_offset. For wave.session narrow from/to. Use --local --result-file NEW.json with read-only parse, session or wave session. Check state before retrying any action.";
+
 pub fn capabilities_json() -> Value {
     json!({
         "transport": {
+            "result_policy":{"inline_bytes":RESULT_MAX_BYTES,"remote_result_file":false,"guide":RESULT_GUIDE},
             "bind": "127.0.0.1:7878",
             "env": "WIPARSE_API_BIND",
             "endpoints": [

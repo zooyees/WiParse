@@ -32,15 +32,21 @@ mod ai_chat;
 #[allow(dead_code)]
 mod dispatch_gate;
 mod sidebar;
-
-/// One subfolder under the log browser root that contains `.txt` files.
-struct LogBrowserFolder {
-    name: String,
-    files: Vec<(String, PathBuf)>,
-}
+use crate::sidebar_file_tree::{view::Kind as BrowserKind, Browser};
 
 /// Cap RX UI apply per frame so a post-dialog backlog cannot freeze the UI.
 const DRAIN_LINES_PER_FRAME: usize = 400;
+const SERIAL_WRITE_SLOTS: usize = 64;
+pub(crate) const SERIAL_WRITE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn queue_serial_write(tx: &Sender<Vec<u8>>, bytes: Vec<u8>) -> Result<(), &'static str> {
+    if bytes.len() > SERIAL_WRITE_BYTES { return Err("SERIAL.WRITE_TOO_LARGE"); }
+    tx.try_send(bytes).map_err(|e| match e {
+        crossbeam_channel::TrySendError::Full(_) => "SERIAL.WRITE_QUEUE_FULL",
+        crossbeam_channel::TrySendError::Disconnected(_) => "SERIAL.WRITE_CHANNEL_CLOSED",
+    })
+}
+
 const SERIAL_EVENT_CAPACITY: usize = 8_192;
 const DRAIN_TIME_PER_FRAME: Duration = Duration::from_millis(4);
 /// Flush the live log writer at this interval when save-to-disk is on.
@@ -122,7 +128,10 @@ pub struct SerialToolPanel {
     /// Hex/bytes to write while monitoring (API / Agent).
     write_tx: Option<Sender<Vec<u8>>>,
     live_file: Option<PathBuf>,
-    live_writer: Option<BufWriter<File>>,
+    recovery: recovery::Recovery,
+    live_writer: Option<Recorder>,
+    retiring:Option<thread::JoinHandle<std::io::Result<()>>>,
+    drain_turn:usize, backlog_since:Option<Instant>,
     save_live_to_disk: bool,
     recording_settings_open: bool,
     last_live_flush: Instant,
@@ -139,11 +148,11 @@ pub struct SerialToolPanel {
     browser_dir: String,
     /// Last path that was scanned into `browser_folders`.
     browser_scanned_dir: String,
-    browser_folders: Vec<LogBrowserFolder>,
+    browser_folders: Browser,
     live_brief: LiveBrief,
     live_test: Option<LiveTest>,
     last_pack: Option<serde_json::Value>,
-    pending_scope: Vec<String>,
+
     /// Last observed WiFi UART discovery thread state (merge when it finishes).
     wifi_scan_pending: bool,
     wifi_rev: u64,
@@ -152,6 +161,7 @@ pub struct SerialToolPanel {
     /// Additional open sessions. Each has its own live tab and TCP socket.
     extras: Vec<ExtraLink>,
     manual_tcp: String,
+    tcp_editor_open: bool,
     ai_chat: ai_chat::SerialAiChat,
     ai_confirmed: HashMap<String, u32>,
     ai_serial_error: HashMap<String, String>,
@@ -172,18 +182,17 @@ pub struct SerialToolPanel {
 struct LiveTest {
     driver: TestDriver,
     pack: EvidencePack,
-    scope_queue: Vec<String>,
+    scopes:(String,Vec<u64>),
+    pending:HashMap<u64,PlanReceipt>,
+    capture_error:Option<String>,
+    submitted:std::collections::HashSet<String>,
     instrument_jobs: Vec<TestInstrumentJob>,
     finished: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum TestInstrumentJob {
-    Capture {
-        tag: String,
-        save: bool,
-        device_id: Option<u64>,
-    },
+    Capture(PlanCapture),
     WaveformSource {
         device_id: Option<u64>,
         dir: String,
@@ -196,6 +205,12 @@ pub enum TestInstrumentJob {
     },
 }
 
+mod plan_receipts;
+mod drain;
+mod recovery;
+use drain::Recorder;
+pub use plan_receipts::PlanCapture;
+use plan_receipts::PlanReceipt;
 impl SerialToolPanel {
     pub(crate) fn source_lease(&self) -> wiparse_core::ai::source_lease::SourceLease {
         self.serial_source_lease.clone()
@@ -205,7 +220,11 @@ impl SerialToolPanel {
     }
     pub(crate) fn integrated_test_state(&self) -> Arc<AtomicBool> { self.integrated_test_active.clone() }
     pub fn new(cfg: &AppConfig, lang: Lang) -> Self {
-        let ports = list_ports().unwrap_or_default();
+        let ports = if cfg!(test) && std::env::var_os("WIPARSE_TREE_AUDIT").is_some() {
+            Vec::new()
+        } else {
+            list_ports().unwrap_or_default()
+        };
         let baud_options = if cfg.serial.default_baudrates.is_empty() {
             vec!["115200".into(), "1000000".into(), "2000000".into()]
         } else {
@@ -249,7 +268,8 @@ impl SerialToolPanel {
             rx: None,
             write_tx: None,
             live_file: None,
-            live_writer: None,
+            recovery: Default::default(),
+            live_writer: None,retiring:None,drain_turn:0,backlog_since:None,
             save_live_to_disk: cfg.log_monitor.save_live_to_disk,
             recording_settings_open: false,
             last_live_flush: Instant::now(),
@@ -265,16 +285,17 @@ impl SerialToolPanel {
             tab_elide_cache: HashMap::new(),
             browser_dir,
             browser_scanned_dir: String::new(),
-            browser_folders: Vec::new(),
+            browser_folders: Browser::new(BrowserKind::Serial),
             live_brief: LiveBrief::new(),
             live_test: None,
             last_pack: None,
-            pending_scope: Vec::new(),
+
             wifi_scan_pending: false,
             wifi_rev: 0,
             primary_device: None,
             extras: Vec::new(),
             manual_tcp: String::new(),
+            tcp_editor_open: false,
             ai_chat: Default::default(),
             ai_confirmed: HashMap::new(),
             ai_serial_error: HashMap::new(),
@@ -320,17 +341,8 @@ impl SerialToolPanel {
                     tracing::warn!("failed to save serial-tool config: {error}");
                 }
             }
-            Err(_) => {
-                let mut cfg = AppConfig::default();
-                cfg.log_monitor.default_filename = self.committed_live_name.clone();
-                cfg.log_monitor.save_dir = self.live_dir.clone();
-                cfg.log_monitor.open_log_files = paths;
-                cfg.log_monitor.last_open_dir = self.open_dir.clone();
-                cfg.log_monitor.log_browser_dir = self.browser_dir.clone();
-                cfg.log_monitor.save_live_to_disk = self.save_live_to_disk;
-                if let Err(error) = save_config(&cfg) {
-                    tracing::warn!("failed to save serial-tool config: {error}");
-                }
+            Err(error) => {
+                tracing::warn!(%error, "Configuration unreadable; preserving existing file");
             }
         }
     }
@@ -473,6 +485,7 @@ impl SerialToolPanel {
     }
 
     fn commit_live_name(&mut self, lang: Lang) -> bool {
+        if let Err(e)=self.reap_writer(){self.recording_error=Some(e.to_string());return false;}
         let name = match normalized_log_name(&self.live_name) {
             Ok(name) => name,
             Err(()) => {
@@ -548,8 +561,8 @@ impl SerialToolPanel {
                     }
                 }
             }
+            if let Err(e)=self.close_live_writer(){self.recording_error=Some(e.to_string());return false;}
             self.live_file = Some(new_path);
-            self.live_writer = None;
             // Reopen writer if monitoring so subsequent lines keep flowing.
             if self.monitoring {
                 if let Err(e) = self.ensure_live_file() {
@@ -578,7 +591,7 @@ impl SerialToolPanel {
             }
             // old_path file is left as-is (already flushed).
             self.live_file = None;
-            self.live_writer = None;
+            self.retire_writer();
             self.live_rows_received = 0;
             self.recording_error = None;
             self.live_write_failed = false;
@@ -616,14 +629,25 @@ impl SerialToolPanel {
         Ok(())
     }
 
-    fn close_live_writer(&mut self) -> std::io::Result<()> {
-        if let Some(mut w) = self.live_writer.take() {
-            w.flush()?;
+    fn retire_writer(&mut self){
+        if let Some(w)=self.live_writer.take(){self.retiring=Some(w.retire());}
+    }
+    fn reap_writer(&mut self)->std::io::Result<()>{
+        if self.retiring.as_ref().is_some_and(|h|!h.is_finished()){
+            return Err(std::io::Error::other("previous log flush pending; file locked for reuse"));
         }
+        if let Some(h)=self.retiring.take(){return h.join().unwrap_or_else(|_|Err(std::io::Error::other("log worker stopped")))}
         Ok(())
+    }
+    fn close_live_writer(&mut self) -> std::io::Result<()> {
+        self.retire_writer();
+        let start=Instant::now();
+        while self.retiring.as_ref().is_some_and(|h|!h.is_finished()) && start.elapsed()<Duration::from_millis(4){thread::yield_now();}
+        self.reap_writer()
     }
 
     fn ensure_live_file(&mut self) -> std::io::Result<()> {
+        self.reap_writer()?;
         let path = self.live_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -654,7 +678,7 @@ impl SerialToolPanel {
             self.ensure_live_file()?;
         }
         if let Some(w) = &mut self.live_writer {
-            writeln!(w, "{line}")?;
+            w.line(line.as_ref())?;
         }
         Ok(())
     }
@@ -674,8 +698,8 @@ impl SerialToolPanel {
                         let lines = live.lines_slice(0, live.line_count());
                         if let Some(w) = &mut self.live_writer {
                             for line in lines {
-                                if let Err(e) = writeln!(w, "{line}") {
-                                    self.recording_error = Some(e.to_string());
+                                if let Err(e) = w.line(line.as_ref()) {
+                                    self.recording_error = Some(format!("backfill incomplete: {e}"));self.live_write_failed=true;
                                     break;
                                 }
                             }
@@ -790,8 +814,8 @@ impl SerialToolPanel {
             }
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = bounded(SERIAL_EVENT_CAPACITY);
-        let (write_tx, write_rx) = unbounded();
+        let (tx, rx) = bounded(SERIAL_EVENT_CAPACITY + 2);
+        let (write_tx, write_rx) = bounded(SERIAL_WRITE_SLOTS);
         let stop_c = Arc::clone(&stop);
         let port_for_thread = port.clone();
         let repaint = self.repaint.clone();
@@ -860,8 +884,8 @@ impl SerialToolPanel {
     ) -> Result<(String, u32), String> {
         self.ai_chat.revoke_review_before_source_change();
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = bounded(SERIAL_EVENT_CAPACITY);
-        let (write_tx, write_rx) = unbounded();
+        let (tx, rx) = bounded(SERIAL_EVENT_CAPACITY + 2);
+        let (write_tx, write_rx) = bounded(SERIAL_WRITE_SLOTS);
         let stop_c = Arc::clone(&stop);
         let port_for_thread = port.clone();
         let repaint = self.repaint.clone();
@@ -957,21 +981,14 @@ impl SerialToolPanel {
         drop(removed_tab);
     }
 
-    fn drain_extras(&mut self, update_live_filters: bool) {
+    fn drain_extras(&mut self, update_live_filters: bool, batches:impl Iterator<Item=Vec<SerialEvent>>) {
         let mut dead = Vec::new();
-        let n = self.extras.len();
-        for i in 0..n {
+        for (i,events) in batches.enumerate() {
             let mut batch = Vec::new();
             let mut stopped = false;
             let mut stopped_update = None;
             let tab = self.extras[i].tab;
-            let started = Instant::now();
-            let mut remaining = DRAIN_LINES_PER_FRAME;
-            while remaining > 0 && started.elapsed() < DRAIN_TIME_PER_FRAME {
-                let Ok(ev) = self.extras[i].rx.try_recv() else {
-                    break;
-                };
-                remaining -= 1;
+            for ev in events {
                 let (ev, state_update) = match ev {
                     SerialEvent::StateChange(event, update) => (*event, Some(update)),
                     other => (other, None),
@@ -1193,7 +1210,7 @@ impl SerialToolPanel {
             data["run"] = serde_json::json!({
                 "id": t.pack.run_id,
                 "plan": t.driver.plan.id,
-                "verdict": t.driver.verdict,
+                "verdict": if t.ready_to_finish(){t.driver.verdict}else{RunVerdict::Running},"driver_verdict":t.driver.verdict,"capture_error":t.capture_error,
                 "reason": t.driver.reason,
                 "step": t.driver.current_label(),
                 "dir": t.pack.dir.display().to_string(),
@@ -1209,6 +1226,7 @@ impl SerialToolPanel {
         &mut self,
         lang: Lang,
         params: &serde_json::Value,
+        scopes:(String,Vec<u64>),
     ) -> Result<serde_json::Value, String> {
         if self.is_test_running() {
             return Err("a test is already running".into());
@@ -1250,7 +1268,7 @@ impl SerialToolPanel {
             self.live_test = Some(LiveTest {
                 driver: TestDriver::new(plan),
                 pack,
-                scope_queue: Vec::new(),
+                scopes,capture_error:None,pending:Default::default(),submitted:Default::default(),
                 instrument_jobs: Vec::new(),
                 finished: false,
             });
@@ -1269,8 +1287,8 @@ impl SerialToolPanel {
     pub fn api_test_status(&self) -> serde_json::Value {
         if let Some(t) = &self.live_test {
             serde_json::json!({
-                "running": t.driver.is_running(),
-                "verdict": t.driver.verdict,
+                "running": !t.finished,"pending_jobs":t.pending.len(),"scope_ids":t.scopes.1,
+                "verdict":RunVerdict::Running,"driver_verdict":t.driver.verdict,"capture_error":t.capture_error,
                 "reason": t.driver.reason,
                 "step": t.driver.current_label(),
                 "elapsed_s": t.driver.elapsed_s(),
@@ -1296,6 +1314,7 @@ impl SerialToolPanel {
             (t.driver.verdict, t.driver.reason.clone(), act)
         };
         self.apply_tick_action(act);
+        if self.live_test.as_ref().is_some_and(|t| !t.ready_to_finish()){return Ok(self.api_test_status())}
         self.finish_test(verdict, &why)
     }
 
@@ -1330,7 +1349,7 @@ impl SerialToolPanel {
         let finished = self
             .live_test
             .as_ref()
-            .is_some_and(|t| !t.driver.is_running() && !t.finished);
+            .is_some_and(|t| t.ready_to_finish());
         if finished {
             let t = self.live_test.as_ref().unwrap();
             let v = t.driver.verdict;
@@ -1340,7 +1359,7 @@ impl SerialToolPanel {
         let brief = self.live_brief.snapshot_json(0, None);
         let t = self.live_test.as_ref().unwrap();
         Ok(t.pack.pack_summary(
-            t.driver.verdict,
+            RunVerdict::Running,
             &t.driver.reason,
             &t.driver.step_log,
             &brief,
@@ -1375,6 +1394,7 @@ impl SerialToolPanel {
     }
 
     fn tick_test(&mut self) {
+        self.expire_plan_captures();
         if !self.live_test.as_ref().is_some_and(|t| !t.finished) {
             return;
         }
@@ -1412,7 +1432,7 @@ impl SerialToolPanel {
         };
         self.apply_tick_action(act);
         if let Some(t) = self.live_test.as_ref() {
-            if !t.driver.is_running() && !t.finished {
+            if t.ready_to_finish() {
                 let v = t.driver.verdict;
                 let r = t.driver.reason.clone();
                 self.finish_test_and_record(v, &r);
@@ -1429,10 +1449,7 @@ impl SerialToolPanel {
                     Err(e) => Some(e),
                     Ok(bytes) => match self.write_tx.as_ref() {
                         None => Some("no serial write channel".into()),
-                        Some(tx) => tx
-                            .send(bytes)
-                            .err()
-                            .map(|_| "serial write channel closed".to_string()),
+                        Some(tx) => queue_serial_write(tx, bytes).err().map(str::to_owned),
                     },
                 };
                 if let Some(e) = send_err {
@@ -1486,19 +1503,9 @@ impl SerialToolPanel {
     }
 
     fn queue_capture(&mut self, tag: String, save: bool, device_id: Option<u64>) {
-        if save {
-            if let Some(t) = self.live_test.as_mut() {
-                t.instrument_jobs.push(TestInstrumentJob::Capture {
-                    tag,
-                    save,
-                    device_id,
-                });
-            }
-        } else {
-            self.pending_scope.push(tag.clone());
-            if let Some(t) = self.live_test.as_mut() {
-                t.scope_queue.push(tag);
-            }
+        if let Some(t)=self.live_test.as_mut(){
+            let request=PlanCapture::new(t,tag,save,device_id);
+            t.instrument_jobs.push(TestInstrumentJob::Capture(request));
         }
     }
 
@@ -1513,59 +1520,6 @@ impl SerialToolPanel {
         self.live_test.as_ref().map(|t| t.pack.dir.clone())
     }
 
-    pub fn notify_test_job(&mut self, result: &crate::instrument_control::InstrumentJobResult) {
-        if !self.live_test.as_ref().is_some_and(|t| !t.finished) {
-            return;
-        }
-        let t_s = self.live_brief.elapsed_s();
-        if let Some(t) = self.live_test.as_mut() {
-            if let Some(path) = result.detail.get("path").and_then(|v| v.as_str()) {
-                t.pack.note_artifact(&result.kind, path, t_s);
-            }
-            if result.kind == "capture" {
-                t.pack.note_scope(
-                    result
-                        .detail
-                        .get("tag")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("scope"),
-                    result.device_id,
-                    result.ok,
-                    t_s,
-                );
-            }
-        }
-        let detail = if result.ok {
-            result
-                .detail
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("ok")
-                .to_string()
-        } else {
-            result
-                .detail
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("instrument job failed")
-                .to_string()
-        };
-        let act = if let Some(t) = self.live_test.as_mut() {
-            t.driver.notify_job(result.ok, &detail)
-        } else {
-            TickAction::None
-        };
-        self.apply_tick_action(act);
-        self.tick_test();
-        if let Some(t) = self.live_test.as_ref() {
-            if !t.driver.is_running() && !t.finished {
-                let v = t.driver.verdict;
-                let r = t.driver.reason.clone();
-                self.finish_test_and_record(v, &r);
-            }
-        }
-    }
-
     fn finish_test(
         &mut self,
         verdict: RunVerdict,
@@ -1575,7 +1529,9 @@ impl SerialToolPanel {
             return Err("no test".into());
         };
         t.finished = true;
-        let evidence_error = self.recording_error.clone();
+        t.close_unresolved(self.live_brief.elapsed_s());
+        let flush_error=self.reap_writer().err().map(|e|e.to_string()).or_else(||self.live_writer.as_mut().and_then(|w|w.barrier().err()).map(|e|e.to_string()));
+        let evidence_error = self.recording_error.clone().or(flush_error).or_else(|| if matches!(verdict,RunVerdict::Passed){t.capture_error.clone()}else{None});
         let final_verdict = if evidence_error.is_some() {
             RunVerdict::Failed
         } else {
@@ -1606,23 +1562,6 @@ impl SerialToolPanel {
         if let Err(error) = self.finish_test(verdict, reason) {
             self.recording_error = Some(error.clone());
             self.status = format!("evidence finalization failed: {error}");
-        }
-    }
-
-    pub fn take_scope_captures(&mut self) -> Vec<String> {
-        let mut out = std::mem::take(&mut self.pending_scope);
-        if let Some(t) = self.live_test.as_mut() {
-            out.extend(std::mem::take(&mut t.scope_queue));
-        }
-        out.sort();
-        out.dedup();
-        out
-    }
-
-    pub fn note_scope_capture(&mut self, tag: &str, device_id: Option<u64>, ok: bool) {
-        let t_s = self.live_brief.elapsed_s();
-        if let Some(t) = self.live_test.as_mut() {
-            t.pack.note_scope(tag, device_id, ok, t_s);
         }
     }
 
@@ -1668,11 +1607,12 @@ impl SerialToolPanel {
         if let Err(e) = self.close_live_writer() {
             self.recording_error = Some(e.to_string());
         }
+        if self.recording_error.is_some(){self.status="录制不完整，保留当前日志 / Incomplete recording; current log retained".into();return;}
         let Some(archived_path) = self.live_file.take() else {
             self.status = tr(lang, "status.create_failed").into();
             return;
         };
-        self.live_writer = None;
+        self.retire_writer();
 
         let stamp = Local::now().format("%Y%m%d_%H%M%S");
         self.live_name = format!("{} {}", tr(lang, "log.default_filename"), stamp);
@@ -1800,73 +1740,10 @@ impl SerialToolPanel {
         }
     }
 
-    fn resolve_browser_root(&self) -> Option<PathBuf> {
-        let raw = self.browser_dir.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        let root = project_path(raw);
-        root.is_dir().then_some(root)
-    }
-
-    /// Scan `browser_dir` for *immediate* subfolders that contain `.txt` files.
-    /// Nested subfolders are ignored (first level only).
     fn refresh_log_browser(&mut self) {
-        let scanned_key = self.browser_dir.trim().to_owned();
-        self.browser_scanned_dir = scanned_key;
-        self.browser_folders.clear();
-        let Some(root) = self.resolve_browser_root() else {
-            return;
-        };
-        let Ok(entries) = fs::read_dir(&root) else {
-            return;
-        };
-        let mut folders = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Ok(files) = fs::read_dir(&path) else {
-                continue;
-            };
-            let mut txts = Vec::new();
-            for file in files.flatten() {
-                let file_path = file.path();
-                // First level only: skip nested directories entirely.
-                if !file_path.is_file() {
-                    continue;
-                }
-                let ext = file_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if ext != "txt" {
-                    continue;
-                }
-                let name = file_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| file_path.display().to_string());
-                txts.push((name, file_path));
-            }
-            if txts.is_empty() {
-                continue;
-            }
-            txts.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            folders.push(LogBrowserFolder { name, files: txts });
-        }
-        folders.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        });
-        self.browser_folders = folders;
+        let raw = self.browser_dir.trim();
+        self.browser_scanned_dir = raw.to_owned();
+        self.browser_folders.reset((!raw.is_empty()).then(|| project_path(raw)));
     }
 
     fn ensure_log_browser_fresh(&mut self) {
@@ -1947,7 +1824,7 @@ impl SerialToolPanel {
                     Ok(FileBuildEvent::Err(e)) => {
                         self.status = format!("open failed: {e}");
                         if let Some(tab) = self.tabs.get_mut(load.tab_idx) {
-                            self.serial_source_lease.mutate_always(|| tab.finish_loading());
+                            self.serial_source_lease.mutate_always(|| tab.fail_loading(e));
                         }
                         finished = true;
                         break;
@@ -1974,23 +1851,26 @@ impl SerialToolPanel {
         api: Option<&crate::backend::ApiBridge>,
     ) {
         self.poll_serial_worker_completions();
+        if self.retiring.as_ref().is_some_and(|h|h.is_finished()){
+            if let Err(e)=self.reap_writer(){self.recording_error=Some(e.to_string());self.live_write_failed=true;}
+        }
+        if let Some(e)=self.live_writer.as_ref().and_then(Recorder::failure){
+            self.live_write_failed=true;self.recording_error=Some(e);self.retire_writer();
+        }
         self.release_writer_if_target_is_being_edited();
         for tab in &mut self.tabs {
             tab.poll_background_tasks();
         }
         self.poll_file_loads();
 
-        let mut budget = DRAIN_LINES_PER_FRAME;
+        let sources=std::iter::once(self.rx.as_ref()).chain(self.extras.iter().map(|e|Some(&e.rx))).collect::<Vec<_>>();
+        let mut batches=drain::collect(&sources,&mut self.drain_turn).into_iter();
+        if sources.iter().flatten().any(|r|!r.is_empty()){self.backlog_since.get_or_insert_with(Instant::now);}else{self.backlog_since=None;}
         let mut batch = Vec::new();
         let mut stop_seen = false;
         let mut stopped_update = None;
-        let drain_started = Instant::now();
-        if let Some(rx) = &self.rx {
-            while budget > 0 && drain_started.elapsed() < DRAIN_TIME_PER_FRAME {
-                let Ok(ev) = rx.try_recv() else {
-                    break;
-                };
-                budget -= 1;
+        {
+            for ev in batches.next().unwrap(){
                 let (ev, state_update) = match ev {
                     SerialEvent::StateChange(event, update) => (*event, Some(update)),
                     other => (other, None),
@@ -2024,6 +1904,37 @@ impl SerialToolPanel {
             }
         }
 
+        if !batch.is_empty() {
+            let start_row = self.live_rows_received;
+            self.live_rows_received += batch.len() as u64;
+            if let Err(e) = self.ingest_live_batch(start_row, &batch) {
+                self.recording_error.get_or_insert(e);
+            }
+            if self.save_live_to_disk {
+                for line in &batch {
+                    if let Some(api) = api {
+                        api.publish_serial_line(line);
+                    }
+                    if !self.live_write_failed {
+                        if let Err(e) = self.append_to_live_file(line) {
+                            self.recording_error = Some(format!("recording gap in rows {}..{}: {e}",start_row+1,self.live_rows_received));
+                            self.live_write_failed = true;
+                            self.retire_writer();
+                        }
+                    }
+                }
+            } else {
+                for line in &batch {
+                    if let Some(api) = api {
+                        api.publish_serial_line(line);
+                    }
+                }
+            }
+            if let Some(live) = self.tabs.get_mut(0) {
+                self.ai_chat.observe(live.ai_view_id(), &batch);
+                self.serial_source_lease.mutate_always(|| live.append_lines(batch, update_live_filters));
+            }
+        }
         if stop_seen {
             wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.serial_source_lease.clone(),&self.serial_review_lease.clone(),|| {
                 self.ai_epoch = self.ai_epoch.wrapping_add(1);
@@ -2052,41 +1963,10 @@ impl SerialToolPanel {
             self.finish_test_and_record(RunVerdict::Aborted, "monitor stopped");
         }
 
-        if !batch.is_empty() {
-            let start_row = self.live_rows_received;
-            self.live_rows_received += batch.len() as u64;
-            if let Err(e) = self.ingest_live_batch(start_row, &batch) {
-                self.recording_error.get_or_insert(e);
-            }
-            if self.save_live_to_disk {
-                for line in &batch {
-                    if let Some(api) = api {
-                        api.publish_serial_line(line);
-                    }
-                    if !self.live_write_failed {
-                        if let Err(e) = self.append_to_live_file(line) {
-                            self.recording_error = Some(e.to_string());
-                            self.live_write_failed = true;
-                            self.live_writer = None;
-                        }
-                    }
-                }
-            } else {
-                for line in &batch {
-                    if let Some(api) = api {
-                        api.publish_serial_line(line);
-                    }
-                }
-            }
-            if let Some(live) = self.tabs.get_mut(0) {
-                self.ai_chat.observe(live.ai_view_id(), &batch);
-                self.serial_source_lease.mutate_always(|| live.append_lines(batch, update_live_filters));
-            }
-        }
         if let Some(error) = self.recording_error.as_ref() {
             self.status = format!("recording error: {error}");
         }
-        self.drain_extras(update_live_filters);
+        self.drain_extras(update_live_filters,batches);
         self.tick_test();
         if self.save_live_to_disk
             && self.live_writer.is_some()
@@ -2095,7 +1975,7 @@ impl SerialToolPanel {
             if let Err(e) = self.flush_live_writer() {
                 self.recording_error = Some(e.to_string());
                 self.live_write_failed = true;
-                self.live_writer = None;
+                self.retire_writer();
             }
             self.last_live_flush = Instant::now();
         }
@@ -2157,7 +2037,7 @@ impl SerialToolPanel {
     pub fn is_test_running(&self) -> bool {
         self.live_test
             .as_ref()
-            .is_some_and(|t| t.driver.is_running() && !t.finished)
+            .is_some_and(|t| !t.finished)
     }
 
     pub fn is_monitoring(&self) -> bool {
@@ -2257,8 +2137,28 @@ impl SerialToolPanel {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
+        self.recovery.status_ui(ui, lang);
+        let queued=self.live_writer.as_ref().map_or(0,|w|w.queued());
+        if self.live_test.is_some()||self.recording_error.is_some()||self.backlog_since.is_some()||queued>2048{
+            ui.horizontal_wrapped(|ui|{
+                ui.small(format!("{} · RX backlog {} ms · {} {queued}",self.primary_device.as_deref().unwrap_or("—"),self.backlog_since.map_or(0,|t|t.elapsed().as_millis()),if lang==Lang::Zh{"待写"}else{"Queued"}));
+                if let Some(t)=&self.live_test{ui.small(format!("Scope {:?} · jobs {}",t.scopes.1,t.pending.len()));}
+                if let Some(err)=&self.recording_error{
+                    ui.colored_label(t.stop_bg,err);
+                    if ui.add_enabled(!self.recovery.busy() && self.live_line_count()>0,
+                        egui::Button::new(if lang==Lang::Zh{"导出保留行…"}else{"Export retained…"}).small())
+                        .on_hover_text(if lang==Lang::Zh{"仅主口当前显示缓存，非完整录制。单独新建文件。"}else{"Partial primary FIFO only. Always creates a separate file."})
+                        .clicked(){
+                        self.recovery.choose(self.tabs[0].ai_shared_lines(), self.live_dropped(), err);
+                    }
+                    if ui.small_button(if lang==Lang::Zh{"复制路径"}else{"Copy path"}).clicked(){ui.ctx().copy_text(self.live_path().display().to_string());}
+                }
+            });
+        }
         self.last_lang = lang;
-        self.poll_wifi_ports(ui.ctx());
+        if !(cfg!(test) && std::env::var_os("WIPARSE_TREE_AUDIT").is_some()) {
+            self.poll_wifi_ports(ui.ctx());
+        }
         // Events are drained from app::update so backlog clears even when this tab is hidden.
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
@@ -2272,14 +2172,16 @@ impl SerialToolPanel {
 
         let overall = ui.available_rect_before_wrap();
         let _ = ui.allocate_exact_size(overall.size(), egui::Sense::hover());
+        // Continuous surfaces under the splitters keep their full drag hit area.
+        ui.painter().rect_filled(overall, 0, t.panel_bg);
         let (full, ai_rect) = self.ai_chat.split(ui, overall, t);
         let side_w = ui_theme::resizable_sidebar_width(
             ui,
             "serial_tool",
             full,
-            ui_theme::SIDEBAR_W,
+            214.0,
             ui_theme::SIDEBAR_MIN_W,
-            160.0,
+            320.0,
             SIDE_MAIN_GAP,
             t,
         );
@@ -2292,40 +2194,44 @@ impl SerialToolPanel {
             full.max,
         );
         {
-            // 1px left/right padding so card borders are never clipped by the allocate edge.
-            const SIDE_PAD: f32 = 1.0;
-            let side_inner = egui::Rect::from_min_max(
-                egui::pos2(side_rect.min.x + SIDE_PAD, side_rect.min.y),
-                egui::pos2(side_rect.max.x - SIDE_PAD, side_rect.max.y),
-            );
+            let side_inner = side_rect;
             crate::theme::scope_in_allocated_rect(
                 ui,
                 egui::UiBuilder::new()
                     .max_rect(side_inner)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     let card_w = side_inner.width();
                     ui.set_max_width(card_w);
                     ui.set_min_width(card_w);
                     ui.set_clip_rect(side_rect.intersect(ui.clip_rect()));
                     egui::ScrollArea::vertical().id_salt("serial-controls-scroll").max_height(side_inner.height()).auto_shrink([false, false]).show(ui, |ui| {
                     let card_w = ui.available_width();
-                    const CARD_MARGIN_X: i8 = 6;
+                    const CARD_MARGIN_X: i8 = 8;
                     let inner_w = (card_w - f32::from(CARD_MARGIN_X) * 2.0).max(1.0);
 
-                    // Group 1: serial port controls — fill + Inside stroke (no Frame stroke clip).
                     ui.set_width(card_w);
-                    let g1 = Frame::NONE
-                        .fill(t.surface_bg)
+                    let connection = Frame::NONE
                         .inner_margin(Margin::symmetric(CARD_MARGIN_X, 6))
-                        .corner_radius(CornerRadius::same(ui_theme::RADIUS_CARD))
                         .show(ui, |ui| {
                             ui.set_width(inner_w);
-                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-                            ui.label(egui::RichText::new(if matches!(lang, Lang::Zh) { "连接与采集" } else { "Connection & capture" }).size(ui_theme::FONT_SECTION).strong());
-                            ui.add_space(6.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                            ui.spacing_mut().interact_size.y = 26.0;
                             let ctrl_w = inner_w;
-
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(if lang == Lang::Zh {
+                                    "连接与采集"
+                                } else { "Connection" }).size(14.0).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let tcp = ui.selectable_label(self.tcp_editor_open,
+                                        egui::RichText::new("TCP").size(12.0).color(t.accent))
+                                        .on_hover_text(if lang == Lang::Zh { "手动输入 TCP 地址" } else { "Enter TCP address" });
+                                    if tcp.clicked() {
+                                        self.tcp_editor_open = !self.tcp_editor_open;
+                                    }
+                                });
+                            });
                             let port_text = self
                                 .ports
                                 .get(self.selected_port)
@@ -2337,9 +2243,8 @@ impl SerialToolPanel {
                                 .map(|p| p.display_label().to_owned())
                                 .unwrap_or_else(|| port_text.clone());
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = ui_theme::SPACE_SM;
-                                let refresh_w = ui_theme::CTRL_H;
-                                let port_w = (ctrl_w - refresh_w - ui_theme::SPACE_SM).max(1.0);
+                                let refresh_w = 26.0;
+                                let port_w = (ctrl_w - refresh_w - ui.spacing().item_spacing.x).max(1.0);
                                 let mut next_port = self.selected_port;
                                 egui::ComboBox::from_id_salt("serial_port")
                                     .width(port_w)
@@ -2363,32 +2268,27 @@ impl SerialToolPanel {
                                 if next_port != self.selected_port {
                                     wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.serial_source_lease.clone(),&self.serial_review_lease.clone(),|| self.selected_port = next_port);
                                 }
-                                if ui_theme::secondary_btn_sized(
-                                    ui,
-                                    t,
-                                    "⟳",
-                                    egui::vec2(refresh_w, ui_theme::CTRL_H),
-                                )
-                                .on_hover_text(tr(lang, "btn.refresh_ports"))
-                                .clicked()
-                                {
+                                if sidebar::refresh_button(ui, t, refresh_w, tr(lang, "btn.refresh_ports")).clicked() {
                                     self.refresh_ports(lang);
                                 }
                             });
-                            let manual = ui.add_sized(
-                                [ctrl_w, ui_theme::CTRL_H],
-                                ui_theme::singleline_sized(&mut self.manual_tcp, ctrl_w)
-                                    .hint_text("tcp://192.168.1.89:1234"),
-                            );
-                            if manual.lost_focus() && !self.manual_tcp.trim().is_empty() {
-                                let raw = self.manual_tcp.trim().to_owned();
-                                let device =
-                                    if raw.starts_with("tcp://") || raw.starts_with("TCP://") {
+                            if self.tcp_editor_open {
+                                let address_id = ui.make_persistent_id("serial-tcp-address");
+                                let manual = ui.add_sized(
+                                    [ctrl_w, ui_theme::CTRL_H],
+                                    ui_theme::singleline_sized(&mut self.manual_tcp, ctrl_w)
+                                        .id(address_id)
+                                        .hint_text("tcp://192.168.1.89:1234"),
+                                );
+                                if manual.lost_focus() && !self.manual_tcp.trim().is_empty() {
+                                    let raw = self.manual_tcp.trim().to_owned();
+                                    let device = if raw.starts_with("tcp://") || raw.starts_with("TCP://") {
                                         raw
                                     } else {
                                         format!("tcp://{raw}")
                                     };
-                                self.ensure_listed_device(&device);
+                                    self.ensure_listed_device(&device);
+                                }
                             }
 
                             let baud_display = if self.baud_custom {
@@ -2402,7 +2302,7 @@ impl SerialToolPanel {
                                     }
                                 )
                             } else {
-                                self.baud.clone()
+                                format!("{} baud", self.baud)
                             };
                             egui::ComboBox::from_id_salt("serial_baud")
                                 .width(ctrl_w)
@@ -2454,27 +2354,25 @@ impl SerialToolPanel {
                                 .selected_device()
                                 .is_some_and(|device| self.device_is_open(&device));
                             if selected_open {
-                                let port = self
-                                    .ports
-                                    .get(self.selected_port)
-                                    .map(|p| p.compact_label())
-                                    .unwrap_or_else(|| "-".into());
-                                let live = format!(
-                                    "●  {port}  ·  {}  ·  {}",
-                                    self.baud,
-                                    tr(lang, "status.live")
-                                );
-                                ui.add_sized(
-                                    [ctrl_w, ui_theme::CTRL_H],
-                                    egui::Label::new(egui::RichText::new(&live)
-                                        .size(ui_theme::FONT_CAPTION).color(t.accent)).truncate(),
-                                ).on_hover_text(live);
+                                let device = self.selected_device().unwrap_or_default();
+                                let confirmed = self.ai_confirmed.get(&device);
+                                let status = match confirmed {
+                                    Some(baud) => format!("{}  ·  {baud}", tr(lang, "status.live")),
+                                    None if lang == Lang::Zh => "连接中".into(),
+                                    None => "Connecting".into(),
+                                };
+                                let text = format!("{status}  ·  {device}");
+                                ui.add(egui::Label::new(egui::RichText::new(&text)
+                                    .size(12.0).color(if confirmed.is_some() { t.success } else { t.text_muted }))
+                                    .truncate()).on_hover_text(text);
                             }
 
                             let start_resp = if selected_open {
-                                ui_theme::stop_button(ui, t, tr(lang, "btn.stop"))
+                                ui_theme::stop_btn_sized(ui, t, if lang == Lang::Zh { "停止采集" } else { "Stop capture" },
+                                    egui::vec2(ctrl_w, ui_theme::CTRL_H))
                             } else {
-                                ui_theme::accent_button(ui, t, tr(lang, "btn.start"))
+                                ui_theme::primary_btn_sized(ui, t, if lang == Lang::Zh { "开始采集" } else { "Start capture" },
+                                    egui::vec2(ctrl_w, ui_theme::CTRL_H))
                             };
                             if start_resp.clicked() {
                                 if let Some(device) = self.selected_device() {
@@ -2502,25 +2400,9 @@ impl SerialToolPanel {
                                     tr(lang, "status.ready")
                                 }
                             );
-                            let record_label = if self.recording_settings_open {
-                                if lang == Lang::Zh {
-                                    "记录设置  ▾"
-                                } else {
-                                    "Recording  ▾"
-                                }
-                            } else if lang == Lang::Zh {
-                                "记录设置  ▸"
-                            } else {
-                                "Recording  ▸"
-                            };
-                            if ui_theme::secondary_btn_sized(
-                                ui,
-                                t,
-                                record_label,
-                                egui::vec2(ctrl_w, ui_theme::CTRL_H),
-                            )
-                            .on_hover_text(summary)
-                            .clicked()
+                            if sidebar::disclosure(ui, t, ctrl_w, self.recording_settings_open,
+                                if lang == Lang::Zh { "记录设置" } else { "Recording" })
+                                .on_hover_text(summary).clicked()
                             {
                                 self.recording_settings_open = !self.recording_settings_open;
                             }
@@ -2576,163 +2458,41 @@ impl SerialToolPanel {
                                     ui_theme::singleline_sized(&mut self.live_dir, ctrl_w),
                                 );
 
-                                let (browse, open) = sidebar::action_pair(
-                                    ui, t, ctrl_w, &tr(lang, "btn.browse_dir"), &tr(lang, "btn.open_log"), true,
-                                );
-                                if browse.clicked() { self.browse_dir(); }
-                                if open.clicked() { self.open_files(); }
+                                if ui.add_sized(
+                                    [ctrl_w, ui_theme::CTRL_H],
+                                    egui::Button::new(if lang == Lang::Zh { "选择保存目录" } else { "Choose save folder" })
+                                        .stroke(Stroke::NONE),
+                                ).clicked()
+                                {
+                                    self.browse_dir();
+                                }
                             }
                         });
-                    paint_sidebar_card_border(ui, g1.response.rect, card_w, t.border);
+                    ui.painter().hline(connection.response.rect.x_range(),
+                        connection.response.rect.bottom(), Stroke::new(1.0_f32, t.divider));
 
-                    ui.add_space(3.0);
-
-                    // Group 2: log directory browser — same fixed width as Group 1.
-                    let browser_h = (side_inner.bottom() - ui.cursor().min.y).max(160.0);
+                    // The directory continues on the same surface, with one separator.
+                    let browser_h = ui.available_height().max(176.0);
                     let browser_rect =
                         egui::Rect::from_min_size(ui.cursor().min, egui::vec2(card_w, browser_h));
                     ui.advance_cursor_after_rect(browser_rect);
-                    crate::theme::scope_in_allocated_rect(
-                        ui,
-                        egui::UiBuilder::new()
-                            .max_rect(browser_rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                        |ui| {
-                            ui.set_min_size(browser_rect.size());
-                            ui.set_max_size(browser_rect.size());
-                            ui.set_clip_rect(browser_rect.intersect(ui.clip_rect()));
-                            ui.set_width(card_w);
-                            // Fill first; border painted after so it sits above fill and isn't clipped.
-                            ui.painter().rect_filled(
-                                browser_rect,
-                                CornerRadius::same(ui_theme::RADIUS_CARD),
-                                t.surface_bg,
-                            );
-                            ui.painter().rect_stroke(
-                                browser_rect,
-                                CornerRadius::same(ui_theme::RADIUS_CTRL),
-                                Stroke::new(1.0_f32, t.border),
-                                egui::StrokeKind::Inside,
-                            );
-                            let content = browser_rect
-                                .shrink2(egui::vec2(1.0 + f32::from(CARD_MARGIN_X), 1.0 + 6.0));
-                            crate::theme::scope_in_allocated_rect(
-                                ui,
-                                egui::UiBuilder::new()
-                                    .max_rect(content)
-                                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                                |ui| {
-                                    ui.set_width(content.width());
-                                    ui.set_max_width(content.width());
-                                    ui.set_min_height(content.height());
-                                    ui.set_clip_rect(content.intersect(ui.clip_rect()));
-                                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-                                    let ctrl_w = content.width().max(1.0);
+                    use crate::sidebar_file_tree::view;
+                    view::panel(ui, browser_rect, t, |ui| {
+                        let actions = view::header(ui, t, lang, view::Kind::Serial, &mut self.browser_dir);
+                        if actions.commit {
+                            self.refresh_log_browser();
+                            self.persist_open_log_files();
+                        }
+                        if actions.browse { self.browse_log_browser_dir(); }
+                        if actions.refresh && !actions.commit { self.refresh_log_browser(); }
 
-                                    ui.label(
-                                        egui::RichText::new(tr(lang, "log.browser_dir"))
-                                            .size(ui_theme::FONT_SECTION)
-                                            .strong()
-                                            .color(t.text_primary),
-                                    );
-                                    let browser_edit = ui.add_sized(
-                                        [ctrl_w, ui_theme::CTRL_H],
-                                        ui_theme::singleline_sized(&mut self.browser_dir, ctrl_w)
-                                            .hint_text(if lang==Lang::Zh{"日志文件夹路径"}else{"Log folder path"}),
-                                    );
-                                    if browser_edit.lost_focus() {
-                                        self.refresh_log_browser();
-                                        self.persist_open_log_files();
-                                    }
-
-                                    let (browse, refresh) = sidebar::action_pair(
-                                        ui, t, ctrl_w, &tr(lang, "btn.browse_dir"), &tr(lang, "btn.refresh_browser"), true,
-                                    );
-                                    if browse.clicked() { self.browse_log_browser_dir(); }
-                                    if refresh.clicked() { self.refresh_log_browser(); }
-
-                                    self.ensure_log_browser_fresh();
-
-                                    if self.browser_dir.trim().is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(tr(lang, "log.browser_hint"))
-                                                    .size(11.0)
-                                                    .color(t.text_muted),
-                                            )
-                                            .wrap(),
-                                        );
-                                    } else if self.browser_folders.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(tr(lang, "log.browser_empty"))
-                                                    .size(11.0)
-                                                    .color(t.text_muted),
-                                            )
-                                            .wrap(),
-                                        );
-                                    } else {
-                                        let list_h = ui.available_height().max(72.0);
-                                        let mut open_path: Option<PathBuf> = None;
-                                        // Solid bar: floating overlay is easy to miss on this
-                                        // narrow card, so overflow looked like clipped names.
-                                        ui.spacing_mut().scroll.floating = false;
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("log_browser_tree")
-                                            .max_height(list_h)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                let list_w = ui.available_width().max(1.0);
-                                                ui.set_min_width(list_w);
-                                                ui.spacing_mut().item_spacing.y = 2.0;
-                                                for folder in &self.browser_folders {
-                                                    let header = format!(
-                                                        "{}  ({})",
-                                                        folder.name,
-                                                        folder.files.len()
-                                                    );
-                                                    egui::CollapsingHeader::new(
-                                                        egui::RichText::new(header)
-                                                            .size(12.0)
-                                                            .strong()
-                                                            .color(t.text_primary),
-                                                    )
-                                                    .id_salt((
-                                                        "log-browser-folder",
-                                                        folder.name.as_str(),
-                                                    ))
-                                                    .default_open(false)
-                                                    .show(ui, |ui| {
-                                                        let row_w = ui
-                                                            .available_width()
-                                                            .min(list_w)
-                                                            .max(1.0);
-                                                        ui.set_min_width(row_w);
-                                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                                        for (name, path) in &folder.files {
-                                                            let resp = log_browser_file_row(
-                                                                ui,
-                                                                name,
-                                                                row_w,
-                                                                t.text_primary,
-                                                            );
-                                                            if resp.clicked() {
-                                                                open_path = Some(path.clone());
-                                                            }
-                                                        }
-                                                    });
-                                                }
-                                                // Keep the last row above the card clip edge.
-                                                ui.add_space(8.0);
-                                            });
-                                        if let Some(path) = open_path {
-                                            self.open_browser_file(path);
-                                        }
-                                    }
-                                },
-                            ); // end browser content
-                        },
-                    ); // end browser card scope
+                        self.ensure_log_browser_fresh();
+                        let active_path = self.tabs.get(self.active_tab)
+                            .and_then(|tab| tab.filepath.as_deref());
+                        if let Some(path) = self.browser_folders.show(ui, t, lang, active_path) {
+                            self.open_browser_file(path);
+                        }
+                    });
                     }); // scroll controls on short windows
                 },
             ); // end sidebar scope_builder
@@ -2747,11 +2507,10 @@ impl SerialToolPanel {
                     ui.set_max_width(content_rect.width());
                     ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
                     Frame::NONE
-                        .fill(t.surface_bg)
-                        .inner_margin(Margin::same(6))
-                        .corner_radius(CornerRadius::same(ui_theme::RADIUS_CARD))
-                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .fill(t.header_bg)
+                        .inner_margin(Margin { left: 0, right: 0, top: 3, bottom: 0 })
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             ui.set_min_height(ui.available_height().max(1.0));
                             ui.set_width(ui.available_width());
 
@@ -2772,18 +2531,31 @@ impl SerialToolPanel {
                             // Match LogTabPage toolbar row (checkbox / filter) height & type size.
                             const TAB_ROW_H: f32 = ui_theme::CTRL_H;
                             const TAB_CTRL_H: f32 = ui_theme::CTRL_H;
-                            const TAB_FONT: f32 = ui_theme::FONT_CAPTION;
+                            const TAB_FONT: f32 = ui_theme::FONT_BODY;
                             const NAV_W: f32 = ui_theme::CTRL_H;
                             const TAB_TITLE_W: f32 = 132.0;
                             const TAB_CLOSE_W: f32 = 22.0;
-                            let row_w = ui.available_width();
+                            let lane_width = ui.available_width();
+                            let open_label = if lang == Lang::Zh { "打开文件" } else { "Open file" };
+                            let ai_label = if lang == Lang::Zh { "AI 窗口" } else { "AI window" };
+                            let action_width = |text: &str| ui.painter().layout_no_wrap(
+                                text.into(), egui::FontId::proportional(13.0), t.text_primary,
+                            ).size().x.ceil() + 20.0;
+                            let ai_width = action_width(ai_label);
+                            let open_width = action_width(open_label);
+                            let tools_width = ai_width + open_width + 2.0 * ui_theme::SPACE_SM;
+                            let separate = lane_width < tools_width + 190.0;
+                            let row_w = if separate { lane_width } else { lane_width - tools_width };
+                            let mut open_file = false;
+                            let mut toggle_ai = false;
                             let tab_piece = TAB_TITLE_W + TAB_CLOSE_W;
-                            let tab_stride = tab_piece + ui_theme::SPACE_SM;
+                            const TAB_GAP: f32 = 3.0;
+                            let tab_stride = tab_piece + TAB_GAP;
                             let content_w = if self.tabs.is_empty() {
                                 0.0
                             } else {
                                 self.tabs.len() as f32 * tab_piece
-                                    + (self.tabs.len().saturating_sub(1) as f32) * ui_theme::SPACE_SM
+                                    + (self.tabs.len().saturating_sub(1) as f32) * TAB_GAP
                             };
                             let overflow = content_w > row_w + 0.5;
                             let nav_reserve = if overflow {
@@ -2791,14 +2563,33 @@ impl SerialToolPanel {
                             } else {
                                 0.0
                             };
-                            let tab_lane_w = (row_w - nav_reserve).max(80.0);
+                            let tab_lane_w = (row_w - nav_reserve).max(1.0);
+                            let actions = |ui: &mut egui::Ui| {
+                                let toggle = ui.add_sized([ai_width, 26.0], egui::Button::new(
+                                    egui::RichText::new(ai_label).size(13.0).color(t.accent).strong())
+                                    .fill(t.accent_soft).stroke(if self.ai_chat.open {
+                                        Stroke::new(1.0_f32, t.accent)
+                                    } else { Stroke::NONE })).clicked();
+                                let open = ui.add_sized([open_width, 26.0], egui::Button::new(
+                                    egui::RichText::new(open_label).size(13.0)).frame(false)).clicked();
+                                (open, toggle)
+                            };
+                            if separate {
+                                (open_file, toggle_ai) = ui.allocate_ui_with_layout(
+                                    egui::vec2(lane_width, TAB_ROW_H),
+                                    egui::Layout::right_to_left(egui::Align::Center), actions,
+                                ).inner;
+                            }
                             ui.allocate_ui_with_layout(
-                                egui::vec2(row_w, TAB_ROW_H),
+                                egui::vec2(lane_width, TAB_ROW_H),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                 ui.set_min_height(TAB_ROW_H);
                                 ui.set_max_height(TAB_ROW_H);
                                 ui.spacing_mut().item_spacing.x = ui_theme::SPACE_SM;
+                                if !separate {
+                                    (open_file, toggle_ai) = actions(ui);
+                                }
                                 let scroll_step = 180.0_f32;
 
                                 // Arrows only when tabs overflow. right-to-left draws ▶ then ◀.
@@ -2837,7 +2628,7 @@ impl SerialToolPanel {
 
                                 // Remaining width is a fixed lane for scrolling tabs.
                                 let scroll_w =
-                                    tab_lane_w.min((ui.available_width() - 2.0).max(80.0));
+                                    tab_lane_w.min(ui.available_width().max(1.0));
                                 let scroll_out = ui
                                     .allocate_ui_with_layout(
                                         egui::vec2(scroll_w, TAB_ROW_H),
@@ -2861,16 +2652,10 @@ impl SerialToolPanel {
                                                         for (i, tab) in self.tabs.iter().enumerate() {
                                                             let selected = self.active_tab == i;
                                                             let (fill, fg) = if selected {
-                                                                (t.surface_bg, t.text_primary)
+                                                                (t.accent_soft, t.text_primary)
                                                             } else {
                                                                 (t.tab_inactive_bg, t.tab_inactive_text)
                                                             };
-                                                            let stroke = if selected {
-                                                                Stroke::new(2.0_f32, t.accent)
-                                                            } else {
-                                                                Stroke::new(1.0_f32, t.border)
-                                                            };
-
                                                             // One exact rect per tab. Nested Buttons
                                                             // negotiated their own natural heights
                                                             // after a file was loaded, so the title
@@ -2897,24 +2682,15 @@ impl SerialToolPanel {
                                                                 CornerRadius::same(ui_theme::RADIUS_CTRL),
                                                                 fill,
                                                             );
-                                                            ui.painter().rect_stroke(
-                                                                tab_rect,
-                                                                CornerRadius::same(ui_theme::RADIUS_CTRL),
-                                                                stroke,
-                                                                egui::StrokeKind::Inside,
-                                                            );
-                                                            if i > 0 {
-                                                                ui.painter().vline(
-                                                                    close_rect.left(),
-                                                                    close_rect.top()..=close_rect.bottom(),
-                                                                    Stroke::new(1.0_f32, t.border),
-                                                                );
-                                                            }
                                                             let title_resp = ui.interact(
                                                                 title_rect,
                                                                 ui.id().with(("tab_title", i)),
                                                                 egui::Sense::click(),
                                                             );
+                                                            let title_resp = title_resp.on_hover_text(tab.filepath.as_deref().unwrap_or(&tab.title));
+                                                            if title_resp.hovered() && !selected {
+                                                                ui.painter().rect_filled(tab_rect, 5, t.button_bg);
+                                                            }
                                                             if title_resp.clicked() {
                                                                 activate_idx = Some(i);
                                                             }
@@ -2935,14 +2711,14 @@ impl SerialToolPanel {
                                                             }
                                                             ui.painter().with_clip_rect(title_rect).text(
                                                                 egui::pos2(
-                                                                    title_rect.left() + 4.0,
+                                                                    title_rect.left() + 9.0,
                                                                     title_rect.center().y,
                                                                 ),
                                                                 egui::Align2::LEFT_CENTER,
                                                                 elide_tab_title_to_width(
                                                                     ui,
                                                                     &tab.display_title(),
-                                                                    title_rect.width() - 8.0,
+                                                                    title_rect.width() - 13.0,
                                                                     egui::FontId::proportional(TAB_FONT),
                                                                     &mut elide_cache,
                                                                 ),
@@ -2971,13 +2747,6 @@ impl SerialToolPanel {
                                                             } else {
                                                                 None
                                                             };
-                                                            if selected {
-                                                                ui.painter().hline(
-                                                                    tab_rect.left()..=tab_rect.right(),
-                                                                    tab_rect.bottom() - 1.0,
-                                                                    Stroke::new(2.0_f32, t.accent),
-                                                                );
-                                                            }
                                                             let tab_count = self.tabs.len();
                                                             let add_tab_menu =
                                                                 |ui: &mut egui::Ui,
@@ -3064,7 +2833,9 @@ impl SerialToolPanel {
                                                                 });
                                                             }
 
-                                                            ui.add_space(4.0);
+                                                            if i + 1 < self.tabs.len() {
+                                                                ui.add_space(TAB_GAP);
+                                                            }
                                                         }
                                                         self.tab_elide_cache = elide_cache;
                                                     });
@@ -3124,18 +2895,22 @@ impl SerialToolPanel {
                                 }
                             }
 
-                            ui.add_space(1.0);
-
+                            if open_file { self.open_files(); }
+                            if toggle_ai {
+                                if self.ai_chat.open { self.ai_chat.close(); } else { self.ai_chat.open = true; }
+                                ui.ctx().request_repaint();
+                            }
                             let idx =
                                 self.active_tab.min(self.tabs.len().saturating_sub(1));
+                            let device = if idx == 0 {
+                                self.primary_device.as_deref()
+                            } else {
+                                self.extras.iter().find(|link| link.tab == idx).map(|link| link.device.as_str())
+                            };
+                            let receiving = device.is_some_and(|port| self.ai_confirmed.contains_key(port));
                             if let Some(page) = self.tabs.get_mut(idx) {
                                 page.set_edit_source_lease(self.serial_source_lease.clone());
-                                page.set_ai_visible(self.ai_chat.open);
-                                page.ui(ui, lang, t);
-                                if page.take_ai_toggle() {
-                                    if self.ai_chat.open { self.ai_chat.close(); } else { self.ai_chat.open = true; }
-                                    ui.ctx().request_repaint();
-                                }
+                                page.ui(ui, lang, t, receiving);
                             }
                         });
                 },
@@ -3149,7 +2924,13 @@ impl SerialToolPanel {
 
     pub fn on_exit(&mut self) {
         self.ai_chat.close();
+        for link in &self.extras { link.stop.store(true, Ordering::SeqCst); }
         self.stop_monitor(self.last_lang);
+        let start=Instant::now();
+        while self.retiring.as_ref().is_some_and(|h|!h.is_finished()) && start.elapsed()<Duration::from_secs(2){
+            thread::sleep(Duration::from_millis(5));
+        }
+        if let Err(e)=self.reap_writer(){tracing::error!("recording not confirmed on exit: {e}");}
         self.persist_open_log_files();
     }
 
@@ -3288,61 +3069,9 @@ impl SerialToolPanel {
     }
 }
 
-fn open_live_writer(path: &Path) -> std::io::Result<BufWriter<File>> {
+fn open_live_writer(path: &Path) -> std::io::Result<Recorder> {
     let f = OpenOptions::new().create(true).append(true).open(path)?;
-    Ok(BufWriter::with_capacity(64 * 1024, f))
-}
-
-/// Draw sidebar card border with Inside stroke so the right edge stays visible.
-fn paint_sidebar_card_border(ui: &egui::Ui, rect: egui::Rect, card_w: f32, border: Color32) {
-    let mut r = rect;
-    r.set_width(card_w);
-    ui.painter().rect_stroke(
-        r,
-        CornerRadius::same(6),
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
-}
-
-/// One-line, left-aligned, truncated file row with full-name tooltip.
-fn log_browser_file_row(
-    ui: &mut egui::Ui,
-    name: &str,
-    row_w: f32,
-    color: Color32,
-) -> egui::Response {
-    let row_h = 18.0_f32;
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(row_w.max(1.0), row_h), egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        if resp.hovered() {
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(3),
-                Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 40),
-            );
-        }
-        // Left-aligned single-line label; truncate overflow with ellipsis.
-        crate::theme::scope_in_allocated_rect(
-            ui,
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-                ui.set_min_width(rect.width());
-                ui.set_max_width(rect.width());
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(egui::RichText::new(name).size(12.0).color(color))
-                        .truncate()
-                        .selectable(false),
-                );
-            },
-        );
-    }
-    resp.on_hover_text(name)
+    Recorder::start(BufWriter::with_capacity(64 * 1024, f))
 }
 
 fn elide_tab_title(title: &str, max_chars: usize) -> String {
@@ -3541,6 +3270,22 @@ impl Drop for SerialWorkerExit {
     }
 }
 
+fn send_serial_data(tx: &Sender<SerialEvent>, mut event: SerialEvent, mut stopped: impl FnMut() -> bool) -> bool {
+    loop {
+        if stopped() { return false; }
+        // The sole producer leaves two FIFO slots for a terminal error and release.
+        if tx.len() >= SERIAL_EVENT_CAPACITY {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        match tx.send_timeout(event, Duration::from_millis(20)) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(pending)) => event = pending,
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 fn serial_worker(
     port: String,
     baud: u32,
@@ -3575,7 +3320,7 @@ fn serial_worker(
         ctx.request_repaint();
     }
     let mut last_stamp = Local::now().naive_local() - chrono::Duration::milliseconds(1);
-    while !stop.load(Ordering::SeqCst) {
+    let service_stop = |exit: &mut SerialWorkerExit| {
         if let Ok(command) = reviewed_stop_rx.try_recv() {
             let result=if command.command.target.session == session_id.to_string() && command.command.target.port == port {
                 command.claim(&stop)
@@ -3585,12 +3330,22 @@ fn serial_worker(
             };
             if result.is_ok() {exit.claimed_stop=Some((command.gate.clone(),command.command.id));}
             let _=command.reply.try_send(result.map_err(str::to_owned));
-            if stop.load(Ordering::SeqCst) {break;}
+
         }
-        while let Ok(bytes) = write_rx.try_recv() {
+        stop.load(Ordering::SeqCst)
+    };
+    while !stop.load(Ordering::SeqCst) {
+        if service_stop(&mut exit) { break; }
+        for _ in 0..8 {
+            if service_stop(&mut exit) { return; }
+            let Ok(bytes) = write_rx.try_recv() else { break };
             if let Err(e) = exit.session.as_mut().expect("session opened").write_bytes(&bytes) {
                 let update = source_lease.begin_update();
-                if !publish_serial_state(&tx, SerialEvent::Error(e.to_string()), update, &stop, &source_lease) { return; }
+                let event = SerialEvent::StateChange(Box::new(SerialEvent::Error(e.to_string())), update);
+                if !send_serial_data(&tx, event, || service_stop(&mut exit)) {
+                    if !stop.load(Ordering::SeqCst) { source_lease.invalidate_permanently(); }
+                    return;
+                }
                 if let Some(ctx) = &repaint { ctx.request_repaint(); }
             }
         }
@@ -3616,7 +3371,7 @@ fn serial_worker(
                             );
                             let line =
                                 format!("{} {}", next_strict_timestamp(&mut last_stamp), payload);
-                            if tx.send(SerialEvent::Line(line)).is_err() {
+                            if !send_serial_data(&tx, SerialEvent::Line(line), || service_stop(&mut exit)) {
                                 return;
                             }
                         }
@@ -3624,7 +3379,7 @@ fn serial_worker(
                             let payload = strip_tx_prefix(&line);
                             let stamped =
                                 format!("{} {}", next_strict_timestamp(&mut last_stamp), payload);
-                            if tx.send(SerialEvent::Line(stamped)).is_err() {
+                            if !send_serial_data(&tx, SerialEvent::Line(stamped), || service_stop(&mut exit)) {
                                 return;
                             }
                         }
@@ -3849,4 +3604,19 @@ mod tests {
         let missing = panel.api_lines_get(&json!({ "port": "COM9", "from_row": 0 }));
         assert!(!missing.ok);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn serial_pressure_rejects_overload_and_interrupts_blocked_line() {
+    let (tx, _rx) = bounded(SERIAL_WRITE_SLOTS);
+    for _ in 0..SERIAL_WRITE_SLOTS { queue_serial_write(&tx, vec![0; SERIAL_WRITE_BYTES]).unwrap(); }
+    assert_eq!(queue_serial_write(&tx, vec![1]), Err("SERIAL.WRITE_QUEUE_FULL"));
+    assert_eq!(queue_serial_write(&tx, vec![0; SERIAL_WRITE_BYTES + 1]), Err("SERIAL.WRITE_TOO_LARGE"));
+    let (tx, _rx) = bounded(1);
+    tx.send(SerialEvent::Line("retained".into())).unwrap();
+    let mut checks = 0;
+    let started = std::time::Instant::now();
+    assert!(!send_serial_data(&tx, SerialEvent::Line("blocked".into()), || { checks += 1; checks >= 2 }));
+    println!("full RX stop poll: {:?}", started.elapsed());
 }

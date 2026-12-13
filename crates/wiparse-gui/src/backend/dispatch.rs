@@ -133,35 +133,22 @@ fn parse_file(method: &str, params: &Value) -> InvokeReply {
         Some(p) if !p.is_empty() => p,
         _ => return err(method, "missing path"),
     };
-    let limit = params
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize);
-    match fs::read_to_string(path) {
-        Ok(text) => ok(method, parse_many(text.lines(), limit)),
-        Err(e) => err(method, &e.to_string()),
+    for name in ["limit","offset"] {
+        if !params[name].is_null() && !params[name].is_u64(){return err(method,"limit and offset must be nonnegative integers");}
+    }
+    let limit=params["limit"].as_u64().map(|n|n as usize);
+    match wiparse_core::parse_page::file(path,limit,params["offset"].as_u64().unwrap_or(0) as usize) {
+        Ok(page)=>ok(method,page),Err(e)=>err(method,&e)
     }
 }
 
-fn parse_many<'a>(lines: impl Iterator<Item = &'a str>, limit: Option<usize>) -> Value {
-    let mut qi = Vec::new();
-    let mut metrics = Vec::new();
-    for (i, line) in lines.enumerate() {
-        if limit.is_some_and(|n| i >= n) {
-            break;
-        }
-        if let Some(m) = parse_metric_frame(line) {
-            metrics.push(m);
-        } else if line.contains("ASK ") || line.contains("FSK ") {
-            qi.push(parse_qi_line(line));
-        }
-    }
-    json!({
-        "qi": qi,
-        "metrics": metrics,
-        "qi_count": qi.len(),
-        "metrics_count": metrics.len()
-    })
+#[cfg(test)]
+#[test]
+fn parse_api_physical_lines(){
+    let dir=tempfile::tempdir().unwrap(); let p=dir.path().join("a.txt");
+    std::fs::write(&p,b"\n\xff\nASK 01\n").unwrap();
+    assert_eq!(parse_file("parse.file",&json!({"path":p,"limit":1})).data["lines_read"],1);
+    assert!(parse_file("parse.file",&json!({"path":p,"limit":2})).error.unwrap().contains("line 2"));
 }
 
 fn db_conn() -> Result<rusqlite::Connection, String> {

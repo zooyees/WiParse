@@ -171,7 +171,7 @@ test('project recording preserves raw evidence and does not send instrument or e
     evidence:{e1:{source:'trace',coordinate:'sample_0based',position:0,raw:'1.03'}}};
   fs.writeFileSync(path.join(dir,'captures/bench1.json'),JSON.stringify(data));
   const result=await execute(b,{root,dir:path.join(dir,'result'),captureRoot:dir,client:{request(){throw Error('unexpected call');}}});
-  assert.equal(result.execution_status,'completed');
+  assert.equal(result.execution_status,'completed',JSON.stringify(result.errors));
   assert.equal(result.cases[0].checks[0].reason_code,'CAPTURE.OBSERVED_REVIEW_REQUIRED');
   assert.equal(result.product_verdict,'INCONCLUSIVE');
   assert.equal(result.cases[1].checks[0].reason_code,'CAPTURE.RAW_EVIDENCE_MISSING');

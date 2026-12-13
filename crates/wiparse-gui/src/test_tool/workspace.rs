@@ -33,7 +33,6 @@ pub(super) struct Workspace {
     original: Value,
     original_revision: u64,
     original_sha: String,
-    result_ref: Option<String>,
     pub(super) api_binding: Option<Value>,
     selected: HashSet<String>,
     current: String,
@@ -118,6 +117,16 @@ fn control_run_matches(control: &Option<(String, Value, String)>, host: Option<&
 }
 struct AgentDraft {id:String,binding:String,config:String,revision:u64,sha:String,candidate:Value,changes:Value,validation:std::sync::Arc<std::sync::Mutex<Value>>,cancelled:std::sync::Arc<std::sync::atomic::AtomicBool>}
 impl Workspace {
+    pub(super) fn invalidate_form_target(&mut self) {
+        if self.rx.is_none() && !self.dirty() {
+            *self = Self::default();
+            return;
+        }
+        self.api_binding = None;
+        self.key.clear();
+        self.snapshot["preflight"]["valid"] = json!(false);
+        self.agent_draft = None;
+    }
     /// UI-local facts only; no plugin data, configuration values or physical status.
     pub(super) fn review_ui_state(&self)->Value {
         json!({"editor_open":!self.current.is_empty(),"selection_count":self.selected.len(),
@@ -293,7 +302,7 @@ fn run_worker(node: String, request: Value) -> Result<Value, String> {
     Ok(value)
 }
 impl TestToolPanel {
-    fn workspace_external_update_pending(&self)->bool {
+    pub(super) fn workspace_external_update_pending(&self)->bool {
         self.hub_api_mutations.load(Ordering::Acquire)>0
             || self.workspace.api_epoch != self.hub_api_epoch.load(Ordering::Acquire)
             || self.workspace.reload
@@ -723,13 +732,7 @@ impl TestToolPanel {
                             self.workspace.api_binding = None;
                         }
                         "result.get" => {
-                            let expected = format!(
-                                "{}:{}:{}",
-                                data["config_id"], data["run_id"], data["attempt"]
-                            );
-                            if data["config_id"] == self.workspace.matrix_current
-                                && expected == self.workspace.result_key
-                            {
+                            if self.workspace.accepts_detail(&data) {
                                 self.workspace.result_details = data;
                             }
                         }
@@ -993,17 +996,15 @@ impl TestToolPanel {
             self.workspace_send(method, params);
         }
     }
+    fn workspace_identity(&self,plugin:&PluginInfo)->String{
+        json!([plugin.id,self.effective_project_id(),self.hub_report_name(plugin),self.data_root_resolved()]).to_string()
+    }
     pub(super) fn paint_workspace(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
         self.workspace_poll(ui.ctx());
         let Some(plugin) = self.selected_plugin().cloned() else {
             return;
         };
-        let key = format!(
-            "{}:{}:{}",
-            plugin.id,
-            self.effective_project_id(),
-            self.hub_report_name(&plugin)
-        );
+        let key = self.workspace_identity(&plugin);
         let ordered: std::collections::BTreeMap<_, _> = self.param_values.iter().collect();
         let fingerprint = serde_json::to_string(&ordered).unwrap_or_default();
         if self.workspace.key != key && !self.workspace.dirty() && self.workspace.rx.is_none() {
@@ -1135,7 +1136,12 @@ impl TestToolPanel {
         let zh = matches!(lang, Lang::Zh);
         let text = |cn, en| if zh { cn } else { en };
         let running = self.job.is_some();
+        let issue = self.form_issue(lang);
         let busy = self.workspace.rx.is_some();
+        let allow_launch = !running && !busy && !self.market_mutating
+            && issue.is_none() && !self.selection_hidden();
+        let preflight_supported = self.selected_plugin().is_some_and(|p| p.supports("preflight"));
+        let run_supported = self.selected_plugin().is_some_and(|p| p.supports("run"));
         let supported =
             self.workspace.snapshot["ui"]["execution_controls"]["pause_mode"] == "between_items";
         let state = self.workspace.snapshot["matrix"]["control"]["state"]
@@ -1178,10 +1184,9 @@ impl TestToolPanel {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = ui_theme::SPACE_SM;
-                    if ui
+                    if preflight_supported && ui
                         .add_enabled(
-                            !running
-                                && !busy
+                            allow_launch
                                 && !self.workspace.dirty()
                                 && !self.workspace.selected.is_empty(),
                             egui::Button::new(text("预检", "Preflight")),
@@ -1190,9 +1195,9 @@ impl TestToolPanel {
                     {
                         launch = Some(true);
                     }
-                    if ui
+                    if run_supported && ui
                         .add_enabled(
-                            !running && !busy && ready,
+                            allow_launch && ready,
                             egui::Button::new(
                                 RichText::new(text("▶ 启动测试", "▶ Start test"))
                                     .color(tokens.accent_text),
@@ -1264,6 +1269,15 @@ impl TestToolPanel {
                     }));
                 });
             });
+        if !running {
+            if let Some(issue) = issue {
+                ui.add(egui::Label::new(RichText::new(&issue).color(tokens.stop_bg)).truncate()).on_hover_text(issue);
+            } else if self.workspace.selected.is_empty() && !busy {
+                ui.label(RichText::new(text("在配置或测试矩阵中勾选测试项后即可预检。", "Select items in Configurations or Test matrix to enable preflight.")).color(tokens.text_muted));
+            } else if run_supported && !preflight_supported && !ready {
+                ui.weak(text("启动需要预检，此插件未声明预检。", "Start requires preflight, which this plugin does not declare."));
+            }
+        }
         if let Some(preflight) = launch {
             self.preflight_only = preflight;
             if let Err(error) = self.start_selected(lang) {
@@ -2197,7 +2211,7 @@ impl TestToolPanel {
         if let Some(warnings) = self.workspace.warnings.as_array() {
             for warning in warnings {
                 ui.colored_label(
-                    egui::Color32::YELLOW,
+                    ui.visuals().warn_fg_color,
                     warning["message"].as_str().unwrap_or("Warning"),
                 );
             }
@@ -2532,7 +2546,7 @@ fn form(
             .contains(&widget)
         {
             ui.colored_label(
-                egui::Color32::YELLOW,
+                ui.visuals().warn_fg_color,
                 if zh {
                     "此可选控件尚不支持，已使用类型化表单"
                 } else {
@@ -2617,7 +2631,7 @@ fn form(
             }
             if !text.is_empty() && !choices.iter().any(|(id, _)| id == &text) {
                 ui.colored_label(
-                    egui::Color32::YELLOW,
+                    ui.visuals().warn_fg_color,
                     if zh {
                         "此引用尚未解析，请在预检前确认"
                     } else {
@@ -3361,9 +3375,16 @@ fn has_reference(root: &Value, id: &str, item: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    pub(super) fn fixture(count: usize) -> TestToolPanel {
+    #[cfg(windows)]
+    pub(in crate::test_tool) fn matrix_capture() -> TestToolPanel {
+        let mut panel=fixture(5);
+        panel.pending_station_merge=false;
+        panel.workspace.tab=1;
+        panel
+    }
+    pub(in crate::test_tool) fn fixture(count: usize) -> TestToolPanel {
         let mut cfg = AppConfig::default();
         cfg.apps.test_tool.plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-tools/plugins")
@@ -3385,12 +3406,7 @@ mod tests {
         let items:Vec<_>=(0..count).map(|n|json!({"id":format!("case_{n:03}"),"name":format!("测试配置 / Test {n:03}"),"revision":3,"enabled":true,"tags":["smoke"],"status":"valid","sha256":"abc"})).collect();
         let matrix:Vec<_>=(0..count).map(|n|json!({"id":format!("case_{n:03}"),"name":format!("测试配置 / Test {n:03}"),"tags":["smoke"],"order":n,"selected":true,"status":if n<5{"pass"}else{"pending"},"phase":"inspect","progress":if n<5{1.0}else{0.0},"attempt":1,"elapsed_s":0.02,"message":"","result_ref":null})).collect();
         panel.workspace = Workspace {
-            key: format!(
-                "{}:{}:{}",
-                plugin.id,
-                panel.effective_project_id(),
-                panel.hub_report_name(&plugin)
-            ),
+            key: panel.workspace_identity(&plugin),
             snapshot: json!({"schema":schema,"documents":{},"ui":layout,"items":items,"total":count,"archives":[],"preflight":{"valid":true,"revision":"frozen-manifest"},"matrix":{"available":true,"revision":7,"run_id":"demo","items":matrix,"summary":{"total":count,"selected":count,"pass":count.min(5),"pending":count.saturating_sub(5),"running":0,"fail":0,"error":0,"aborted":0}}}),
             current: "case_000".into(),
             original_revision: 3,
@@ -3843,21 +3859,11 @@ fn fpga_plugin_workspace_visual_verification() {
                 .collect();
             let plugin = panel.selected_plugin().unwrap().clone();
             panel.workspace = Workspace {
-                key: format!(
-                    "{}:{}:{}",
-                    plugin.id,
-                    panel.effective_project_id(),
-                    panel.hub_report_name(&plugin)
-                ),
+                key: panel.workspace_identity(&plugin),
                 snapshot: fixture["workspace"].clone(),
                 matrix_current: fixture["record"]["config_id"].as_str().unwrap().into(),
                 result_details: fixture["details"].clone(),
-                result_key: format!(
-                    "{}:{}:{}",
-                    fixture["record"]["config_id"],
-                    fixture["workspace"]["matrix"]["run_id"],
-                    fixture["workspace"]["matrix"]["items"][0]["attempt"]
-                ),
+                result_key: project_matrix::item_key(&fixture["record"]["config_id"],&fixture["workspace"]["matrix"]["run_id"],&fixture["workspace"]["matrix"]["items"][0]),
                 project_document: fixture["workspace"]["project_config"]["value"].clone(),
                 project_original: fixture["workspace"]["project_config"]["value"].clone(),
                 current: fixture["record"]["config_id"].as_str().unwrap().into(),

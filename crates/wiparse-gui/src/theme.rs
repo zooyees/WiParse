@@ -639,11 +639,27 @@ pub fn status_line(ui: &mut egui::Ui, t: &Tokens, tone: StatusTone, text: &str) 
     ui.painter()
         .circle_filled(rect.center(), 3.5, color);
     ui.add_space(SPACE_XS);
-    ui.label(
-        RichText::new(text)
-            .size(FONT_BODY)
-            .color(t.text_muted),
-    );
+    let font = egui::FontId::proportional(FONT_BODY);
+    let available = ui.available_width();
+    let compact = if text.contains(['/', '\\']) && ui.painter().layout_no_wrap(text.to_owned(), font, t.text_muted).size().x > available {
+        compact_status_path(text)
+    } else { None };
+    let shown = compact.as_deref().unwrap_or(text);
+    ui.add(egui::Label::new(RichText::new(shown).size(FONT_BODY).color(t.text_muted)).truncate())
+        .on_hover_text(text);
+}
+
+// Only shorten a rooted Windows path. Slashes in units and bilingual
+// messages carry meaning and must never be parsed as directory separators.
+fn compact_status_path(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let start = bytes.windows(3).position(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && matches!(w[2], b'/' | b'\\'))
+        .or_else(|| text.find(r"\\"))?;
+    let path_end = text[start..].find(" · ").map_or(text.len(), |n| start+n);
+    let end = text[start..path_end].rfind(['/', '\\'])? + start;
+    let tail = text.get(end + 1..)?;
+    if tail.is_empty() || end <= start { return None; }
+    Some(format!("{}…\\{tail}", &text[..start]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -863,9 +879,16 @@ pub fn error_color(ui:&egui::Ui)->Color32 {if ui.visuals().dark_mode {Tokens::sc
 pub fn contrast_ratio(a:Color32,b:Color32)->f32{fn lum(c:Color32)->f32{let cv=|n:u8|{let v=n as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}};0.2126*cv(c.r())+0.7152*cv(c.g())+0.0722*cv(c.b())}let a=lum(a);let b=lum(b);(a.max(b)+0.05)/(a.min(b)+0.05)}
 /// Preserve the identity of a channel hue while making its chrome label readable.
 pub fn readable_on(color:Color32,background:Color32)->Color32{let mut c=color;let toward=if contrast_ratio(Color32::BLACK,background)>contrast_ratio(Color32::WHITE,background){0.0}else{255.0};for _ in 0..32{if contrast_ratio(c,background)>=4.5{break;}let mix=|v:u8|(v as f32*0.88+toward*0.12).round() as u8;c=Color32::from_rgb(mix(c.r()),mix(c.g()),mix(c.b()));}c}
-/// A shared label column and full-width control column, including narrow sidebars.
-pub fn form_row<R>(ui:&mut egui::Ui,label:&str,body:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<R>{
-    let width=ui.available_width().max(1.);let label_w=(width*0.29).clamp(48.,80.).min(width*0.42);
+/// Align values to a measured label column, stacking fields when space runs out.
+pub fn measured_form_row<R>(
+    ui: &mut egui::Ui, label: &str, label_w: f32,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let width = ui.available_width().max(1.0);
+    if width < label_w + 6.0 + 88.0 {
+        ui.label(label);
+        return ui.horizontal(|ui| body(ui));
+    }
     let(row,_)=ui.allocate_exact_size(egui::vec2(width,CTRL_H),Sense::hover());
     let caption=Rect::from_min_max(row.min,egui::pos2(row.left()+label_w,row.bottom()));
     scope_in_allocated_rect(ui,egui::UiBuilder::new().max_rect(caption).layout(egui::Layout::left_to_right(egui::Align::Center)),|ui|{ui.add(egui::Label::new(label).truncate()).on_hover_text(label);});
@@ -875,7 +898,12 @@ pub fn form_row<R>(ui:&mut egui::Ui,label:&str,body:impl FnOnce(&mut egui::Ui)->
 
 #[cfg(test)]mod contrast_tests{
  use super::*;
+ #[test]fn status_compaction_only_shortens_identifiable_paths(){
+    assert_eq!(compact_status_path("错误 / Failed: V/div"), None);
+    assert_eq!(compact_status_path(r"已加载 D:\long path\sample.csv · 1800 pts/ch"), Some(r"已加载 …\sample.csv · 1800 pts/ch".into()));
+    assert_eq!(compact_status_path(r"Open failed: D:\folder name\sample.wfm"), Some(r"Open failed: …\sample.wfm".into()));
+ }
  #[test]fn semantic_text_and_ctas_have_readable_contrast(){for t in [Tokens::light(),Tokens::scope()]{for bg in [t.panel_bg,t.surface_bg,t.canvas_bg,t.input_bg,t.button_bg]{for (name,c)in [("body",t.text_primary),("muted",t.text_muted),("success",t.success),("warning",t.warning),("error",t.stop_bg),("link",t.accent)]{assert!(contrast_ratio(c,bg)>=4.5,"{name} {c:?} on {bg:?}: {}",contrast_ratio(c,bg));}}for bg in [t.accent_fill,t.stop_fill]{assert!(contrast_ratio(t.accent_text,bg)>=4.5,"CTA {}",contrast_ratio(t.accent_text,bg));}}}
  #[test]fn light_input_outline_and_colored_labels_remain_visible(){let t=Tokens::light();assert!(contrast_ratio(t.border,t.input_bg)>=3.);for c in [Color32::YELLOW,Color32::LIGHT_RED,Color32::from_rgb(0,212,255)]{let adjusted=readable_on(c,t.surface_bg);assert!(contrast_ratio(adjusted,t.surface_bg)>=4.5);}}
- #[test]fn form_controls_share_both_edges_at_narrow_widths(){for width in [160.,200.,248.,340.]{let ctx=egui::Context::default();let _=apply_theme(&ctx,false);let mut rects=Vec::new();let _=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width+16.,400.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|{for label in ["Source","Frames","Threshold"]{form_row(ui,label,|ui|{rects.push(ui.add_sized([ui.available_width(),CTRL_H],egui::TextEdit::singleline(&mut String::new())).rect);});}});});for r in &rects{assert!((r.left()-rects[0].left()).abs()<0.1);assert!((r.right()-rects[0].right()).abs()<0.1);assert!(r.right()<=width+8.1);}}}
+ #[test]fn form_controls_share_both_edges_at_narrow_widths(){for width in [160.,200.,248.,340.]{let ctx=egui::Context::default();let _=apply_theme(&ctx,false);let mut rects=Vec::new();let _=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width+16.,400.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|{for label in ["Source","Frames","Threshold"]{measured_form_row(ui,label,80.,|ui|{rects.push(ui.add_sized([ui.available_width(),CTRL_H],egui::TextEdit::singleline(&mut String::new())).rect);});}});});for r in &rects{assert!((r.left()-rects[0].left()).abs()<0.1);assert!((r.right()-rects[0].right()).abs()<0.1);assert!(r.right()<=width+8.1);}}}
 }

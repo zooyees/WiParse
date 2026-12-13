@@ -24,7 +24,7 @@ impl ExtractCache{
 impl DataAnalysisPanel {
     pub(crate) fn file_dataset(&self, id: &str) -> Option<Arc<Dataset>> {
         let cache = self.extract_cache.lock().ok()?;
-        if cache.query != id
+        if self.imported_quality.as_ref().is_some_and(|q|q["preview_bytes"].is_number()) || cache.query != id
             || self.source != DataSource::File
             || self.is_loading()
             || !cache
@@ -45,6 +45,9 @@ impl DataAnalysisPanel {
         cancel: Arc<AtomicBool>,
     ) -> crate::ai::agent::HostReply {
         use crate::ai::agent::{failure, spawn_work, HostReply};
+        if let Some(quality)=self.imported_quality.as_ref().filter(|q|q["preview_bytes"].is_number()){
+            return HostReply::value(json!({"ok":false,"error":"DATA.PARTIAL_PREVIEW: split the original input or use serial file analysis","data":{"complete":false,"coverage":{"complete":false,"preview_bytes":quality["preview_bytes"],"total_bytes":quality["total"]},"dataset_archive":null,"query_id":null}}))
+        }
         let Some(text) = self
             .file_text
             .clone()
@@ -286,6 +289,23 @@ mod tests {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap()
+    }
+    #[test]
+    fn global_partial_archive_refused(){
+        let mut p=DataAnalysisPanel::new(&AppConfig::default());
+        let mut f=tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut f,b"VIN=555\n").unwrap();f.as_file().set_len(257*1024*1024).unwrap();
+        p.filters[0]="key:VIN".into();p.frame_header.clear();p.series_count=1;
+        p.start_open_file(f.path().into(),Lang::Zh);
+        let ctx=egui::Context::default();
+        for stage in 0..2{
+            for _ in 0..2000{p.poll_pending_load(Lang::Zh);if !p.is_loading(){break}std::thread::sleep(std::time::Duration::from_millis(2));}
+            assert!(!p.is_loading());
+            let reply=p.agent_extract(&json!({"fields":["key:VIN"],"retain_dataset":true}),&ctx,Arc::new(AtomicBool::new(false)));
+            assert!(reply.receiver.is_none());assert_eq!(reply.value["data"]["coverage"]["complete"],false);
+            assert!(reply.value["data"]["dataset_archive"].is_null());assert!(report_dataset(&ctx).is_none());
+            if stage==0{p.start_reparse_job(Lang::Zh);}
+        }
     }
     #[test]
     fn extraction_status_and_source_bound_dataset() {

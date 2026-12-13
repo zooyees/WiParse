@@ -5,12 +5,24 @@ if(fs.existsSync(cases))throw Error('Choose a new verification directory');fs.mk
 const params={config_dir:'recipes/fpga-firmware-test/cases',execution_mode:'simulation',simulation_scenario:process.argv[3]??'pass',loop_count:1};
 const context={pluginDir:path.join(repo,'test-tools/plugins/fpga-firmware-test'),dataRoot:root,project:'default',testId:'FpgaFirmwareTest',params};
 const values=[];for(const filename of fs.readdirSync(path.join(repo,'recipes/fpga-firmware-test/cases')).filter(f=>f.endsWith('.json'))){const value=JSON.parse(fs.readFileSync(path.join(repo,'recipes/fpga-firmware-test/cases',filename)));value.log_capture.duration_s=0.1;value.waveform_captures.forEach(w=>{w.at_s=0.03;w.timeout_s=1;});value.timeout_s=5;fs.writeFileSync(path.join(cases,filename),JSON.stringify(value,null,2)+'\n');values.push(value);}
-// Explicit migration is restricted to this newly created simulation workspace.
-const migration=execute({context,internal:true,method:'project.migration.preview'});
-fs.writeFileSync(path.join(root,'migration-preview.json'),JSON.stringify(migration,null,2));
-if(!migration.ok||migration.conflicts.length)throw Error('Simulation migration conflicts: '+JSON.stringify(migration.conflicts));
-execute({context,internal:true,method:'project.migration.commit',params:{plan_sha256:migration.plan_sha256}});
-const before=execute({context,internal:true,method:'workspace.open'});if(before.items.length!==20||before.matrix.available)throw Error('Unrun repository must contain the 20 migrated business cases');
+// Current cases are already v2. Save the shipped project seed through the
+// normal host API, exclusively in the freshly created simulation directory.
+if(values.some(v=>v.schema_version==='wiparse.fpga-test-case/2')){
+ const source=path.join(repo,'recipes/fpga-firmware-test/project.json');
+ fs.copyFileSync(source,path.join(recipe,'project.json'),fs.constants.COPYFILE_EXCL);
+ const draft=execute({context,internal:true,method:'project.get'});
+ if(draft.saved||!draft.seed_draft)throw Error('Expected a fresh project seed');
+ execute({context,internal:true,method:'project.save',params:{
+  value:draft.value,expected_revision:draft.revision,expected_sha256:draft.sha256,
+ }});
+}
+if(values.some(v=>v.schema_version==='wiparse.fpga-test-case/1')){
+ const migration=execute({context,internal:true,method:'project.migration.preview'});
+ fs.writeFileSync(path.join(root,'migration-preview.json'),JSON.stringify(migration,null,2));
+ if(!migration.ok||migration.conflicts.length)throw Error('Simulation migration conflicts: '+JSON.stringify(migration.conflicts));
+ execute({context,internal:true,method:'project.migration.commit',params:{plan_sha256:migration.plan_sha256}});
+}
+const before=execute({context,internal:true,method:'workspace.open'});if(before.items.length!==20||before.matrix.available)throw Error('Unrun repository must contain the 20 business cases');
 const server=http.createServer((req,res)=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify({ok:true,data:{version:fs.readFileSync(path.join(repo,'Cargo.toml'),'utf8').match(/^version\s*=\s*"([^"]+)"/m)[1]}}));});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const overlay=path.join(root,'overlay.json');
 function runner(args){return new Promise((resolve,reject)=>{const child=spawn(process.execPath,[path.join(repo,'test-tools/runner.mjs'),'--plugin','fpga-firmware-test','--data-root',root,'--url',`http://127.0.0.1:${server.address().port}`,'--overlay',overlay,...args],{windowsHide:true});let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);child.on('error',reject);child.on('close',code=>code===0?resolve(output):reject(Error(output)));});}

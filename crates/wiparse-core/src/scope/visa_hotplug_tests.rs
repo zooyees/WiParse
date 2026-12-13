@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 thread_local! {
     static READS: RefCell<VecDeque<(ViStatus, Vec<u8>)>> = RefCell::default();
     static CLOSED: RefCell<Vec<u32>> = RefCell::default();
+    static TIMEOUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 unsafe extern "system" fn read(_: u32, buffer: *mut u8, size: u32, count: *mut u32) -> i32 {
@@ -20,7 +21,17 @@ unsafe extern "system" fn close(session: u32) -> i32 {
     CLOSED.with(|closed| closed.borrow_mut().push(session));
     VI_SUCCESS
 }
-unsafe extern "system" fn set(_: u32, _: u32, _: u64) -> i32 { VI_SUCCESS }
+unsafe extern "system" fn set(_: u32, attr: u32, value: ViAttrState) -> i32 {
+    // Literal from visa.h, independent of the binding under test.
+    if attr != 0x3FFF001A { return VI_ERROR_NSUP_ATTR; }
+    TIMEOUT.with(|t| t.set(value as u32));
+    VI_SUCCESS
+}
+unsafe extern "system" fn get(_: u32, attr: u32, out: *mut c_void) -> i32 {
+    if attr != 0x3FFF001A { return VI_ERROR_NSUP_ATTR; }
+    unsafe { out.cast::<u32>().write(TIMEOUT.with(|t| t.get())); }
+    VI_SUCCESS
+}
 unsafe extern "system" fn write(_: u32, _: *const u8, size: u32, count: *mut u32) -> i32 {
     unsafe { *count = size; }
     VI_SUCCESS
@@ -39,10 +50,19 @@ fn fixture(reads: Vec<(ViStatus, Vec<u8>)>) -> Instrument {
             _lib: unsafe { Library::new("kernel32.dll").unwrap() },
             source: "test".into(), open_default_rm: rm, find_rsrc: find,
             find_next: next, open, close, write, read, set_attribute: set,
-            get_attribute: None, clear: None, status_desc: None,
+            get_attribute: Some(get), clear: None, status_desc: None,
         }),
         session: 42,
         connection_lost: AtomicBool::new(false),
+    }
+}
+
+#[test]
+fn timeout_round_trip_uses_visa_timeout_attribute() {
+    let instrument = fixture(Vec::new());
+    for ms in [20, 90_000, 5_000] {
+        instrument.set_timeout(ms).unwrap();
+        assert_eq!(instrument.timeout_ms(), Some(ms));
     }
 }
 

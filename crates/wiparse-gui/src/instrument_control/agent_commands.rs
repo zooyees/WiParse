@@ -268,7 +268,7 @@ impl InstrumentControlPanel {
             Err(e) => return invoke_err(METHOD, &format!("DEVICE.JOURNAL_UNAVAILABLE: {e}")),
             Ok(None) => {}
         }
-        if let Err(e) = self.tx.send(Job::Command {
+        if let Err(e) = self.try_job(Job::Command {
             id: device_id,
             command,
             job_id: Some(job),

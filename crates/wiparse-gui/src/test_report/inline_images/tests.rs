@@ -120,7 +120,15 @@ fn report_inline_images_render_real_texture_and_click_does_not_navigate() {
                     },
                 )
             };
-            let output = frame(vec![]);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            let mut output = frame(vec![]);
+            while !output.textures_delta.set.iter().any(|(id, _)| *id != egui::TextureId::Managed(0)) {
+                assert!(std::time::Instant::now() < deadline, "inline image did not finish loading");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let next = frame(vec![]);
+                output.shapes = next.shapes;
+                output.textures_delta.append(next.textures_delta);
+            }
             let mesh = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
             let image_rect = mesh
                 .iter()
@@ -230,8 +238,9 @@ fn report_inline_images_long_reports_do_not_decode_every_screenshot_at_once() {
             .join(format!("shot-{index}.png"))
             .canonicalize()
             .unwrap();
-        textures.insert(path.clone(), load_md_texture(&ctx, &path));
+        textures.insert(path.clone(), ImagePreview::Ready(ctx.load_texture("fixture", decode_report_image(&path).unwrap(), Default::default())));
     }
+    let start = std::time::Instant::now();
     let _ = ctx.run(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -256,10 +265,27 @@ fn report_inline_images_long_reports_do_not_decode_every_screenshot_at_once() {
             });
         },
     );
+    let bytes: usize = textures.values().filter_map(|item| match item { ImagePreview::Ready(t) => Some(t.byte_size()), _ => None }).sum();
+    println!("report viewport retained={} texture_bytes={bytes} frame_us={}", textures.len(), start.elapsed().as_micros());
+    assert!(bytes <= 16 * 320 * 180 * 4);
     assert!(
         textures.len() <= 16,
         "off-screen textures must not grow without bound"
     );
     assert!(textures.contains_key(&root.join("shot-0.png").canonicalize().unwrap()));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rejects_oversized_image_header_before_pixel_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = Vec::new();
+    image::DynamicImage::new_rgba8(5000, 1).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    let good = dir.path().join("valid.png");
+    fs::write(&good, &bytes).unwrap();
+    assert!(decode_report_image(&good).is_some());
+    // A small encoded uniform image can request a much larger pixel allocation.
+    let bad = dir.path().join("large.png");
+    image::GrayImage::new(4097, 4096).save(&bad).unwrap();
+    assert!(decode_report_image(&bad).is_none());
 }

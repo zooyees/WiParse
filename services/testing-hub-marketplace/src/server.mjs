@@ -1,3 +1,4 @@
+import { pipeline } from "node:stream/promises";
 /**
  * HTTP API for Testing Hub plugin marketplace.
  */
@@ -114,7 +115,7 @@ export function createApp({ dataDir, publishTokens = [] } = {}) {
       ) {
         const id = decodeURIComponent(m[1]);
         const version = decodeURIComponent(m[2]);
-        const bytes = store.readArtifact(id, version);
+        const bytes = await store.openArtifact(id, version);
         if (!bytes) {
           return sendJson(res, 404, {
             ok: false,
@@ -129,7 +130,8 @@ export function createApp({ dataDir, publishTokens = [] } = {}) {
           "Content-Length": bytes.length,
           "Content-Disposition": `attachment; filename="${id}-${version}.zip"`,
         });
-        res.end(bytes);
+        if (res.destroyed) { bytes.stream.destroy(); return; }
+        try { await pipeline(bytes.stream, res); } catch { res.destroy(); }
         return;
       }
 
@@ -204,7 +206,7 @@ export function createApp({ dataDir, publishTokens = [] } = {}) {
         error: { code: "E_NOT_FOUND", message: `no route ${method} ${pathname}` },
       });
     } catch (e) {
-      return sendJson(res, 500, {
+      return sendJson(res, e.code === "E_CAPACITY" ? 413 : 500, {
         ok: false,
         error: { code: "E_INTERNAL", message: String(e?.message || e) },
       });
@@ -249,8 +251,16 @@ function sendJson(res, status, obj) {
 function readJson(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on("data", (c) => chunks.push(c));
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > 64 * 1024 * 1024) {
+        chunks.length = 0;
+        reject(Object.assign(new Error("Upload exceeds 64 MiB"), { code:"E_CAPACITY" }));
+      } else chunks.push(c);
+    });
     req.on("end", () => {
+      if(size>64*1024*1024)return;
       try {
         const raw = Buffer.concat(chunks).toString("utf8");
         resolve(raw ? JSON.parse(raw) : {});

@@ -10,6 +10,7 @@ import {validateProject} from './lib/hub/project-config.mjs';
  */
 
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import {workspace} from "./lib/hub/manifest.mjs";
 import {ConfigStore} from "./lib/hub/config-store.mjs";
 import {retryWorkspaceLock} from "./lib/hub/retry.mjs";
@@ -52,6 +53,10 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGINS_ROOT = path.join(__dirname, "plugins");
+// Bind identity to the bytes parsed during discovery, without adding fields
+// to --list output or passing host flags through to plugins.
+const manifestHashes = new WeakMap();
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 
 function parseArgs(argv) {
   const out = {
@@ -84,6 +89,12 @@ function parseArgs(argv) {
     else if (a === "--skip-validate") out.skipValidate = true;
     else if (a === "--plugin" && argv[i + 1]) {
       out.plugin = argv[++i];
+    } else if (a === "--expected-manifest") {
+      const file = argv[++i], sha256 = argv[++i];
+      if (out.expectedManifest || !file || !/^[0-9a-f]{64}$/i.test(sha256 || "")) {
+        throw new Error("PLUGIN.INVALID_IDENTITY: expected one manifest path and SHA-256");
+      }
+      out.expectedManifest = { file, sha256: sha256.toLowerCase() };
     } else if (a === "--cli" && argv[i + 1]) {
       out.cli = argv[++i];
     } else if (a === "--url" && argv[i + 1]) {
@@ -143,9 +154,10 @@ function parsePassthrough(args) {
 export function readManifest(dir, { validate = true } = {}) {
   const manifestPath = path.join(dir, "plugin.json");
   if (!fs.existsSync(manifestPath)) return null;
-  let raw;
+  let raw, bytes;
   try {
-    raw = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    bytes = fs.readFileSync(manifestPath);
+    raw = JSON.parse(bytes.toString("utf8"));
   } catch (e) {
     return {
       id: path.basename(dir),
@@ -192,6 +204,7 @@ export function readManifest(dir, { validate = true } = {}) {
     manifestPath,
   };
   if (typeof raw.host_adapter === "string") plugin.host_adapter = raw.host_adapter;
+  manifestHashes.set(plugin, digest(bytes));
   return plugin;
 }
 
@@ -265,6 +278,7 @@ function printHelp() {
                   [--project id] [--test-id id] [--stamp yyyyMMdd_HHmmss]
                   [--overlay file.json]
                   [--marketplace-dir dir] [--plugins-root dir]
+                  [--expected-manifest plugin.json sha256]
                   [-- --port COM3]
 
 Lifecycle:
@@ -394,8 +408,17 @@ async function main() {
     process.exit(1);
   }
 
-  if (!opts.skipValidate) {
-    const raw = JSON.parse(fs.readFileSync(plugin.manifestPath, "utf8"));
+  const expected = opts.expectedManifest;
+  if (expected && (path.relative(expected.file, plugin.manifestPath) !== "" ||
+      manifestHashes.get(plugin) !== expected.sha256)) {
+    throw new Error("PLUGIN.SOURCE_CHANGED: refresh plugins and verify the selected version");
+  }
+  if (!opts.skipValidate || expected) {
+    const bytes = fs.readFileSync(plugin.manifestPath);
+    if (expected && digest(bytes) !== expected.sha256) {
+      throw new Error("PLUGIN.SOURCE_CHANGED: manifest changed during startup");
+    }
+    const raw = JSON.parse(bytes.toString("utf8"));
     const check = validatePluginManifest(raw);
     if (!check.ok) {
       console.error(`[runner] invalid plugin.json: ${check.errors.join("; ")}`);
@@ -474,6 +497,23 @@ async function main() {
     stamp,
     lifecycle,
   });
+  // GUI jobs own an exclusive stamp. Never merge evidence from a prior invocation.
+  if (lifecycle === "run" && expected && process.env.WIPARSE_HOST_RUN_ID) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(stamp)) throw Error("RUN.INVALID_STAMP");
+    const base = path.resolve(dataRoot);
+    fs.mkdirSync(base, {recursive:true});
+    let cursor=base;
+    for (const segment of ["projects",project,"tests",testId,"runs"]) {
+      cursor=path.join(cursor,segment);
+      try { fs.mkdirSync(cursor); } catch(e) { if(e.code!=="EEXIST") throw e; }
+      const info=fs.lstatSync(cursor);
+      if(!info.isDirectory()||info.isSymbolicLink()) throw Error("RUN.UNSAFE_DIRECTORY");
+    }
+    try { fs.mkdirSync(layout.run_dir); } catch(e) {
+      if(e.code==="EEXIST") throw Error("RUN.STAMP_CONFLICT: prior evidence retained");
+      throw e;
+    }
+  }
   let hubStore=null, hubFrozen=null, hubBinding=null;
   let lockWait={};
   if(plugin.capabilities?.includes('configure') && lifecycle!=='stop') {

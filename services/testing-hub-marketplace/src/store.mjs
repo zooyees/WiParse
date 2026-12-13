@@ -133,6 +133,26 @@ export function createStore(dataDir) {
     return true;
   }
 
+  async function openArtifact(id, version) {
+    assertSafe(id, version);
+    const meta = getVersion(id, version);
+    if (!meta) return null;
+    let file;
+    try {
+      file = await fs.promises.open(artifactPath(id, version), "r");
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size !== meta.size) throw new Error("Artifact size changed");
+      const hash = crypto.createHash("sha256");
+      for await (const chunk of file.createReadStream({autoClose:false})) hash.update(chunk);
+      if (hash.digest("hex") !== meta.sha256) throw new Error("Artifact hash changed");
+      return { length:stat.size, stream:file.createReadStream({start:0,autoClose:true}) };
+    } catch (e) {
+      await file?.close();
+      if (e.code === "ENOENT") return null;
+      throw e;
+    }
+  }
+
   function readArtifact(id, version) {
     const p = artifactPath(id, version);
     if (!fs.existsSync(p)) return null;
@@ -148,6 +168,7 @@ export function createStore(dataDir) {
     getVersion,
     putVersion,
     deleteVersion,
+    openArtifact,
     readArtifact,
     artifactPath,
   };

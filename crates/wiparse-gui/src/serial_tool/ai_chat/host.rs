@@ -85,6 +85,8 @@ impl SerialToolPanel {
             binding: Binding {
                 project: project.into(),
                 source_id: tab.map_or(0, LogTabPage::ai_view_id),
+                worker_session: device.as_deref().and_then(|port| self.serial_reviewed_stop_endpoint(port))
+                    .map(|endpoint| endpoint.session_id.to_string()),
                 device,
                 selected_device: selected,
                 baud: confirmed.unwrap_or(selected_baud),
@@ -220,8 +222,8 @@ impl SerialToolPanel {
                 if same_watch {chat.pause_watch();}
                 chat.note_background("确认已失效，操作未执行 / Approval expired or revoked; action not executed", true);
             } else {
-                chat.cancel(); chat.queue_paused = true;
-                chat.note("确认已失效，操作未执行 / Approval expired or revoked; action not executed", true);
+                chat.cancel_current_from_ui();
+                chat.note("确认已失效，操作未执行 / Approval expired or revoked; action not executed", false);
             }
         }
         let source = (state.binding.source_id, state.binding.device.clone());
@@ -338,6 +340,10 @@ impl SerialToolPanel {
                 Ok(reply) => {
                     chat.usage_total.record(&reply.usage);if !pending.automatic{if let Some(run)=&mut chat.run{run.usage.record(&reply.usage);}}
                     let mut decoded = run::decode(&reply);
+                    if !pending.automatic && chat.run.as_ref().is_some_and(|r|r.text_only) && (reply.tool_message.is_some()||!decoded.actions.is_empty()){
+                        chat.note("AGENT.TOOLS_DISABLED · 本轮仅文本，工具未派发 / Text-only turn, no tools dispatched",true);
+                        self.ai_chat=chat;ctx.request_repaint();return;
+                    }
                     // Final text is a valid native response; known read-confirmation loops and
                     // unfinished declared goals receive feedback instead of false completion.
                     let native_text_final=!pending.automatic && reply.tool_message.is_none() && matches!(reply.finish_reason.as_deref(),Some("stop"|"completed")) && !reply.text.trim().is_empty() && !reply.text.trim_start().starts_with(['{','[']) && !reply.text.trim_start().starts_with("```json") && decoded.error.is_none() && decoded.actions.is_empty() && serde_json::from_str::<serde_json::Value>(&reply.text).is_err() && !wiparse_core::ai::workflow::is_read_confirmation_loop(&reply.text);
@@ -1019,13 +1025,11 @@ impl SerialToolPanel {
                 ui.set_min_size(rect.size());
                 ui.set_max_size(rect.size());
                 Frame::NONE
-                    .fill(t.surface_bg)
-                    .stroke(Stroke::new(1.0, t.divider))
-                    .corner_radius(ui_theme::RADIUS_CARD)
-                    .inner_margin(Margin::same(10))
+                    .fill(t.panel_bg)
+                    .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_width((rect.width() - 20.0).max(1.0));
-                        ui.set_min_height((rect.height() - 20.0).max(1.0));
+                        ui.set_width((rect.width() - 16.0).max(1.0));
+                        ui.set_min_height((rect.height() - 16.0).max(1.0));
                         events = chat.ui(ui, lang, t, &state);
                     });
             },
@@ -1041,9 +1045,12 @@ impl SerialToolPanel {
                 | UiAction::ResumeAi | UiAction::ToggleWatch) && !reviewed_stop_confirmation).then(|| chat.monitor_lease.begin_update());
             match event {
                 UiAction::ApproveOutbound => {
-                    let valid = chat.pending.as_ref().is_some_and(|pending| pending.reviewed_source_guarded && pending.binding == state.binding
+                    let current = self.ai_state(&chat.project, self.ai_test_locked);
+                    let valid = chat.pending.as_ref().is_some_and(|pending| chat.review_outbound
+                        && pending.reviewed_source_guarded && pending.binding == current.binding
+                        && pending.skills == chat.selected_skills && !pending.authorization_revoked
                         && (pending.automatic || chat.run.as_ref().and_then(|run|run.reviewed_log.as_ref()).is_none_or(|source|chat.review_outbound && source.is_current()))
-                        && (!pending.automatic || chat.automatic_pending_current(pending, &state))
+                        && (!pending.automatic || chat.automatic_pending_current(pending, &current))
                         && (pending.automatic || match &chat.run {
                             Some(r) => pending.review_task_id.as_deref() == Some(r.id.as_str())
                                 && pending.review_scope_key == r.scope_key
@@ -1074,7 +1081,7 @@ impl SerialToolPanel {
                         if same_watch { chat.pause_watch(); }
                         chat.note_background(if rejected_before_send {"已拒绝外发，AI 周期分析暂停，本地预警继续 / Outbound request rejected; AI monitoring paused, local alerts continue"} else {"已停止等待；请求可能已发送，AI 周期分析暂停，本地预警继续 / Wait stopped; request may have been sent, AI monitoring paused, local alerts continue"}, false);
                     } else {
-                        chat.queue_paused = true;
+                        if !rejected_before_send { chat.queue_paused = true; }
                         chat.note(if rejected_before_send {"已拒绝外发，当前请求未发送 / Outbound request rejected; not sent"} else {"已停止等待；请求可能已发送 / Wait stopped; request may have been sent"}, false);
                     }
                 }
@@ -1086,7 +1093,7 @@ impl SerialToolPanel {
                             if same_watch {chat.pause_watch();}
                             chat.note_background("已拒绝，操作未执行 / Rejected; action not executed", false);
                         } else {
-                            chat.cancel(); chat.queue_paused = true;
+                            chat.cancel_current_from_ui();
                             chat.note("已拒绝，操作未执行 / Rejected; action not executed", false);
                         }
                     }
@@ -1107,8 +1114,8 @@ impl SerialToolPanel {
                                 if same_watch {chat.pause_watch();}
                                 chat.note_background("确认已失效，操作未执行 / Approval expired or revoked; action not executed", true);
                             } else {
-                                chat.cancel(); chat.queue_paused = true;
-                                chat.note("确认已失效，操作未执行 / Approval expired or revoked; action not executed", true);
+                                chat.cancel_current_from_ui();
+                                chat.note("确认已失效，操作未执行 / Approval expired or revoked; action not executed", false);
                             }
                         } else {
                             let approval = chat.control_approval.take().expect("approval checked above");

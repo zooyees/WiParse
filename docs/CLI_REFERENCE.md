@@ -1,5 +1,11 @@
 # WiParse CLI 参考
 
+## 1.2.7 分页与本地结果引用
+
+例如 `WiParse-CLI.exe --local --quiet --result-file page1.json parse file --path sample.log --limit 100`。只在显式指定 --result-file 时将本次数据体写入新 JSON 文件，返回本地 result_ref（路径、字节数、SHA256、媒体类型和方法）。支持 parse、session 和 wave session，不覆盖已有文件。文件上限 256 MiB。
+
+文件解析按物理行计数，空行也计入，非法 UTF-8 返回原行号。以 complete 判断是否到达 EOF。按下一页 next_offset 传入 --offset，在不变的源文件上继续读取。无 limit 时也可能分页，单行最多 1 MiB，单页最多 10000 行或约 8 MiB 结果项。管道隐式超限会失败，请先保存原输入再按文件分页。GUI HTTP 和 MCP 不接受 result_file。普通响应上限 16 MiB，超时或响应过大后先核实原任务状态，避免重复设备操作。
+
 JSON CLI（`wiparse` / `WiParse-CLI.exe`）。**默认 attach** 到已启动的 `WiParse.exe`（`http://127.0.0.1:7878`）；`--local` 才在本进程开串口/示波器。
 
 ```powershell

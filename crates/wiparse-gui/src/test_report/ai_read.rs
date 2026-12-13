@@ -94,12 +94,7 @@ pub(super) fn report_run_provenance(root:&Path, project:&str, report:&Path)->Val
         let Ok(document)=serde_json::from_slice::<Value>(&bytes) else {return Value::Null;};
         if document["schema"]!="wiparse.run/v1" || document["project"]!=project {return Value::Null;}
         let listed=document["artifacts"]["items"].as_array().is_some_and(|items| items.iter().any(|item| {
-            let relative = item["relative_path"].as_str().filter(|raw| {
-                !Path::new(raw).is_absolute() && Path::new(raw).components().all(|part|
-                    matches!(part, std::path::Component::Normal(_)))
-            }).and_then(|raw|dir.join(raw).canonicalize().ok());
-            relative.as_ref() == Some(&report_path) || item["path"].as_str()
-                .and_then(|raw|Path::new(raw).canonicalize().ok()).as_ref()==Some(&report_path)
+            wiparse_core::project::artifact_path(dir,item).and_then(|p|p.canonicalize().ok()).as_ref()==Some(&report_path)
         }));
         if !listed {return Value::Null;}
         let Some(id)=document["host_run_id"].as_str().filter(|id|uuid::Uuid::parse_str(id).is_ok()) else {return Value::Null;};
@@ -170,6 +165,21 @@ fn read_page(path:&Path,start:u64,limit:u64,start_byte:u64,cancel:&AtomicBool)->
     read_page_at(path,None,start,limit,start_byte,cancel)
 }
 
+// Only test fixtures wait for a free slot. No task is resubmitted once accepted.
+#[cfg(test)]
+fn read_fixture(panel: &TestReportPanel, params: &Value, root: &Path, ctx: &egui::Context) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = panel.agent_read(params, root, ctx, Arc::new(AtomicBool::new(false)));
+        if let Some(rx) = reply.receiver {
+            return rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+        }
+        assert_eq!(reply.value["error"], "本地分析工作线程仍在结束，请稍后重试。");
+        assert!(std::time::Instant::now() < deadline, "analysis workers stayed busy");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[cfg(test)]mod tests {
     use super::*;
     #[test]fn report_pages_preserve_original_lines_and_cancel(){
@@ -202,7 +212,7 @@ fn read_page(path:&Path,start:u64,limit:u64,start_byte:u64,cancel:&AtomicBool)->
         let path=root.join("outside.md");fs::write(&path,"not in project").unwrap();
         let mut panel=TestReportPanel::new(&AppConfig::default());panel.selected=Some(path.clone());
         let ctx=egui::Context::default();let cancel=Arc::new(AtomicBool::new(false));
-        let reply=panel.agent_read(&json!({}),&root,&ctx,cancel.clone()).receiver.unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        let reply=read_fixture(&panel,&json!({}),&root,&ctx);
         assert_eq!(reply["ok"],false);assert_eq!(reply["error"],"REPORT.PATH_OUTSIDE_PROJECT");
         assert_eq!(panel.agent_read(&json!({"report_id":"report-0000000000000000"}),&root,&ctx,cancel).value["error"],"REPORT.UNKNOWN_OR_EXPIRED_ID");
         let identity=panel.agent_identity();fs::write(&path,"changed report length").unwrap();assert_ne!(panel.agent_identity(),identity);
@@ -214,6 +224,42 @@ fn read_page(path:&Path,start:u64,limit:u64,start_byte:u64,cancel:&AtomicBool)->
 mod attachment_tests {
     use super::*;
     #[test]
+    #[ignore = "occupies both shared analysis workers; run in isolation"]
+    fn attachment_worker_saturation_returns_busy_then_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = wiparse_core::project::project_dir(root.path(), "default");
+        fs::create_dir_all(&dir).unwrap();
+        let report = dir.join("report.md");
+        fs::write(&report, "[Matrix](adapter-matrix.json)\n[Data](data.csv)\n").unwrap();
+        fs::write(dir.join("adapter-matrix.json"), r#"{"rows":[]}"#).unwrap();
+        fs::write(dir.join("data.csv"), "time,value\n1,5\n").unwrap();
+        let mut panel = TestReportPanel::new(&AppConfig::default());
+        panel.project_id = "default".into();
+        panel.selected = Some(report);
+        let ctx = egui::Context::default();
+        let (release, gate) = crossbeam_channel::bounded::<()>(2);
+        let workers = [0,1].map(|_| {
+            let gate = gate.clone();
+            crate::ai::agent::spawn_work(&ctx, move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                json!(true)
+            }).receiver.unwrap()
+        });
+        let inputs = [json!({"attachment":"adapter-matrix.json"}), json!({"limit":1}), json!({"attachment":"data.csv","limit":1})];
+        for params in &inputs {
+            let r = panel.agent_read(params, root.path(), &ctx, Arc::new(AtomicBool::new(false)));
+            println!("blocked {params} receiver={} reply={}", r.receiver.is_some(), r.value);
+            assert!(r.receiver.is_none());
+            assert_eq!(r.value["error"], "本地分析工作线程仍在结束，请稍后重试。");
+        }
+        drop(release);
+        for w in workers { assert_eq!(w.recv_timeout(Duration::from_secs(5)).unwrap(), true); }
+        for params in &inputs {
+            assert_eq!(read_fixture(&panel,params,root.path(),&ctx)["ok"], true);
+            println!("recovered {params}");
+        }
+    }
+    #[test]
     fn linked_adapter_matrix_feeds_recipe_and_shares_paging_source_version() {
         let root=tempfile::tempdir().unwrap();
         let dir=wiparse_core::project::project_dir(root.path(),"default");
@@ -223,7 +269,7 @@ mod attachment_tests {
         fs::write(dir.join("adapter-matrix.json"),json!({"run_id":"run-1","mode":"replay","rows":[{"case_id":"A","check_id":"1"},{"case_id":"A","check_id":"2"}]}).to_string()).unwrap();
         let mut panel=TestReportPanel::new(&AppConfig::default());panel.project_id="default".into();panel.selected=Some(report);
         let ctx=egui::Context::default();
-        let read=|p:Value|panel.agent_read(&p,root.path(),&ctx,Arc::new(AtomicBool::new(false))).receiver.unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        let read=|p:Value|read_fixture(&panel,&p,root.path(),&ctx);
         let structured=read(json!({"attachment":"adapter-matrix.json"}));
         let paged=read(json!({"attachment":"adapter-matrix.json","limit":1}));
         assert_eq!(structured["ok"],true);assert_eq!(paged["ok"],true);
@@ -249,8 +295,7 @@ mod attachment_tests {
         panel.project_id = "default".into();
         panel.selected = Some(report);
         let ctx = egui::Context::default();
-        let read = |params: Value| panel.agent_read(&params, root.path(), &ctx, Arc::new(AtomicBool::new(false)))
-            .receiver.unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        let read = |params: Value| read_fixture(&panel, &params, root.path(), &ctx);
         let body = read(json!({"limit":1}));
         let data = read(json!({"attachment":"data.csv","limit":1}));
         let full_data = read(json!({"attachment":"data.csv","limit":80}));

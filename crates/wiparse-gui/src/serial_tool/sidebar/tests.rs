@@ -73,9 +73,10 @@ fn serial_sidebar_expanded_recording_controls_stay_inside_cards() {
                 let mut count = 0;
                 for shape in &out.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
-                        if ["btn.browse_dir", "btn.open_log", "btn.refresh_browser"]
+                        if ["btn.refresh_browser", "btn.clear", "btn.new"]
                             .iter()
                             .any(|key| text.galley.text() == tr(lang, key))
+                            || text.galley.text() == if lang == Lang::Zh { "选择保存目录" } else { "Choose save folder" }
                         {
                             count += 1;
                             let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
@@ -118,6 +119,57 @@ fn serial_sidebar_expanded_recording_controls_stay_inside_cards() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn compact_serial_toolbar_keeps_file_and_ai_actions_beside_the_tabs() {
+    for lang in [Lang::Zh, Lang::En] {
+        for (width, light, with_ai) in [(1100., false, true), (1440., true, false)] {
+            let ctx = egui::Context::default();
+            crate::fonts::install_cjk_fonts(&ctx);
+            let t = ui_theme::apply_theme(&ctx, light);
+            let mut cfg = AppConfig::default();
+            cfg.log_monitor.save_live_to_disk = false;
+            cfg.log_monitor.open_log_files.clear();
+            let mut panel = SerialToolPanel::new(&cfg, lang);
+            panel.ai_chat.open = with_ai;
+            panel.tabs[0].append_lines(vec!["VIN=9000 mV".to_owned()], true);
+            for i in 1..=8 {
+                panel.tabs.push(LogTabPage::file_tab_empty(format!("capture-{i}-long-name.log")));
+            }
+            let size = egui::vec2(width, 720.);
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| panel.ui(ui, lang, &t));
+            });
+            let bounds = |label: &str| {
+                output.shapes.iter().find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {return None};
+                    if text.galley.text() != label {return None}
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(shape.clip_rect.expand(1.).contains_rect(rect), "{label} {rect:?}");
+                    Some(rect)
+                }).unwrap_or_else(|| panic!("missing {label}"))
+            };
+            let open = bounds(if lang==Lang::Zh { "打开文件" } else { "Open file" });
+            let ai = bounds(if lang==Lang::Zh { "AI 窗口" } else { "AI window" });
+            let jump = bounds(&tr(lang,"log.goto"));
+            assert!(open.right() < ai.left());
+            assert!((open.center().y - ai.center().y).abs() < 1.0);
+            assert!(jump.top() > open.bottom());
+            assert!(jump.bottom() < 110., "toolbar too tall at {width}");
+            let refresh = bounds("⟳");
+            let start = bounds(if lang == Lang::Zh { "开始采集" } else { "Start capture" });
+            let new = bounds(&tr(lang, "btn.new"));
+            let clear = bounds(&tr(lang, "btn.clear"));
+            assert!((new.center().y-clear.center().y).abs()<1.);
+            assert!((start.center().x - (new.center().x + clear.center().x) / 2.).abs() < 1.);
+            assert!((refresh.center().x - start.center().x - 86.).abs() < 1.5);
+            assert!(bounds(&tr(lang, "log.browser_dir")).top() - new.bottom() < 61.);
         }
     }
 }

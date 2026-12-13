@@ -21,16 +21,15 @@ impl TestToolPanel {
         };
         let title_row = |panel: &mut Self, ui: &mut egui::Ui| {
             ui.set_min_height(ui_theme::CTRL_H);
-            let title_w = (ui.available_width() - 90.0).max(8.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let title_w = (ui.available_width() - 128.0).max(8.0);
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(title_w, ui_theme::CTRL_H), egui::Sense::hover());
             text_in_rect(ui, rect, title, ui_theme::FONT_SECTION, tokens.text_primary);
             response.on_hover_text(title);
-            ui.label(
-                RichText::new(&plugin.version)
-                    .small()
-                    .color(tokens.text_muted),
-            );
+            ui.add_sized([54.,ui_theme::CTRL_H],egui::Label::new(
+                RichText::new(format!("v{}", plugin.version)).small().color(tokens.text_muted)
+            ).truncate()).on_hover_text(&plugin.version);
             ui.menu_button(if zh { "更多" } else { "More" }, |ui| {
                 if ui
                     .button(if zh {
@@ -45,6 +44,7 @@ impl TestToolPanel {
                 }
                 if ui.button(tr(lang, "test_tool.clear_log")).clicked() {
                     panel.log.clear();
+                    panel.forms.log_cache = None;
                     ui.close_menu();
                 }
                 if plugin.source == "marketplace"
@@ -109,6 +109,16 @@ impl TestToolPanel {
             .inner_margin(Margin::symmetric(6, 6))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                if let Err(reason)=self.workspace_run_gate(false){
+                    let zh=lang==Lang::Zh;
+                    let hint=match reason.as_str(){
+                        "CONFIG.UNSAVED_CHANGES"=>if zh{"保存修改后重新预检"}else{"Save edits and preflight again"},
+                        "CONFIG.WORKSPACE_UPDATE_IN_PROGRESS"=>if zh{"等待配置更新"}else{"Wait for configuration update"},
+                        "PREFLIGHT.STALE"|"PREFLIGHT.REQUIRED"=>if zh{"请先预检"}else{"Preflight required"},
+                        other=>other,
+                    };
+                    ui.small(format!("{} {} · {hint}",if zh{"勾选运行 · 高亮仅编辑"}else{"Checked for run · highlight edits only"},self.workspace.selected.len()));
+                }
                 if ui.available_width() >= 1000.0
                     && self.workspace.snapshot["project_files"].is_object()
                 {
@@ -124,7 +134,7 @@ impl TestToolPanel {
                         ui.painter().vline(
                             divider.center().x,
                             divider.y_range(),
-                            Stroke::new(1.0, tokens.divider),
+                            Stroke::new(1.0_f32, tokens.divider),
                         );
                         ui.add_space(ui_theme::SPACE_MD);
                         ui.vertical(|ui| self.paint_workspace_execution(ui, lang, tokens));
@@ -271,7 +281,7 @@ pub(super) fn config_card(
             tokens.panel_bg
         },
         Stroke::new(
-            1.0,
+            1.0_f32,
             if current {
                 tokens.accent
             } else {

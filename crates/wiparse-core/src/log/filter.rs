@@ -98,6 +98,12 @@ pub fn collect_match_hits<S: LogStore + ?Sized>(
     needles: &[String],
     case_sensitive: bool,
 ) -> (Vec<TextHit>, bool) {
+    collect_match_hits_while(store, needles, case_sensitive, || true)
+}
+
+pub fn collect_match_hits_while<S: LogStore + ?Sized>(
+    store: &S, needles: &[String], case_sensitive: bool, mut current: impl FnMut() -> bool,
+) -> (Vec<TextHit>, bool) {
     if needles.is_empty() {
         return (Vec::new(), false);
     }
@@ -105,6 +111,7 @@ pub fn collect_match_hits<S: LogStore + ?Sized>(
     let mut out = Vec::new();
     out.reserve(n.min(MAX_FILTER_MATCHES));
     for i in 0..n {
+        if i % 128 == 0 && !current() { return (Vec::new(), false); }
         let Some(line) = store.line_at(i) else {
             continue;
         };

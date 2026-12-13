@@ -14,6 +14,7 @@ mod instrument_control;
 mod log_tab;
 mod log_view;
 mod serial_tool;
+mod sidebar_file_tree;
 mod plot;
 mod theme;
 mod update;
@@ -96,8 +97,17 @@ fn load_window_icon() -> Option<egui::IconData> {
     None
 }
 
+fn build_summary() -> String {
+    format!("WiParse {} · {} · {}-{} · directory-depth=lazy · reviewed-monitor={}",
+        env!("CARGO_PKG_VERSION"), env!("WIPARSE_BUILD_ID"), std::env::consts::OS,
+        std::env::consts::ARCH, option_env!("WIPARSE_REVIEWED_MONITOR_VERIFIED") == Some("1"))
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    instrument_control::wave_dialog::handle_helper_invocation();
     error_log::init();
+    tracing::info!("{}", build_summary());
     windows_icon::set_process_app_id();
 
     let (cfg, config_warning) = match load_config() {
@@ -130,7 +140,9 @@ fn main() -> eframe::Result<()> {
                 cc.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
             }
-            Ok(Box::new(WiParseApp::new_with_warning(cfg, config_warning)))
+            let app = WiParseApp::new_with_warning(cfg, config_warning);
+            tracing::info!("WiParse startup ready");
+            Ok(Box::new(app))
         }),
     ) {
         Ok(()) => Ok(()),

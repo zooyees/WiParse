@@ -1,5 +1,7 @@
 //! Shared provider settings, conversation and bounded engineering tasks.
 pub(crate) mod agent;
+pub(crate) mod workbench;
+mod summary;
 pub(crate) mod execution;
 pub(crate) mod journal;
 pub(crate) mod broker;
@@ -88,6 +90,7 @@ pub(crate) struct AiPanel {
     details: String,
     connection_target: String,
     started: Option<std::time::Instant>,
+    summary: summary::Summary,
     raw_view: bool,
 }
 impl AiPanel {
@@ -116,6 +119,7 @@ impl AiPanel {
             details: String::new(),
             connection_target: String::new(),
             started: None,
+            summary: Default::default(),
             raw_view: false,
         }
     }
@@ -317,7 +321,7 @@ impl AiPanel {
                         });
                 });
         }
-        if self.open && !open && !self.settings { self.agent.close_review(); }
+        if self.open && !open && !self.settings { self.agent.close_review(); self.close_summary_review(); }
         self.open = open;
     }
 
@@ -628,6 +632,7 @@ impl AiPanel {
                             .clicked()
                         {
                             self.prompt = prompt.clone();
+                            self.summary.suggestion=Some(self.prompt.clone());
                             self.context = page_context().chars().take(32000).collect();
                         }
                     }
@@ -726,6 +731,7 @@ impl AiPanel {
                         .char_limit(32000),
                 );
             });
+            self.summary_controls(ui,lang);
             let can_send = self.pending.is_none()
                 && self.applied.enabled
                 && !self.unsaved()
@@ -810,7 +816,7 @@ impl AiPanel {
                     &self.status,
                 );
             }
-            if self.failed_prompt.is_some() && self.pending.is_none() && !self.unsaved() {
+            if !self.settings && self.failed_prompt.as_ref().is_some_and(|(q,c)|q==&self.prompt && c==&self.context) && self.pending.is_none() && !self.unsaved() {
                 if ui
                     .button(text(lang, "重试上次请求", "Retry last request"))
                     .clicked()
@@ -949,29 +955,14 @@ impl AiPanel {
             purpose
         };
         self.purpose = purpose.clone();
-        let mut history = Vec::new();
-        let mut bytes = 0;
-        for turn in self.turns.iter().rev().take(10) {
-            let user = prompt_with_context(&turn.question, &turn.context);
-            let count = user.len() + turn.reply.text.len();
-            if bytes + count > 128 * 1024 {
-                break;
-            }
-            bytes += count;
-            history.push((user, turn.reply.text.clone()));
-        }
-        let history = history
-            .into_iter()
-            .rev()
-            .flat_map(|(user, answer)| [AiMessage::User(user), AiMessage::Assistant(answer)])
-            .collect();
-        let task = self.service.submit_conversation(
-            AiRequest {
-                purpose,
-                text: prompt_with_context(&question, &context),
-            },
-            history,
-        );
+        let (history,bytes) = self.summary_history();
+        self.summary.sent_counts=(history.len()/2,bytes,context.len());
+        let request = AiRequest {purpose,text:prompt_with_context(&question,&context)};
+        let task=if self.summary.review {
+            let Some((_,permit))=self.summary.lease.snapshot(||()) else {return};
+            self.service.submit_conversation_reviewed_guarded(request, history, permit)
+        } else {self.service.submit_conversation(request, history)};
+        self.failed_prompt=None;
         let sending_draft = self.prompt == question;
         self.testing = false;
         self.active_prompt = Some((question, context));
@@ -1019,6 +1010,7 @@ impl AiPanel {
                         // write lock is held against the reviewed dispatch
                         // commit, so a stale request cannot slip through while
                         // the GUI-visible configuration is being updated.
+                        self.invalidate_summary();
                         self.service.configure(config.clone());
                         cfg.ai = config.clone();
                         self.draft = config.clone();

@@ -76,9 +76,9 @@ impl SerialAiChat {
             if self.selected_skills.is_empty() || self.working() { 20.0 } else { 40.0 }
         } else { 0.0 };
         let readback_row = if self.run.as_ref().is_some_and(|run|run.pending_readback.is_some()) { 58.0 } else { 0.0 };
-        let header_h = (100.0_f32 + skill_rows + readback_row).min(full.height() * 0.50);
+        let header_h = (92.0_f32 + skill_rows + readback_row).min(full.height() * 0.50);
         let bottom_h = (if self.mode == Mode::Analyse {
-            if short {156.0_f32} else {172.0_f32}
+            if short {146.0_f32} else {162.0_f32}
         } else {
             32.0_f32
         })
@@ -88,10 +88,10 @@ impl SerialAiChat {
         let bottom =
             egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - bottom_h), full.max);
         let body = egui::Rect::from_min_max(
-            egui::pos2(full.left(), header.bottom() + 6.0),
+            egui::pos2(full.left(), header.bottom() + 3.0),
             egui::pos2(
                 full.right(),
-                (bottom.top() - 6.0).max(header.bottom() + 6.0),
+                (bottom.top() - 3.0).max(header.bottom() + 3.0),
             ),
         );
         for (id, rect) in [("header", header), ("body", body), ("composer", bottom)] {
@@ -105,7 +105,7 @@ impl SerialAiChat {
                     ui.set_clip_rect(rect.intersect(ui.clip_rect()));
                     ui.set_min_size(rect.size());
                     ui.set_max_size(rect.size());
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                     match id {
                         "header" => self.header(ui, lang, t, state, &mut actions),
                         "body" => self.body(ui, lang, t, state, &mut actions),
@@ -148,7 +148,7 @@ impl SerialAiChat {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_sized([28.0, 28.0], egui::Button::new("×"))
+                    .add_sized([28.0, 28.0], egui::Button::new("×").frame(false))
                     .on_hover_text(label(
                         lang,
                         "关闭窗口；串口继续接收",
@@ -164,6 +164,7 @@ impl SerialAiChat {
                         self.prompt=recovery.draft.clone();self.recovery=Some(recovery);
                     }
                 }
+                ui.menu_button(label(lang,"任务","Task"),|ui|{ui.set_max_width(310.);self.workbench_ui(ui,lang,state);});
                 ui.menu_button("…", |ui| {
                     ui.add_enabled_ui(!self.working(), |ui| {
                         if ui.selectable_label(self.skills_expanded, label(lang, "技能选择", "Select skills")).clicked() {
@@ -178,7 +179,7 @@ impl SerialAiChat {
                                 let source = Some(self.scope != DataScope::None && !state.source_title.is_empty()
                                     && (self.scope != DataScope::Selection || state.selected_bytes > 0));
                                 let sources=wiparse_core::ai::skills::RouteSources{log:source,..Default::default()};
-                                for candidate in wiparse_core::ai::skills::contextual_candidates_scoped(&self.prompt,"serial",sources,Some(!state.binding.project.trim().is_empty()),None,&methods) {
+                                for candidate in crate::ai::workbench::preflight(&self.prompt,"serial",sources,Some(!state.binding.project.trim().is_empty()),None,&methods) {
                                     let title=if lang == Lang::Zh {candidate.skill.title} else {wiparse_core::ai::skills::english_title(candidate.skill.id)};
                                     let status=if candidate.missing.is_empty(){label(lang,"可用","Available")}else{label(lang,"待核实","Needs checks")};
                                     let response=ui.weak(format!("{} {} · {}",label(lang,"建议","Suggested"),title,status));
@@ -286,7 +287,8 @@ impl SerialAiChat {
                 ));
         });
         ui.horizontal(|ui| {
-            let width = ((ui.available_width() - 8.0) / 2.0).max(1.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let width = ((ui.available_width() - 2.0) / 2.0).max(1.0);
             for (mode, name) in [
                 (Mode::Analyse, label(lang, "智能对话", "Assistant")),
                 (Mode::Monitor, label(lang, "监控任务", "Monitor task")),
@@ -296,12 +298,14 @@ impl SerialAiChat {
                         [width, 28.0],
                         egui::Button::new(egui::RichText::new(name).size(13.0).color(
                             if self.mode == mode {
-                                t.accent
+                                t.text_primary
                             } else {
                                 t.text_muted
                             },
                         ))
-                        .fill(if self.mode==mode{t.accent_soft}else{t.header_bg}).stroke(Stroke::new(1.0_f32,t.border)),
+                        .fill(if self.mode == mode { t.button_hover } else { t.surface_bg })
+                        .corner_radius(6)
+                        .stroke(Stroke::NONE),
                     )
                     .clicked()
                 {
@@ -341,7 +345,6 @@ impl SerialAiChat {
                 }
             }
         }
-        ui.separator();
     }
 
     fn body(
@@ -358,23 +361,23 @@ impl SerialAiChat {
             if !self.ready(){
                 ui.label(egui::RichText::new(label(lang,"连接 AI 服务后开始对话","Connect an AI service to start")).size(ui_theme::FONT_BODY));
                 if ui.button(label(lang,"配置 AI 服务","Configure AI service")).clicked(){actions.push(UiAction::Settings);}
-                ui.add_space(12.0);
+                ui.add_space(5.0);
             }
-            if mode==Mode::Monitor {self.monitor_controls(ui,lang,t,state,actions);ui.add_space(12.0);}
-            if let Some(run)=&self.run{crate::ai::journal::show_progress(ui,&run.workflow);}
+            if mode==Mode::Monitor {self.monitor_controls(ui,lang,t,state,actions);ui.add_space(5.0);}
+            if let Some(run)=&self.run{crate::ai::journal::show_progress(ui,&run.workflow,lang);}
             if self.usage_total.responses>0||self.usage_total.failed_attempts>0{egui::CollapsingHeader::new(label(lang,"AI用量（服务报告）","AI usage (provider reported)")).id_salt("ai-usage").show(ui,|ui|{if let Some(run)=&self.run{ui.add(egui::Label::new(format!("{} {}",label(lang,"本任务","Task"),run.usage.summary())).wrap());}ui.add(egui::Label::new(egui::RichText::new(format!("{} {}",label(lang,"本会话","Session"),self.usage_total.summary())).size(12.0).color(t.text_muted)).wrap());});}
             let activities:Vec<_>=self.entries.iter().filter(|e|e.role=="host"&&!e.error).collect();
             if !activities.is_empty(){
                 egui::CollapsingHeader::new(egui::RichText::new(format!("{} · {}",label(lang,"活动记录","Activity"),activities.len())).size(12.0).color(t.text_muted)).id_salt("chat-activities").show(ui,|ui|{
                     for entry in &activities {ui.add(egui::Label::new(egui::RichText::new(format!("{}  {}",entry.time,Self::readable(&entry.text,lang))).size(12.0).color(t.text_muted)).wrap());}
-                });ui.add_space(10.0);
+                });ui.add_space(6.0);
             }
             let visible=self.entries.iter().any(|e|e.role!="host"&&(mode==Mode::Analyse||e.automatic));
             if !visible && mode==Mode::Analyse && self.ready(){
                 ui.add_space(6.0);ui.label(egui::RichText::new(label(lang,"今天要检查什么？","What would you like to check?")).size(ui_theme::FONT_TITLE).strong());
                 ui.add(egui::Label::new(egui::RichText::new(label(lang,"分析日志、设定监控目标，或让 AI 调用平台工具。","Analyse logs, set a monitoring goal, or use platform tools.")).size(ui_theme::FONT_BODY).color(t.text_muted)).wrap());
-                ui.add_space(12.0);
-                for (title,question) in [(label(lang,"分析日志异常","Analyse log anomalies"),label(lang,"分析当前日志中的异常，列出证据和下一步检查。","Analyse current log anomalies with evidence and next checks.")),(label(lang,"设置监控与预警","Set up monitoring"),label(lang,"帮我设置当前串口的监控与预警，先读取并识别数据字段，明确保护性阈值缺失时再询问。","Help configure monitoring and alerts; first inspect the fields; ask only for missing protection thresholds."))]{if ui.add_sized([ui.available_width(),30.0],egui::Button::new(title).fill(t.header_bg).stroke(Stroke::new(1.0_f32,t.border))).clicked(){self.prompt=question.into();}}
+                ui.add_space(5.0);
+                for (title,question) in [(label(lang,"分析日志异常","Analyse log anomalies"),label(lang,"分析当前日志中的异常，列出证据和下一步检查。","Analyse current log anomalies with evidence and next checks.")),(label(lang,"设置监控与预警","Set up monitoring"),label(lang,"帮我设置当前串口的监控与预警，先读取并识别数据字段，明确保护性阈值缺失时再询问。","Help configure monitoring and alerts; first inspect the fields; ask only for missing protection thresholds."))]{if ui.add_sized([ui.available_width(),30.0],egui::Button::new(title).stroke(Stroke::NONE)).clicked(){self.prompt=question.into();}}
             }
             for(index,entry)in self.entries.iter().enumerate().filter(|(_,e)|(e.role!="host"||e.error)&&(mode==Mode::Analyse||e.role=="host"||e.role=="alert"||e.automatic)){
                 ui.push_id(index,|ui|{
@@ -384,7 +387,7 @@ impl SerialAiChat {
                         "tool"=>{egui::CollapsingHeader::new(egui::RichText::new(Self::readable(entry.text.lines().next().unwrap_or("Platform call").trim_start_matches('#').trim(),lang)).size(12.0).color(if entry.error {t.warning}else{t.text_muted})).id_salt("tool").show(ui,|ui|entry.markdown.ui_chat(ui,t,lang)); if let Some(data)=&entry.timeline{timeline_view::show(ui,data,lang,t);}}
                         "alert"=>{Frame::NONE.fill(t.warning.gamma_multiply(0.08)).corner_radius(8).inner_margin(12).show(ui,|ui|{ui.set_width((width-24.0).max(1.0));ui.label(egui::RichText::new(label(lang,"监控预警","Monitoring alert")).size(13.0).strong().color(t.warning));ui.add(egui::Label::new(egui::RichText::new(&entry.text).size(ui_theme::FONT_BODY)).wrap());});}
                         "user" => {
-                            Frame::NONE.fill(t.header_bg).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                            Frame::NONE.fill(t.surface_bg).corner_radius(8).inner_margin(10).show(ui, |ui| {
                                 ui.set_width((width - 20.0).max(1.0));
                                 message_header(ui, lang, t, &entry.time, true, None);
                                 ui.add_space(4.0);
@@ -407,7 +410,7 @@ impl SerialAiChat {
                             }
                         }
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                 });
             }
             if self.status_error&&!self.entries.last().is_some_and(|e|e.role=="host"&&e.error&&e.text==self.status){ui.add(egui::Label::new(egui::RichText::new(Self::readable(&self.status,lang)).size(13.0).color(t.warning)).wrap());}
@@ -757,14 +760,13 @@ impl SerialAiChat {
     }
 
     fn composer(&mut self,ui:&mut egui::Ui,lang:Lang,t:&Tokens,state:&Snapshot,short:bool,actions:&mut Vec<UiAction>){
-        ui.separator();
         if self.mode==Mode::Monitor {
             if ui.add_sized([ui.available_width(),28.0],egui::Button::new(label(lang,"返回对话，调整任务或继续分析","Back to conversation"))).clicked(){self.mode=Mode::Analyse;ui.ctx().request_repaint();}return;
         }
         let width=ui.available_width();
         Frame::NONE.fill(t.input_bg).stroke(Stroke::new(1.0_f32,t.border)).corner_radius(10).inner_margin(8).show(ui,|ui|{
-            ui.set_width((width-16.0).max(1.0));
-            ui.spacing_mut().item_spacing=egui::vec2(6.0,6.0);
+            ui.set_width((width-18.0).max(1.0));
+            ui.spacing_mut().item_spacing=egui::vec2(6.0,4.0);
             ui.horizontal(|ui|{
                 let old=self.scope;
                 let mut next_scope=old;

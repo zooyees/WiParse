@@ -302,6 +302,9 @@ fn handle_invoke(mut request: Request, bridge: &ApiBridge) -> Result<(), String>
         }
     };
     let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+    if let Some(error)=result_option_error(&method_name,&parsed,&params){
+        return respond_json(request,400,&error);
+    }
     let reply = dispatch::invoke(bridge, &method_name, params);
     let code = if reply.ok { 200 } else { 400 };
     let payload = if reply.ok {
@@ -381,7 +384,7 @@ fn read_body(request: &mut Request) -> Result<String, String> {
 }
 
 fn respond_json(request: Request, code: u16, value: &Value) -> Result<(), String> {
-    let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    let (code,body)=bounded_response(code,value)?;
     let mut response = Response::from_data(body).with_status_code(StatusCode(code));
     if let Ok(h) =
         Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
@@ -423,4 +426,94 @@ pub fn envelope_err(cmd: &str, message: &str) -> Value {
 
 fn now_iso() -> String {
     Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+
+fn result_option_error(method:&str,request:&Value,params:&Value)->Option<Value>{
+    if [request,params].into_iter().any(|v|v.get("result_file").is_some()){
+        let mut error=envelope_err(method,wiparse_core::platform_api::RESULT_GUIDE);
+        error["error"]["code"]=json!("RESULT.LOCAL_ONLY");
+        error["error"]["executed"]=json!(false);
+        return Some(error)
+    }
+    None
+}
+
+fn bounded_response(code:u16,value:&Value)->Result<(u16,Vec<u8>),String>{
+    use wiparse_core::platform_api::{RESULT_MAX_BYTES,RESULT_GUIDE};
+    struct Body(Vec<u8>,bool);
+    impl Write for Body{
+        fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
+            if bytes.len()>RESULT_MAX_BYTES-self.0.len(){
+                self.1=true;
+                return Err(std::io::Error::other("response capacity"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self)->std::io::Result<()>{Ok(())}
+    }
+    let mut body=Body(Vec::new(),false);
+    match serde_json::to_writer(&mut body,value){
+        Ok(())=>Ok((code,body.0)),
+        Err(_) if body.1=>{
+            let mut err=envelope_err("response",&format!("Response exceeds 16 MiB. {RESULT_GUIDE}"));
+            err["error"]["code"]=json!("RESULT.TOO_LARGE");
+            err["error"]["operation_ok"]=json!(value["ok"].as_bool());
+            Ok((413,err.to_string().into_bytes()))
+        }
+        Err(e)=>Err(e.to_string()),
+    }
+}
+#[test]
+fn followup_http(){
+    let req=json!({"result_file":"no.json"});
+    for (a,b) in [(&req,&Value::Null),(&Value::Null,&req)] {
+        let e=result_option_error("probe",a,b).unwrap();
+        assert_eq!(e["error"]["executed"],false);
+    }
+    assert!(result_option_error("parse.file",&Value::Null,&json!({"offset":2})).is_none());
+    let v=json!({"ok":true,"data":{"next_offset":34}});
+    assert_eq!(bounded_response(200,&v).unwrap(),(200,v.to_string().into_bytes()));
+    let big=json!({"ok":true,"data":"x".repeat(16*1024*1024)});
+    let (code,out)=bounded_response(200,&big).unwrap();
+    assert_eq!(code,413);
+    let err:Value=serde_json::from_slice(&out).unwrap();
+    assert_eq!(err["error"]["operation_ok"],true);
+    assert!(err["error"]["message"].as_str().unwrap().contains("next_offset"));
+}
+
+#[test]
+fn followup_http_loopback(){
+    use std::net::TcpStream;
+    use std::io::Read;
+    let server=Server::http("127.0.0.1:0").unwrap();
+    let addr=server.server_addr().to_ip().unwrap();
+    let worker=std::thread::spawn(move||{
+        let bridge=ApiBridge::new();
+        for _ in 0..2{
+            let req=server.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+            handle_invoke(req,&bridge).unwrap();
+        }
+        assert!(bridge.try_recv().is_none());
+    });
+    let dir=tempfile::tempdir().unwrap();
+    let target=dir.path().join("absent.json");
+    let input=dir.path().join("log.txt");
+    std::fs::write(&input,"ASK 01 02 03\nASK 04 05 06\n").unwrap();
+    for reject in [true,false]{
+        let mut body=json!({"method":"parse.file","params":{"path":input,"limit":1}});
+        if reject {body["params"]["result_file"]=json!(target);}
+        let text=body.to_string();
+        let mut conn=TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        write!(conn,"POST /v1/invoke HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",text.len(),text).unwrap();
+        let mut response=String::new();
+        conn.read_to_string(&mut response).unwrap();
+        let data:Value=serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        if reject{assert_eq!(data["error"]["code"],"RESULT.LOCAL_ONLY");assert_eq!(data["error"]["executed"],false);}
+        else{assert_eq!(data["data"]["next_offset"],1);}
+        assert!(!target.exists());
+    }
+    worker.join().unwrap();
 }

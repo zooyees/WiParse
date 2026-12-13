@@ -36,6 +36,7 @@ pub(super) struct Run {
     credited_reads:std::collections::HashSet<u64>,
     consecutive_rejections:usize,
     pub summary_only:bool,
+    pub text_only:bool,
     pub question:String,
     pub uncertain:Vec<String>,
     pub pending_readback:Option<(String,String)>,
@@ -46,6 +47,7 @@ pub(super) struct Run {
     pub control_cap: bool,
     pub test_control_cap: bool,
     pub repairs:usize,
+    pub duration:Option<u64>,
     pub first_evidence_ms:Option<u64>,
     pub recovery_policy:crate::ai::execution::ProtocolRecovery,
     pub evidence_sequence: u64,
@@ -91,13 +93,13 @@ impl Run {
     pub fn new() -> Self {
         Self {
             reviewed_log:None, question:String::new(),uncertain:vec![],pending_readback:None,correction:None,journal:None,
-            credited_reads:Default::default(),consecutive_rejections:0,summary_only:false,
+            credited_reads:Default::default(),consecutive_rejections:0,summary_only:false,text_only:false,
             id: uuid::Uuid::new_v4().to_string(),
             started: Instant::now(),
             phase: "reading",
             control_cap: true,
             test_control_cap: true,
-            repairs:0,first_evidence_ms:None,recovery_policy:Default::default(),
+            repairs:0,duration:None,first_evidence_ms:None,recovery_policy:Default::default(),
             evidence_sequence: 0,
             native_pending: None,
             native_outputs: vec![],
@@ -143,6 +145,7 @@ impl Run {
     }
     pub fn finish(&mut self,phase:&'static str){
         if matches!(self.phase,"completed"|"needs_input"|"failed"|"partial"|"cancelled"){return}
+        self.duration=Some(self.started.elapsed().as_millis() as u64);
         self.phase=phase;
         if let Some(j)=&self.journal{j.record(&self.id,"serial",&self.question,phase,&self.workflow,None);}
         tracing::info!(target:"wiparse_ai_outcome",task_id=%self.id,outcome=phase,elapsed_ms=self.started.elapsed().as_millis() as u64,first_evidence_ms=self.first_evidence_ms,repairs=self.repairs,usage=%json!(self.usage), evidence_count=self.evidence_sequence);
@@ -361,6 +364,7 @@ impl SerialToolPanel {
         question: &str,
     ) -> bool {
         loop {
+            if let Some(r)=chat.run.as_mut().filter(|r|r.text_only||r.correction.as_deref().is_some_and(crate::ai::workbench::no_tools)){r.queued.clear();return false;}
             let next = chat.run.as_mut().and_then(|r| r.queued.pop_front());
             let Some(next) = next else { return false; };
             if chat.run.as_ref().is_some_and(|run|run.reviewed_log.is_some())
@@ -513,11 +517,14 @@ impl SerialToolPanel {
         if chat.messages.is_empty() {
             chat.queue_paused = false;
         }
-        self.ai_scoped_observation(chat.scope)?;
+        let inherit_text=chat.run.as_ref().is_some_and(|r|r.text_only)&&crate::ai::workbench::plain_continue(&question);
+        let text_only=inherit_text||crate::ai::workbench::no_tools(&question);
+        if !text_only {self.ai_scoped_observation(chat.scope)?;}
         if !chat.ready() {
             return Err("请先保存并启用全局AI配置 / Enable shared AI first".into());
         }
         let reviewed_log_requested=question.trim_start().starts_with("【审阅串口任务】");
+        if text_only&&reviewed_log_requested{return Err("LOG.SNAPSHOT_CONFLICT".into());}
         let reviewed_log=if reviewed_log_requested {
             if !chat.review_outbound || !matches!(chat.scope,DataScope::Current|DataScope::Range) {
                 return Err("审阅串口任务需要开启外发审阅并选择当前日志或行范围 / Enable review and select current log or row range".into());
@@ -547,7 +554,7 @@ impl SerialToolPanel {
         let owner=ctx.data(|data|data.get_temp::<Option<(String,String)>>(egui::Id::new("wiparse-serial-test-owner"))).flatten();
         let owner_followup=owned_test_control_followup(&question) && chat.run.as_ref().is_some_and(|run|
             owner.as_ref().is_some_and(|(task,_)|task==&run.id));
-        if chat.auto_skill_route && !reviewed_log_requested && !recovery_matches && !owner_followup
+        if chat.auto_skill_route && !inherit_text && !reviewed_log_requested && !recovery_matches && !owner_followup
             && !(chat.recovery.is_none() && chat.run.as_ref().is_some_and(|run| run.scope_key == self.local_log_scope_key(chat)
                 && run.source_binding.as_ref() == Some(&state.binding)
                 && run.workflow.skill_ids == chat.selected_skills
@@ -563,16 +570,15 @@ impl SerialToolPanel {
             let source=Some(chat.scope!=DataScope::None && !state.source_title.is_empty()
                 && (chat.scope!=DataScope::Selection || state.selected_bytes>0));
             let sources=wiparse_core::ai::skills::RouteSources{log:source,..Default::default()};
-            let candidates=wiparse_core::ai::skills::contextual_candidates_scoped(&question,"serial",sources,Some(!state.binding.project.is_empty()),None,&methods);
-            if let [candidate]=candidates.as_slice() {
-                if candidate.missing.is_empty() {
-                    chat.monitor_lease.mutate_always(|| chat.selected_skills.push(candidate.skill.id.to_owned()));
-                    chat.auto_selected_skill=true;
-                }
+            let candidates=crate::ai::workbench::preflight(&question,"serial",sources,Some(!state.binding.project.is_empty()),None,&methods);
+            let selected=crate::ai::workbench::automatic(&question,&candidates);
+            if !selected.is_empty(){
+                chat.monitor_lease.mutate_always(||chat.selected_skills=selected);
+                chat.auto_selected_skill=true;
             }
         }
         let scope_key = self.local_log_scope_key(chat);
-        let compatible_history = !reviewed_log_requested && chat.run.as_ref().is_some_and(|r| {
+        let compatible_history = !reviewed_log_requested && chat.run.as_ref().is_some_and(|r| (inherit_text || !text_only && !r.text_only) && {
             let device_cap=control_cap && chat.allow_automation && !state.automation_locked;
             r.scope_key==scope_key && r.source_binding.as_ref()==Some(&state.binding) && r.workflow.skill_ids==chat.selected_skills
                 && (!device_cap || r.control_cap) && r.test_control_cap==(test_control_cap && chat.allow_automation)
@@ -599,7 +605,7 @@ impl SerialToolPanel {
         if !continuing {workflow.new_task();workflow.bind_request(&question);}else{workflow.follow_up(&question);}
         workflow.skill_ids = chat.selected_skills.clone();
         if !continuing {workflow.bind_skill_route(chat.auto_selected_skill,&question);}
-        if !wiparse_core::ai::skills::explanatory_only(&question) { workflow.initialize_skill_plan_for(&question)?; }
+        if !text_only { workflow.initialize_skill_plan_for(&question)?; }
         chat.tool_round = 0;
         if !continuing { chat.tool_results.clear(); chat.history.clear(); }
         // The active manual run can constrain control_allowed for the watch.
@@ -609,7 +615,7 @@ impl SerialToolPanel {
         chat.run = Some(Run::new());
         if let Some(run)=chat.run.as_mut(){
             run.journal=crate::ai::journal::Journal::for_project(ctx,&state.binding.project);
-            run.question=question.clone();
+            run.question=question.clone();run.text_only=text_only;
             run.reviewed_log=reviewed_log;
             if let Some(previous)=continuation {
                 run.reviewed_log=previous.reviewed_log;
@@ -651,7 +657,7 @@ impl SerialToolPanel {
         chat.entry("user", question.clone());
         chat.history.push(AiMessage::User(bounded(&question, 8000)));
         chat.run.as_mut().unwrap().phase = "planning";
-        let mut data = self.ai_scoped_observation(chat.scope)?;
+        let mut data = if text_only {json!({})}else{self.ai_scoped_observation(chat.scope)?};
         if continuing {
             // Carry recent observations into the new turn, including measurement detail beyond the index.
             data["current_followup"] = json!({"request":question,"instruction":"Answer the latest turn using the earlier task only for context. If the user explicitly asks for only a specific value or a fixed-length answer, output exactly that requested content and no additional explanation, table, heading or citation unless requested. Retain the supporting evidence in the task record."});
@@ -659,7 +665,7 @@ impl SerialToolPanel {
                 .filter(|r| r["result"]["kind"] != "task_management")
                 .take(3).collect::<Vec<_>>());
         }
-        let excludes_read = wiparse_core::ai::skills::explanatory_only(&question);
+        let excludes_read = text_only;
         // Independent read-only skills in a combination each need their own
         // observation. Queue them before the first scan, so its early return
         // cannot silently suppress report or protocol collection.

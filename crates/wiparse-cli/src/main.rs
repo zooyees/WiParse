@@ -4,11 +4,12 @@ mod attach;
 mod hw;
 mod output;
 
+mod result_file;
 use clap::{Parser, Subcommand};
 use output::{emit_error, emit_ndjson, emit_ok, OutputOptions};
 use serde_json::json;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wiparse_core::config::load_config;
@@ -38,6 +39,9 @@ struct Cli {
     /// Accepted for compatibility; output is always JSON.
     #[arg(long, default_value_t = true, global = true, hide = true)]
     json: bool,
+    /// Save this read-only result/page locally as a NEW JSON file. Return a file reference.
+    #[arg(long, global = true)]
+    result_file: Option<PathBuf>,
     /// Pretty-print JSON.
     #[arg(long, global = true)]
     pretty: bool,
@@ -236,11 +240,17 @@ enum ParseCmd {
         path: PathBuf,
         #[arg(long)]
         limit: Option<usize>,
+        /// Skip this many physical lines before parsing a page.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Parse Qi / metrics lines from stdin.
     Stdin {
         #[arg(long)]
         limit: Option<usize>,
+        /// Skip this many physical lines before parsing a page.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
 }
 
@@ -1055,6 +1065,11 @@ fn main() {
     let _ = &cli.json;
     apply_config(&cli);
     let o = opts(&cli);
+    if let Some(path)=&cli.result_file {
+        if let Err(e)=result_file::validate(&cli.command,path){
+            std::process::exit(emit_error("result.file",&e,&o));
+        }
+    }
 
     if let Commands::Api(ApiCmd::Events { since_seq }) = &cli.command {
         let url = cli.url.clone().unwrap_or_else(attach::default_url);
@@ -1075,7 +1090,13 @@ fn main() {
     }
 
     let code = match run(&cli, &o) {
-        Ok(cmd) => emit_ok(&cmd.0, cmd.1, &o),
+        Ok((method,data)) => match cli.result_file.as_deref() {
+            Some(path)=>match result_file::save(path,&method,&data){
+                Ok(reference)=>emit_ok(&method,reference,&o),
+                Err(e)=>emit_error("result.file",&e,&o),
+            },
+            None=>emit_ok(&method,data,&o),
+        },
         Err((cmd, err)) => emit_error(&cmd, &err, &o),
     };
     std::process::exit(code);
@@ -1139,9 +1160,9 @@ fn map_to_invoke(cli: &Cli) -> Option<(String, serde_json::Value)> {
         Commands::Parse(ParseCmd::Metrics { text }) => {
             Some(("parse.metrics".into(), json!({ "text": text })))
         }
-        Commands::Parse(ParseCmd::File { path, limit }) => Some((
+        Commands::Parse(ParseCmd::File { path, limit, offset }) => Some((
             "parse.file".into(),
-            json!({ "path": path, "limit": limit }),
+            json!({ "path": path, "limit": limit, "offset":offset }),
         )),
         Commands::Session(SessionCmd::List { limit }) => {
             Some(("session.list".into(), json!({ "limit": limit })))
@@ -1833,18 +1854,11 @@ fn run(cli: &Cli, _o: &OutputOptions) -> Result<(String, serde_json::Value), (St
                 .ok_or_else(|| ("parse.metrics".into(), "invalid AA55 frame".into()))?;
             Ok(("parse.metrics".into(), serde_json::to_value(m).unwrap()))
         }
-        Commands::Parse(ParseCmd::File { path, limit }) => {
-            let text =
-                fs::read_to_string(path).map_err(|e| ("parse.file".into(), e.to_string()))?;
-            Ok(("parse.file".into(), parse_many(text.lines(), *limit)))
+        Commands::Parse(ParseCmd::File { path, limit, offset }) => {
+            wiparse_core::parse_page::file(path,*limit,*offset).map(|v|("parse.file".into(),v)).map_err(|e|("parse.file".into(),e))
         }
-        Commands::Parse(ParseCmd::Stdin { limit }) => {
-            let stdin = io::stdin();
-            let lines: Vec<String> = stdin.lock().lines().filter_map(Result::ok).collect();
-            Ok((
-                "parse.stdin".into(),
-                parse_many(lines.iter().map(|s| s.as_str()), *limit),
-            ))
+        Commands::Parse(ParseCmd::Stdin { limit,offset }) => {
+            wiparse_core::parse_page::pipe(io::stdin().lock(),*limit,*offset).map(|v|("parse.stdin".into(),v)).map_err(|e|("parse.stdin".into(),e))
         }
         Commands::Session(SessionCmd::List { limit }) => {
             let conn = db_conn().map_err(|e| ("session.list".into(), e))?;
@@ -2063,22 +2077,6 @@ fn parse_channels(spec: &str) -> Vec<&str> {
     } else {
         parts
     }
-}
-
-fn parse_many<'a>(lines: impl Iterator<Item = &'a str>, limit: Option<usize>) -> serde_json::Value {
-    let mut out = Vec::new();
-    let mut metrics = Vec::new();
-    for (i, line) in lines.enumerate() {
-        if limit.is_some_and(|n| i >= n) {
-            break;
-        }
-        if let Some(m) = parse_metric_frame(line) {
-            metrics.push(m);
-        } else if line.contains("ASK ") || line.contains("FSK ") {
-            out.push(parse_qi_line(line));
-        }
-    }
-    serde_json::json!({ "qi": out, "metrics": metrics, "qi_count": out.len(), "metrics_count": metrics.len() })
 }
 
 fn map_probe_gui(cmd: &ProbeCmd) -> Option<(String, serde_json::Value)> {

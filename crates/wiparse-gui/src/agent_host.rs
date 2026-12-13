@@ -36,6 +36,24 @@ fn scope_observation(plan:&Value,job:&Value,start:i64,end:i64)->Value{
         "scope":"Instrument display precision; acquisition timestamp, probe wiring and calibration are not established by a query."})
 }
 impl WiParseApp {
+    pub(crate) fn page_identity(&self,page:&str,project:&str)->String{
+            match page {
+                "serial" => self.serial.agent_identity(project),
+                "waveform" => self.waveform.agent_identity(),
+                "data_analysis" => self.data_analysis.agent_identity(),
+                "test_report" => self.test_report.agent_identity(),
+                "test_tool" => self.test_tool.agent_identity(),
+                "calculator" => self.calculator.ai_summary().to_string(),
+                _ => self.instruments.published_agent_identity().to_owned(),
+            }
+    }
+    pub(crate) fn sync_ai_summary(&mut self){
+       if !self.ai.summary_active(){return;}
+       let page=self.active.as_id();
+       let project=self.test_tool.current_project_id();
+       let source=self.page_identity(page,&project);
+       self.ai.sync_summary(self.test_tool.data_root_path(),project,page,source);
+    }
     fn agent_context(&self) -> ContextState {
         let project = self.test_tool.current_project_id().to_owned();
         let binding = [
@@ -50,15 +68,7 @@ impl WiParseApp {
         .into_iter()
 
         .map(|page| {
-            let identity = match page {
-                "serial" => self.serial.agent_identity(&project),
-                "waveform" => self.waveform.agent_identity(),
-                "data_analysis" => self.data_analysis.agent_identity(),
-                "test_report" => self.test_report.agent_identity(),
-                "test_tool" => self.test_tool.agent_identity(),
-                "calculator" => self.calculator.ai_summary().to_string(),
-                _ => self.instruments.published_agent_identity().to_owned(),
-            };
+            let identity=self.page_identity(page,&project);
             (page.to_string(),Value::String(identity))
         })
         .collect::<serde_json::Map<_,_>>();
@@ -85,7 +95,7 @@ impl WiParseApp {
         if self.ai.agent.tracking_test() {ctx.request_repaint_after(std::time::Duration::from_millis(100));self.ai.agent.update_test(self.test_tool.agent_run_status());}
         self.instruments.publish_ai_summary();self.test_tool.publish_ai_summary();
         if let Some(source)=self.ai.agent.navigation.take(){
-            if source.project==self.test_tool.current_project_id(){self.active=match source.page.as_str(){"serial"=>MainTab::Serial,"waveform"=>MainTab::Waveform,"data_analysis"=>MainTab::DataAnalysis,"test_report"=>MainTab::TestReport,"test_tool"=>MainTab::TestTool,"calculator"=>MainTab::Calculator,_=>MainTab::Instruments};}
+            self.locate_evidence(&source);
         }
         let context = self.agent_context();
         let calculator_source=if context.page=="calculator" || context.page=="data_analysis" && self.ai.agent.cross_tools {self.calculator.capture_ai_source()}else{None};
@@ -908,7 +918,7 @@ impl WiParseApp {
         session.set_report_context(context.clone());
         session.poll(ctx,&service);
         if session.tracking_test() {self.test_tool.agent_sync_devices(self.instruments.live_devices_for_hub());self.test_tool.agent_tick(self.lang);session.update_test(self.test_tool.agent_run_status());}
-        if let Some(source)=session.navigation.take(){if source.project==context.project{self.active=MainTab::TestReport;self.show_test_report=true;}}
+        if let Some(source)=session.navigation.take(){self.locate_evidence(&source);}
         if let Some(request)=session.take_request() {
             let response=if session.authorize(&request,&context){self.agent_dispatch(ctx,&mut session,&request)}else{HostReply::value(agent::failure("报告来源或权限已变化，本次操作未执行"))};
             self.instruments.publish_ai_summary();self.test_tool.publish_ai_summary();
@@ -932,4 +942,11 @@ mod test_owner_guard_tests {
         assert!(!test_owner_matches(owner.as_ref(),None,Some("run-a")));
         assert!(!test_owner_matches(owner.as_ref(),Some("task-a"),None));
     }
+}
+
+impl SerialBroker{
+ pub(super) fn awaiting_action(&self)->bool{
+    self.pending.as_ref().is_some_and(|p|!p.started && p.approval.is_none() && wiparse_core::engineering_agent::tool(&p.origin.method).is_some_and(|t|matches!(t.effect,wiparse_core::engineering_agent::Effect::Device|wiparse_core::engineering_agent::Effect::Test)))
+ }
+ pub(super) fn tracking(&self)->bool{self.test_owner.is_some()}
 }

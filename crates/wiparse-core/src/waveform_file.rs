@@ -9,12 +9,24 @@
 //! - Rigol DS1000Z / DS1000B / DS4000 / DHO800 proprietary `.wfm`
 
 use crate::instrument::WaveformTrace;
-use crate::rigol_wfm::{load_rigol_wfm_all, looks_like_rigol_wfm};
+use crate::rigol_wfm::{load_rigol_wfm_with_budget, looks_like_rigol_wfm};
 use std::path::Path;
 use thiserror::Error;
 
 /// Files larger than this are memory-mapped for parse (avoids an extra RAM copy).
 const MMAP_THRESHOLD: u64 = 16 * 1024 * 1024;
+
+pub const DEFAULT_AXIS_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+pub(crate) fn check_axis_bytes(samples: usize, axes: usize, available: usize) -> Result<(), WaveformFileError> {
+    let needed = samples.saturating_mul(axes).saturating_mul(std::mem::size_of::<f64>());
+    if needed > available {
+        return Err(WaveformFileError::Parse(format!(
+            "波形采样内存不足 / Axis memory budget: need {needed} bytes, available {available}"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum WaveformFileError {
@@ -51,7 +63,10 @@ pub fn load_waveform_file(path: impl AsRef<Path>) -> Result<WaveformTrace, Wavef
 pub fn load_waveform_file_all(
     path: impl AsRef<Path>,
 ) -> Result<Vec<WaveformTrace>, WaveformFileError> {
-    let path = path.as_ref();
+    load_waveform_file_with_budget(path.as_ref(), DEFAULT_AXIS_BYTES)
+}
+
+pub fn load_waveform_file_with_budget(path: &Path, budget: usize) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -62,13 +77,14 @@ pub fn load_waveform_file_all(
         .and_then(|s| s.to_str())
         .unwrap_or("CH1")
         .to_string();
-    load_waveform_file_at(path, &ext, &stem)
+    load_waveform_file_at(path, &ext, &stem, budget)
 }
 
 fn load_waveform_file_at(
     path: &Path,
     ext: &str,
     stem: &str,
+    budget: usize,
 ) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() >= MMAP_THRESHOLD {
@@ -76,11 +92,11 @@ fn load_waveform_file_at(
             let file = std::fs::File::open(path)?;
             // SAFETY: read-only map; parsers only read bytes during this call.
             let map = unsafe { Mmap::map(&file)? };
-            return load_waveform_bytes_all(&map, ext, stem);
+            return load_bytes_with_budget(&map, ext, stem, budget);
         }
     }
     let bytes = std::fs::read(path)?;
-    load_waveform_bytes_all(&bytes, ext, stem)
+    load_bytes_with_budget(&bytes, ext, stem, budget)
 }
 
 /// Load all traces from bytes (see [`load_waveform_file_all`]).
@@ -89,20 +105,25 @@ pub fn load_waveform_bytes_all(
     hint_ext: &str,
     default_channel: &str,
 ) -> Result<Vec<WaveformTrace>, WaveformFileError> {
+    load_bytes_with_budget(bytes, hint_ext, default_channel, DEFAULT_AXIS_BYTES)
+}
+
+fn load_bytes_with_budget(bytes: &[u8], hint_ext: &str, default_channel: &str, budget: usize)
+    -> Result<Vec<WaveformTrace>, WaveformFileError> {
     let ext = hint_ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let traces = match ext.as_str() {
-        "isf" => load_tek_isf_all(bytes, default_channel)?,
-        "wfm" => load_wfm_bytes_all(bytes, default_channel)?,
-        "csv" | "txt" => load_csv_bytes_all(bytes, default_channel)?,
+        "isf" => load_tek_isf_all(bytes, default_channel, budget)?,
+        "wfm" => load_wfm_bytes_all(bytes, default_channel, budget)?,
+        "csv" | "txt" => load_csv_bytes_all(bytes, default_channel, budget)?,
         _ => {
             if looks_like_wfm(bytes) {
-                load_tek_wfm_all(bytes, default_channel)?
+                load_tek_wfm_all(bytes, default_channel, budget)?
             } else if looks_like_rigol_wfm(bytes) {
-                load_rigol_wfm_all(bytes)?
+                load_rigol_wfm_with_budget(bytes, budget)?
             } else if looks_like_isf(bytes) {
-                load_tek_isf_all(bytes, default_channel)?
+                load_tek_isf_all(bytes, default_channel, budget)?
             } else {
-                load_csv_bytes_all(bytes, default_channel)?
+                load_csv_bytes_all(bytes, default_channel, budget)?
             }
         }
     };
@@ -168,31 +189,39 @@ pub fn export_waveform_csv(
     path: impl AsRef<Path>,
     trace: &WaveformTrace,
 ) -> Result<(), WaveformFileError> {
-    std::fs::write(path, waveform_to_wiparse_csv(trace))?;
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write_native_csv(&mut out, trace)?;
+    out.flush()?;
     Ok(())
 }
 
 /// WiParse native CSV (`channel,index,x,y`).
 pub fn waveform_to_wiparse_csv(trace: &WaveformTrace) -> Vec<u8> {
-    use std::fmt::Write as _;
-    let mut csv = String::new();
-    let _ = writeln!(
+    let mut csv = Vec::new();
+    write_native_csv(&mut csv, trace).expect("Vec writer cannot return an I/O error");
+    csv
+}
+
+fn write_native_csv(mut csv: impl std::io::Write, trace: &WaveformTrace) -> std::io::Result<()> {
+    writeln!(
         csv,
         "channel,index,x({}),y({})",
         trace.x_unit, trace.y_unit
-    );
+    )?;
+    let name = csv_cell(&trace.channel);
     let n = trace.x.len().min(trace.y.len());
     for i in 0..n {
-        let _ = writeln!(
+        writeln!(
             csv,
             "{},{},{},{}",
-            csv_cell(&trace.channel),
+            name,
             i,
             trace.x[i],
             trace.y[i]
-        );
+        )?;
     }
-    csv.into_bytes()
+    Ok(())
 }
 
 /// Concatenate multiple single-channel Tek ISF blobs into one multi-curve file.
@@ -200,36 +229,31 @@ pub fn waveform_to_wiparse_csv(trace: &WaveformTrace) -> Vec<u8> {
 /// Each channel keeps its own `:WFMPRE … :CURVE #…` segment. WiParse (and many
 /// Tek tools that scan for successive CURVE blocks) can reload every channel.
 pub fn join_tek_isf_channels(channel_isfs: &[(u8, &[u8])]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(channel_isfs.iter().map(|(_, b)| b.len() + 32).sum());
     for (i, (ch, bytes)) in channel_isfs.iter().enumerate() {
         if i > 0 {
             out.push(b'\n');
         }
         // Ensure a channel tag exists for reload labeling.
-        let tagged = ensure_isf_wfid(bytes, &format!("CH{ch}"));
-        out.extend_from_slice(&tagged);
+        append_isf_channel(&mut out, bytes, *ch);
     }
     out
 }
 
-fn ensure_isf_wfid(bytes: &[u8], channel: &str) -> Vec<u8> {
-    let upper = String::from_utf8_lossy(bytes).to_ascii_uppercase();
-    if upper.contains("WFID") || upper.contains("SOURCE") {
-        return bytes.to_vec();
-    }
-    // Insert WFID before :CURVE when missing.
+fn append_isf_channel(out: &mut Vec<u8>, bytes: &[u8], ch: u8) {
+    // Search the preamble only. Binary samples may contain the ASCII sequence WFID.
     if let Some(at) = find_bytes_ci(bytes, b":CURVE").or_else(|| find_bytes_ci(bytes, b"CURVE ")) {
-        let mut out = Vec::with_capacity(bytes.len() + 32);
-        out.extend_from_slice(&bytes[..at]);
-        if !out.last().is_some_and(|b| *b == b';' || *b == b'\n') {
-            out.push(b';');
+        if find_bytes_ci(&bytes[..at], b"WFID").is_none() && find_bytes_ci(&bytes[..at], b"SOURCE").is_none() {
+            out.extend_from_slice(&bytes[..at]);
+            if !bytes[..at].last().is_some_and(|b| *b == b';' || *b == b'\n') {
+                out.push(b';');
+            }
+            out.extend_from_slice(format!("WFID \"CH{ch}\";").as_bytes());
+            out.extend_from_slice(&bytes[at..]);
+            return;
         }
-        out.extend_from_slice(format!("WFID \"{channel}\";").as_bytes());
-        out.extend_from_slice(&bytes[at..]);
-        out
-    } else {
-        bytes.to_vec()
     }
+    out.extend_from_slice(bytes);
 }
 
 /// Spreadsheet CSV (`TIME,CHx`) — Excel / Rigol / Tek friendly.
@@ -242,11 +266,12 @@ pub fn waveform_to_spreadsheet_csv(trace: &WaveformTrace) -> Vec<u8> {
 /// Rows are aligned by sample index using the first trace’s time axis. Channels
 /// with fewer points leave trailing cells empty.
 pub fn waveforms_to_spreadsheet_csv(traces: &[WaveformTrace]) -> Vec<u8> {
-    use std::fmt::Write as _;
-    if traces.is_empty() {
-        return b"TIME\n".to_vec();
-    }
-    let mut csv = String::new();
+    let mut csv = Vec::new();
+    write_spreadsheet_csv(&mut csv, traces).expect("Vec writer cannot return an I/O error");
+    csv
+}
+
+pub fn write_spreadsheet_csv(mut csv: impl std::io::Write, traces: &[WaveformTrace]) -> std::io::Result<()> {
     let names: Vec<String> = traces
         .iter()
         .map(|t| {
@@ -257,11 +282,12 @@ pub fn waveforms_to_spreadsheet_csv(traces: &[WaveformTrace]) -> Vec<u8> {
             }
         })
         .collect();
-    let _ = write!(csv, "TIME");
+    write!(csv, "TIME")?;
     for name in &names {
-        let _ = write!(csv, ",{}", csv_cell(name));
+        write!(csv, ",{}", csv_cell(name))?;
     }
-    let _ = writeln!(csv);
+    writeln!(csv)?;
+    if traces.is_empty() { return Ok(()); }
     let n = traces
         .iter()
         .map(|t| t.x.len().min(t.y.len()))
@@ -270,25 +296,16 @@ pub fn waveforms_to_spreadsheet_csv(traces: &[WaveformTrace]) -> Vec<u8> {
     let time = &traces[0].x;
     for i in 0..n {
         let t = time.get(i).copied().unwrap_or(f64::NAN);
-        let _ = write!(csv, "{}", format_csv_f64(t));
+        if t.is_finite() { write!(csv, "{t:.12e}")?; }
         for tr in traces {
-            let _ = write!(csv, ",");
+            csv.write_all(b",")?;
             if let Some(&y) = tr.y.get(i) {
-                let _ = write!(csv, "{}", format_csv_f64(y));
+                if y.is_finite() { write!(csv, "{y:.12e}")?; }
             }
         }
-        let _ = writeln!(csv);
+        writeln!(csv)?;
     }
-    csv.into_bytes()
-}
-
-fn format_csv_f64(v: f64) -> String {
-    if !v.is_finite() {
-        return String::new();
-    }
-    // Compact but precise enough for scope timebases.
-    let s = format!("{v:.12e}");
-    s
+    Ok(())
 }
 
 /// Export trace as Tektronix ISF (WFMPRE + CURVE block).
@@ -436,17 +453,18 @@ pub fn looks_like_wfm(bytes: &[u8]) -> bool {
 fn load_wfm_bytes_all(
     bytes: &[u8],
     default_channel: &str,
+    budget: usize,
 ) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     if looks_like_wfm(bytes) {
-        return load_tek_wfm_all(bytes, default_channel);
+        return load_tek_wfm_all(bytes, default_channel, budget);
     }
     if looks_like_rigol_wfm(bytes) {
-        return load_rigol_wfm_all(bytes);
+        return load_rigol_wfm_with_budget(bytes, budget);
     }
     // Ambiguous extension: try Tek, then Rigol.
-    match load_tek_wfm_all(bytes, default_channel) {
+    match load_tek_wfm_all(bytes, default_channel, budget) {
         Ok(t) => Ok(t),
-        Err(tek_err) => match load_rigol_wfm_all(bytes) {
+        Err(tek_err) => match load_rigol_wfm_with_budget(bytes, budget) {
             Ok(t) => Ok(t),
             Err(_) => Err(tek_err),
         },
@@ -678,32 +696,33 @@ fn looks_like_isf(bytes: &[u8]) -> bool {
     head.contains("WFMP") || head.contains(":CURVE")
 }
 
+#[cfg(test)]
 fn load_waveform_csv_bytes(bytes: &[u8], default_channel: &str) -> Result<WaveformTrace, WaveformFileError> {
-    let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let decoded = String::from_utf8_lossy(bytes);
+    let lines: Vec<_> = decoded.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    load_single_csv(&lines, default_channel, DEFAULT_AXIS_BYTES)
+}
+
+fn load_single_csv(lines: &[&str], default_channel: &str, budget: usize) -> Result<WaveformTrace, WaveformFileError> {
     if lines.is_empty() {
         return Err(WaveformFileError::Parse("empty CSV".into()));
     }
 
     // WiParse export: channel,index,x(unit),y(unit)
-    if let Some(trace) = try_parse_wiparse_csv(&lines)? {
+    if let Some(trace) = try_parse_wiparse_csv(lines, budget)? {
         return Ok(trace);
     }
 
     // Tek / generic spreadsheet: find a header row with TIME + channel, then numeric pairs.
-    if let Some(trace) = try_parse_spreadsheet_csv(&lines, default_channel)? {
+    if let Some(trace) = try_parse_spreadsheet_csv(lines, default_channel, budget)? {
         return Ok(trace);
     }
 
     // Fallback: first two numeric columns on every row.
-    try_parse_numeric_pairs(&lines, default_channel)
+    try_parse_numeric_pairs(lines, default_channel, budget)
 }
 
-fn try_parse_wiparse_csv(lines: &[&str]) -> Result<Option<WaveformTrace>, WaveformFileError> {
+fn try_parse_wiparse_csv(lines: &[&str], budget: usize) -> Result<Option<WaveformTrace>, WaveformFileError> {
     let header = lines[0].to_ascii_lowercase();
     if !(header.starts_with("channel,") && header.contains("index,")) {
         return Ok(None);
@@ -726,6 +745,7 @@ fn try_parse_wiparse_csv(lines: &[&str]) -> Result<Option<WaveformTrace>, Wavefo
         let yv: f64 = cols[3]
             .parse()
             .map_err(|_| WaveformFileError::Parse(format!("bad y value: {}", cols[3])))?;
+        check_axis_bytes(x.len() + 1, 2, budget)?;
         x.push(xv);
         y.push(yv);
     }
@@ -762,6 +782,7 @@ fn parse_wiparse_units(header: &str) -> (String, String) {
 fn try_parse_spreadsheet_csv(
     lines: &[&str],
     default_channel: &str,
+    budget: usize,
 ) -> Result<Option<WaveformTrace>, WaveformFileError> {
     let mut header_idx = None;
     let mut x_col = 0usize;
@@ -840,6 +861,7 @@ fn try_parse_spreadsheet_csv(
         let Ok(yv) = cols[y_col].parse::<f64>() else {
             continue;
         };
+        check_axis_bytes(x.len() + 1, 2, budget)?;
         x.push(xv);
         y.push(yv);
     }
@@ -860,6 +882,7 @@ fn try_parse_spreadsheet_csv(
 fn try_parse_numeric_pairs(
     lines: &[&str],
     default_channel: &str,
+    budget: usize,
 ) -> Result<WaveformTrace, WaveformFileError> {
     let mut x = Vec::new();
     let mut y = Vec::new();
@@ -881,6 +904,7 @@ fn try_parse_numeric_pairs(
         let Ok(yv) = cols[1].parse::<f64>() else {
             continue;
         };
+        check_axis_bytes(x.len() + 1, 2, budget)?;
         x.push(xv);
         y.push(yv);
     }
@@ -966,20 +990,21 @@ fn csv_cell(value: &str) -> String {
 
 /// Parse Tektronix WFM#001 / #002 / #003 (Windows reference waveform).
 fn load_tek_wfm(bytes: &[u8], default_channel: &str) -> Result<WaveformTrace, WaveformFileError> {
-    let mut traces = load_tek_wfm_all(bytes, default_channel)?;
+    let mut traces = load_tek_wfm_all(bytes, default_channel, DEFAULT_AXIS_BYTES)?;
     Ok(traces.remove(0))
 }
 
 fn load_tek_wfm_all(
     bytes: &[u8],
     default_channel: &str,
+    budget: usize,
 ) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     if bytes.len() < 40 {
         return Err(WaveformFileError::Parse("WFM file too short".into()));
     }
     if !looks_like_wfm(bytes) {
         if looks_like_isf(bytes) {
-            return Ok(vec![load_tek_isf(bytes, default_channel)?]);
+            return Ok(vec![load_tek_isf(bytes, default_channel, budget)?]);
         }
         return Err(WaveformFileError::Parse("not a Tektronix WFM file".into()));
     }
@@ -988,16 +1013,12 @@ fn load_tek_wfm_all(
     // fixed field offsets — prefer the legacy reader for that dialect.
     let tek_colon_tag = bytes.get(2) == Some(&b':');
     if tek_colon_tag {
-        load_tek_wfm_structured_all(bytes, default_channel).or_else(|structured_err| {
-            load_tek_wfm_legacy_fixed(bytes, default_channel)
-                .map(|t| vec![t])
-                .map_err(|_| structured_err)
-        })
+        load_tek_wfm_structured_all(bytes, default_channel, budget)
     } else {
-        load_tek_wfm_legacy_fixed(bytes, default_channel)
+        load_tek_wfm_legacy_fixed(bytes, default_channel, budget)
             .map(|t| vec![t])
             .or_else(|legacy_err| {
-                load_tek_wfm_structured_all(bytes, default_channel).map_err(|_| legacy_err)
+                load_tek_wfm_structured_all(bytes, default_channel, budget).map_err(|_| legacy_err)
             })
     }
 }
@@ -1118,6 +1139,7 @@ impl<'a> WfmReader<'a> {
 fn load_tek_wfm_structured_all(
     bytes: &[u8],
     default_channel: &str,
+    budget: usize,
 ) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     let version = wfm_version_number(bytes)
         .ok_or_else(|| WaveformFileError::Parse("unsupported WFM version tag".into()))?;
@@ -1186,7 +1208,14 @@ fn load_tek_wfm_structured_all(
     // UpdateSpecifications (primary)
     r.skip(24)?;
 
-    let mut curve_ranges: Vec<(usize, usize)> = Vec::with_capacity(1 + nacq_ff);
+    // One primary 30-byte curve record and 24+30 bytes for each FastFrame.
+    let header_bytes = curve_buf_offset.min(bytes.len()).saturating_sub(r.off);
+    if header_bytes < 30 || nacq_ff > (header_bytes - 30) / 54 {
+        return Err(WaveformFileError::Parse("WFM frame count exceeds available header".into()));
+    }
+    let mut curve_ranges = Vec::new();
+    curve_ranges.try_reserve_exact(1 + nacq_ff)
+        .map_err(|_| WaveformFileError::Parse("WFM frame table too large".into()))?;
     // CurveInformation (primary)
     {
         let _state_flags = r.u32()?;
@@ -1230,15 +1259,15 @@ fn load_tek_wfm_structured_all(
     }
 
     let sample_size = wfm_curve_sample_bytes(curve_fmt, bytes_per_pt)?;
-    let channel_names = wfm_channel_names(&label, default_channel, curve_ranges.len());
     let x_unit = normalize_isf_unit(&x_unit, "s");
     let y_unit = normalize_isf_unit(&y_unit, "V");
 
-    let mut traces = Vec::with_capacity(curve_ranges.len());
-    for (idx, (data_start, postcharge_start)) in curve_ranges.into_iter().enumerate() {
+    let mut sample_bytes_left = budget;
+    for frame in &mut curve_ranges {
+        let (data_start, postcharge_start) = *frame;
         let data_off = curve_buf_offset.saturating_add(data_start);
         let data_end =
-            curve_buf_offset.saturating_add(postcharge_start.max(data_start + sample_size));
+            curve_buf_offset.saturating_add(postcharge_start.max(data_start.saturating_add(sample_size)));
         if data_end > bytes.len() || data_off >= data_end {
             return Err(WaveformFileError::Parse("WFM curve slice invalid".into()));
         }
@@ -1251,8 +1280,19 @@ fn load_tek_wfm_structured_all(
         if n_pts == 0 {
             return Err(WaveformFileError::Parse("WFM produced no samples".into()));
         }
-        let mut x = Vec::with_capacity(n_pts);
-        let mut y = Vec::with_capacity(n_pts);
+        check_axis_bytes(n_pts, 2, sample_bytes_left)?;
+        sample_bytes_left -= n_pts * 16;
+        *frame = (data_off, n_pts);
+    }
+    let channel_names = wfm_channel_names(&label, default_channel, curve_ranges.len());
+    let mut traces = Vec::new();
+    traces.try_reserve_exact(curve_ranges.len()).map_err(|_| WaveformFileError::Parse("WFM frame table too large".into()))?;
+    for (idx, (data_off, n_pts)) in curve_ranges.into_iter().enumerate() {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for axis in [&mut x, &mut y] {
+            axis.try_reserve_exact(n_pts).map_err(|_| WaveformFileError::Parse("Insufficient waveform memory".into()))?;
+        }
         for i in 0..n_pts {
             let raw = read_wfm_sample(bytes, data_off + i * sample_size, curve_fmt, r.le)?;
             x.push(t_offset + i as f64 * t_scale);
@@ -1431,6 +1471,7 @@ fn read_wfm_sample(
 fn load_tek_wfm_legacy_fixed(
     bytes: &[u8],
     default_channel: &str,
+    budget: usize,
 ) -> Result<WaveformTrace, WaveformFileError> {
     if bytes.len() < 830 {
         return Err(WaveformFileError::Parse("WFM file too short".into()));
@@ -1505,8 +1546,12 @@ fn load_tek_wfm_legacy_fixed(
         return Err(WaveformFileError::Parse("WFM produced no samples".into()));
     }
 
-    let mut x = Vec::with_capacity(n_pts);
-    let mut y = Vec::with_capacity(n_pts);
+    check_axis_bytes(n_pts, 2, budget)?;
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    for axis in [&mut x, &mut y] {
+        axis.try_reserve_exact(n_pts).map_err(|_| WaveformFileError::Parse("Insufficient waveform memory".into()))?;
+    }
     for i in 0..n_pts {
         let off = data_off + i * bytes_per_pt;
         let raw = if bytes_per_pt >= 2 {
@@ -1531,7 +1576,9 @@ fn load_tek_wfm_legacy_fixed(
 fn load_tek_isf_all(
     bytes: &[u8],
     default_channel: &str,
+    budget: usize,
 ) -> Result<Vec<WaveformTrace>, WaveformFileError> {
+    let mut remaining = budget;
     let mut traces = Vec::new();
     let mut offset = 0usize;
     let mut idx = 0usize;
@@ -1547,17 +1594,18 @@ fn load_tek_isf_all(
             break;
         }
         let slice = &bytes[offset..];
-        let Some((trace, consumed)) = try_load_tek_isf_segment(slice, default_channel, idx)?
+        let Some((trace, consumed)) = try_load_tek_isf_segment(slice, default_channel, idx, remaining)?
         else {
             break;
         };
+        remaining -= trace.x.len() * 16;
         traces.push(trace);
         offset += consumed;
         idx += 1;
     }
     if traces.is_empty() {
         // Fall back to legacy single-curve parse for odd layouts.
-        traces.push(load_tek_isf(bytes, default_channel)?);
+        traces.push(load_tek_isf(bytes, default_channel, budget)?);
     }
     Ok(traces)
 }
@@ -1566,6 +1614,7 @@ fn try_load_tek_isf_segment(
     bytes: &[u8],
     default_channel: &str,
     index: usize,
+    budget: usize,
 ) -> Result<Option<(WaveformTrace, usize)>, WaveformFileError> {
     let curve_pat = b":CURVE";
     let curve_pat2 = b"CURVE ";
@@ -1606,13 +1655,14 @@ fn try_load_tek_isf_segment(
     } else {
         format!("CH{}", index + 1)
     };
-    let trace = load_tek_isf(&bytes[..data_end], &fallback)?;
+    let trace = load_tek_isf(&bytes[..data_end], &fallback, budget)?;
     Ok(Some((trace, data_end)))
 }
 
 fn load_csv_bytes_all(
     bytes: &[u8],
     default_channel: &str,
+    budget: usize,
 ) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text
@@ -1620,15 +1670,16 @@ fn load_csv_bytes_all(
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect();
-    if let Some(traces) = try_parse_spreadsheet_csv_multi(&lines)? {
+    if let Some(traces) = try_parse_spreadsheet_csv_multi(&lines, budget)? {
         return Ok(traces);
     }
-    Ok(vec![load_waveform_csv_bytes(bytes, default_channel)?])
+    Ok(vec![load_single_csv(&lines, default_channel, budget)?])
 }
 
 /// `TIME,CH1,CH2,…` → one trace per Y column.
 fn try_parse_spreadsheet_csv_multi(
     lines: &[&str],
+    budget: usize,
 ) -> Result<Option<Vec<WaveformTrace>>, WaveformFileError> {
     if lines.is_empty() {
         return Ok(None);
@@ -1659,6 +1710,7 @@ fn try_parse_spreadsheet_csv_multi(
         let Ok(t) = cols[0].parse::<f64>() else {
             continue;
         };
+        check_axis_bytes(xs.len() + 1, ys.len() + 1, budget)?;
         xs.push(t);
         for (i, col) in ys.iter_mut().enumerate() {
             let v = cols
@@ -1687,7 +1739,7 @@ fn try_parse_spreadsheet_csv_multi(
 }
 
 /// Parse Tektronix ISF (internal waveform) files.
-fn load_tek_isf(bytes: &[u8], default_channel: &str) -> Result<WaveformTrace, WaveformFileError> {
+fn load_tek_isf(bytes: &[u8], default_channel: &str, budget: usize) -> Result<WaveformTrace, WaveformFileError> {
     // Locate CURVE block. ISF is typically ASCII preamble + `:CURVE #N<data>`.
     let curve_pat = b":CURVE";
     let curve_pat2 = b"CURVE ";
@@ -1756,22 +1808,22 @@ fn load_tek_isf(bytes: &[u8], default_channel: &str) -> Result<WaveformTrace, Wa
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| default_channel.to_string());
 
+    let raw_count = nr_pt.min(data_len / byt_nr);
+    let point_count = if pt_fmt.contains("ENV") && raw_count >= 2 { raw_count / 2 } else { raw_count };
+    check_axis_bytes(point_count, 2, budget)?;
     let mut samples = decode_curve_samples(data, byt_nr, &bn_fmt, &byt_or, nr_pt)?;
     // ENV = min/max pairs; convert to midpoints so amplitude matches the screen.
     if pt_fmt.contains("ENV") && samples.len() >= 2 {
-        let mut mid = Vec::with_capacity(samples.len() / 2);
-        for pair in samples.chunks_exact(2) {
-            mid.push(0.5 * (pair[0] + pair[1]));
-        }
-        if !mid.is_empty() {
-            samples = mid;
-        }
+        let n = samples.len() / 2;
+        for i in 0..n { samples[i] = 0.5 * (samples[2*i] + samples[2*i+1]); }
+        samples.truncate(n);
     }
-    let mut x = Vec::with_capacity(samples.len());
-    let mut y = Vec::with_capacity(samples.len());
-    for (i, raw) in samples.into_iter().enumerate() {
+    let mut x = Vec::new();
+    x.try_reserve_exact(samples.len()).map_err(|_| WaveformFileError::Parse("Insufficient waveform memory".into()))?;
+    let mut y = samples;
+    for (i, raw) in y.iter_mut().enumerate() {
         x.push(xzero + (i as f64 - pt_off) * xincr);
-        y.push(yzero + ymult * (raw - yoff));
+        *raw = yzero + ymult * (*raw - yoff);
     }
 
     if x.is_empty() {
@@ -1796,7 +1848,8 @@ fn decode_curve_samples(
 ) -> Result<Vec<f64>, WaveformFileError> {
     let msb = byt_or.contains("MSB");
     let signed = bn_fmt.contains('R'); // RI = signed, RP = unsigned
-    let mut out = Vec::with_capacity(nr_pt.min(data.len() / byt_nr.max(1)));
+    let mut out = Vec::new();
+    out.try_reserve_exact(nr_pt.min(data.len() / byt_nr.max(1))).map_err(|_| WaveformFileError::Parse("Insufficient waveform memory".into()))?;
     let mut i = 0usize;
     while i + byt_nr <= data.len() && out.len() < nr_pt {
         let raw = match byt_nr {
@@ -1948,6 +2001,14 @@ mod tests {
     }
 
     #[test]
+    fn shared_csv_axis_budget_counts_time_only_once() {
+        let csv = b"TIME,CH1,CH2\n0,1,2\n1,3,4\n";
+        assert!(load_bytes_with_budget(csv, "csv", "CH1", 47).is_err());
+        let traces = load_bytes_with_budget(csv, "csv", "CH1", 48).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&traces[0].x, &traces[1].x));
+    }
+
+    #[test]
     fn load_simple_xy_csv() {
         let csv = "TIME,CH1\n0,0\n1e-3,1\n2e-3,0\n3e-3,-1\n4e-3,0\n";
         let trace = load_waveform_csv_bytes(csv.as_bytes(), "CH1").unwrap();
@@ -1962,7 +2023,8 @@ mod tests {
         let mut ch2 = b":WFMPRE:BYT_NR 1;BN_FMT RI;BYT_OR MSB;NR_PT 2;XINCR 1e-6;XZERO 0;YMULT 1;YOFF 0;YZERO 0;WFID \"CH2\";:CURVE #12".to_vec();
         ch2.extend_from_slice(&[5u8, 15u8]);
         let joined = join_tek_isf_channels(&[(1, ch1.as_slice()), (2, ch2.as_slice())]);
-        let traces = load_tek_isf_all(&joined, "CH1").unwrap();
+        assert!(load_tek_isf_all(&joined, "CH1", 63).is_err());
+        let traces = load_tek_isf_all(&joined, "CH1", 64).unwrap();
         assert_eq!(traces.len(), 2);
         assert!(traces[0].channel.to_ascii_uppercase().contains("CH1"));
         assert!(traces[1].channel.to_ascii_uppercase().contains("CH2"));
@@ -1975,7 +2037,7 @@ mod tests {
         // Minimal synthetic ISF: 4 signed bytes, YMULT=1, YOFF=0
         let mut bytes = b":WFMPRE:BYT_NR 1;BIT_NR 8;ENCDG BIN;BN_FMT RI;BYT_OR MSB;NR_PT 4;XINCR 1.0E-6;XZERO 0;XUNIT \"s\";YMULT 1;YOFF 0;YZERO 0;YUNIT \"V\";:CURVE #14".to_vec();
         bytes.extend_from_slice(&[0i8 as u8, 10i8 as u8, 0i8 as u8, (-10i8) as u8]); // 0,10,0,-10
-        let trace = load_tek_isf(&bytes, "CH1").unwrap();
+        let trace = load_tek_isf(&bytes, "CH1", DEFAULT_AXIS_BYTES).unwrap();
         assert_eq!(trace.y.len(), 4);
         assert!((trace.y[1] - 10.0).abs() < 1e-9);
         assert!((trace.y[3] + 10.0).abs() < 1e-9);
@@ -1987,7 +2049,7 @@ mod tests {
         // Current probe: YUNIT "A", YMULT in A/div-code (values are amperes).
         let mut bytes = b":WFMPRE:BYT_NR 1;BN_FMT RI;BYT_OR MSB;NR_PT 4;XINCR 1.0E-6;XZERO 0;XUNIT \"s\";YMULT 0.01;YOFF 0;YZERO 0;YUNIT \"A\";WFID \"CH1\";:CURVE #14".to_vec();
         bytes.extend_from_slice(&[0i8 as u8, 100i8 as u8, 0i8 as u8, (-50i8) as u8]);
-        let trace = load_tek_isf(&bytes, "CH1").unwrap();
+        let trace = load_tek_isf(&bytes, "CH1", DEFAULT_AXIS_BYTES).unwrap();
         assert_eq!(trace.y_unit, "A");
         assert!((trace.y[1] - 1.0).abs() < 1e-9); // 100 * 0.01 A
         assert!((trace.y[3] + 0.5).abs() < 1e-9);
@@ -2005,7 +2067,7 @@ mod tests {
     fn load_tek_isf_applies_pt_off() {
         let mut bytes = b":WFMPRE:BYT_NR 1;BN_FMT RI;BYT_OR MSB;NR_PT 3;XINCR 1.0E-6;XZERO 0;PT_OFF 1;YMULT 1;YOFF 0;YZERO 0;:CURVE #13".to_vec();
         bytes.extend_from_slice(&[1u8, 2u8, 3u8]);
-        let trace = load_tek_isf(&bytes, "CH1").unwrap();
+        let trace = load_tek_isf(&bytes, "CH1", DEFAULT_AXIS_BYTES).unwrap();
         // i=0 → (0-1)*1e-6 = -1e-6; i=1 → 0; i=2 → 1e-6
         assert!((trace.x[0] + 1e-6).abs() < 1e-15);
         assert!(trace.x[1].abs() < 1e-15);

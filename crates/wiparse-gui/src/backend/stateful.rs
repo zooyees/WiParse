@@ -167,7 +167,7 @@ pub(crate) fn handle(bridge: &ApiBridge, host: &mut UiHost<'_>, req: PendingRequ
                         &host.cfg.apps.instruments.waveform_source_dir,
                     );
                 }
-                match host.serial.api_test_start(lang, &params) {
+                match host.serial.api_test_start(lang, &params,host.instruments.plan_scopes()) {
                     Ok(data) => {
                         if let Some(tx) = host.serial.take_write_sender() {
                             *bridge
@@ -308,6 +308,7 @@ fn serial_send(bridge: &ApiBridge, serial: &SerialToolPanel, params: &Value) -> 
     if cleaned.len() % 2 != 0 {
         return err("serial.send", "hex length must be even");
     }
+    if cleaned.len() / 2 > crate::serial_tool::SERIAL_WRITE_BYTES { return err("serial.send", "SERIAL.WRITE_TOO_LARGE"); }
     let mut bytes = Vec::with_capacity(cleaned.len() / 2);
     let mut i = 0;
     while i < cleaned.len() {
@@ -322,12 +323,12 @@ fn serial_send(bridge: &ApiBridge, serial: &SerialToolPanel, params: &Value) -> 
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     match guard.as_ref() {
-        Some(tx) => match tx.send(bytes) {
+        Some(tx) => match crate::serial_tool::queue_serial_write(tx, bytes) {
             Ok(()) => ok(
                 "serial.send",
                 json!({ "written": cleaned.len() / 2, "queued": true }),
             ),
-            Err(_) => err("serial.send", "serial write channel closed"),
+            Err(reason) => err("serial.send", reason),
         },
         None => err("serial.send", "no active serial write channel"),
     }

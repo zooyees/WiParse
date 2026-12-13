@@ -30,6 +30,8 @@ pub struct ScopeNote {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<u64>,
     pub ok: bool,
+    #[serde(flatten)]
+    pub receipt: Value,
 }
 
 struct PendingCorr {
@@ -60,7 +62,7 @@ impl EvidencePack {
     ) -> Result<Self, String> {
         let stamp = Local::now().format("%Y%m%d_%H%M%S");
         let id = sanitize(&plan.id);
-        let run_id = format!("{stamp}_{id}");
+        let run_id = format!("{stamp}_{id}_{}",uuid::Uuid::new_v4().simple());
         let dir = root.join(&run_id);
         fs::create_dir_all(dir.join("scope")).map_err(|e| e.to_string())?;
         let events = BufWriter::new(
@@ -145,10 +147,19 @@ impl EvidencePack {
             s: Some(ScopeNote {
                 tag: tag.into(),
                 requested: true,
+                receipt: json!({}),
                 device_id,
                 ok,
             }),
         });
+    }
+
+    pub fn scope_receipt(&mut self,tag:&str,id:Option<u64>,t:f64,receipt:Value) {
+        self.note_scope(tag,id,receipt["state"]=="completed",t);
+        let row=self.correlate.last_mut().unwrap();
+        row.ev=format!("SCOPE {tag} {}",receipt["state"].as_str().unwrap_or("unknown"));
+        row.reason=receipt["error"].as_str().map(str::to_owned);
+        row.s.as_mut().unwrap().receipt=receipt;
     }
 
     pub fn note_artifact(&mut self, kind: &str, path: &str, t: f64) {
@@ -210,7 +221,7 @@ impl EvidencePack {
         steps: &[StepRecord],
         brief: &Value,
     ) -> Value {
-        let corr: Vec<&CorrelateRow> = self.correlate.iter().take(12).collect();
+        let corr=highlights(&self.correlate,12);
         json!({
             "dir": self.dir.display().to_string(),
             "run_id": self.run_id,
@@ -219,7 +230,8 @@ impl EvidencePack {
             "reason": reason,
             "steps": steps,
             "brief": brief,
-            "correlate": corr,
+            "correlate": corr, "correlate_total":self.correlate.len(),"correlate_shown":corr.len(),
+            "correlate_complete":corr.len()==self.correlate.len(),"correlate_path":"correlate.json","draft":true,
             "files": [
                 "manifest.json",
                 "serial.txt",
@@ -282,6 +294,27 @@ fn sanitize(id: &str) -> String {
     }
 }
 
+fn highlights(rows:&[CorrelateRow],limit:usize)->Vec<&CorrelateRow>{
+    if rows.len()<=limit{return rows.iter().collect()}
+    let mut indices=std::collections::BTreeSet::from([0,rows.len()-1]);
+    for (i,r) in rows.iter().enumerate().rev(){
+        if indices.len()>=limit{break;}
+        let upper=r.ev.to_ascii_uppercase();
+        if r.reason.is_some()||r.s.as_ref().is_some_and(|s| !s.ok && s.receipt["state"]!="accepted")
+            || ["FAIL","ERROR","TIMEOUT","EPT","ABORT","异常","失败"].iter().any(|x|upper.contains(x)){indices.insert(i);}
+    }
+    for i in 0..rows.len(){
+        if indices.len()>=limit{break}
+        indices.insert(if i%2==0{i/2}else{rows.len()-1-i/2});
+    }
+    indices.into_iter().map(|i|&rows[i]).collect()
+}
+
+#[test]
+fn summary_includes_late_failure(){
+    let rows=(1..=42).map(|n|CorrelateRow{t:n as f64,ev:if n==21{"FAIL".into()}else{n.to_string()},reason:None,m:Default::default(),s:None}).collect::<Vec<_>>();
+    for size in [12,20]{let selected=highlights(&rows,size);assert_eq!(selected.len(),size);assert_eq!(selected[0].t,1.);assert!(selected.iter().any(|r|r.t==21.));assert_eq!(selected.last().unwrap().t,42.);}
+}
 fn render_skeleton(
     pack: &EvidencePack,
     verdict: RunVerdict,
@@ -290,7 +323,7 @@ fn render_skeleton(
     brief: &Value,
 ) -> String {
     let mut md = String::new();
-    md.push_str("# WiParse test report\n\n");
+    md.push_str("# WiParse test report · DRAFT / 草稿\n\n");
     md.push_str("## 1. Conclusion\n\n");
     md.push_str(&format!(
         "- Verdict: **{:?}**\n- Reason: {reason}\n- Plan: `{}`\n- Run: `{}`\n\n",
@@ -313,16 +346,17 @@ fn render_skeleton(
     md.push_str("\n```\n\n");
     md.push_str("## 4. Correlation\n\n");
     md.push_str("| t | event | ΔP | Vin |\n|---|-------|-----|-----|\n");
-    for c in pack.correlate.iter().take(20) {
+    let selected=highlights(&pack.correlate,20);
+    for c in &selected {
         md.push_str(&format!(
             "| {:.3} | {} | {:.3} | {:?}|\n",
             c.t,
-            escape_md(&c.ev),
+            escape_md(&format!("{} {}",c.ev,c.reason.as_deref().unwrap_or(""))),
             c.m.dp,
             c.m.vin
         ));
     }
-    md.push_str("\nScope captures live under `scope/` when an instrument was connected.\n\n");
+    md.push_str(&format!("\nShowing {} / {} · [Full event log](correlate.json) · Saved captures in scope/.\n\n",selected.len(),pack.correlate.len()));
     md.push_str("## 5. Evidence index\n\n");
     md.push_str(&format!("Directory: `{}`\n\n", pack.dir.display()));
     md.push_str("- `serial.txt` — full serial (do not paste into the model)\n");

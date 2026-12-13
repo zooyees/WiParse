@@ -20,7 +20,7 @@ use wiparse_core::extract::{Record, Selector};
 use crate::theme::{self as ui_theme, Tokens};
 use crate::waveform_analysis::tek_channel_color;
 use crate::data_extract_cache::{
-    self, downsample_minmax, file_content_fp, list_cached_extracts, live_cache_path,
+    self, downsample_minmax, file_content_fp, live_cache_path,
     live_flush_interval, load_wida, WidaPayload,
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -52,11 +52,7 @@ const LIVE_FIT_FRAMES: usize = 80;
 const LOD_POINTS_PER_PX: f32 = 3.0;
 const SKIP_DOTS_ABOVE: usize = 2000;
 
-/// One first-level subfolder under the browser root that contains data files.
-struct DataBrowserFolder {
-    name: String,
-    files: Vec<(String, PathBuf)>,
-}
+enum AfterCache{Clear,Open(PathBuf),ToFile,Rules}
 
 struct PlotDrawItem {
     index: usize,
@@ -98,6 +94,7 @@ struct SeriesDraft {
 }
 
 struct DataLoadOk {
+    preview:Option<(usize,u64)>,
     field_catalog: Option<wiparse_core::extract::FieldCatalog>,
     path: Option<PathBuf>,
     file_text: Option<Arc<String>>,
@@ -259,7 +256,8 @@ pub struct DataAnalysisPanel {
     status: String,
     browser_dir: String,
     browser_scanned_dir: String,
-    browser_folders: Vec<DataBrowserFolder>,
+    browser_folders:crate::sidebar_file_tree::Browser,
+    extract_browser:crate::sidebar_file_tree::Browser,example_open:bool,extracts:bool,after_cache:Option<AfterCache>,
     last_open_path: Option<PathBuf>,
     /// Raw file text kept for re-parse when rules change (file mode).
     file_text: Option<Arc<String>>,
@@ -359,7 +357,8 @@ impl DataAnalysisPanel {
             status: String::new(),
             browser_dir,
             browser_scanned_dir: String::new(),
-            browser_folders: Vec::new(),
+            browser_folders:crate::sidebar_file_tree::Browser::new(crate::sidebar_file_tree::view::Kind::Data),
+            extract_browser:crate::sidebar_file_tree::Browser::new(crate::sidebar_file_tree::view::Kind::Extract),example_open:false,extracts:false,after_cache:None,
             last_open_path: None,
             result_plot: None, showing_result: false,
             source_view:None,
@@ -477,7 +476,7 @@ impl DataAnalysisPanel {
         drop(update);result
     }
     fn prepare_live_poll_inner(&mut self,total:usize,dropped:usize,source:(u64,usize),lang:Lang)->bool {
-        if !self.wants_live_serial() {return false;}
+        if !self.wants_live_serial() || self.after_cache.is_some() || self.pending_load.is_some(){return false;}
         if self.last_checkpoint.elapsed() >= std::time::Duration::from_secs(1) && self.live_frames_since_flush>0 {
             self.checkpoint_live(false);
         }
@@ -488,7 +487,7 @@ impl DataAnalysisPanel {
             let lost = dropped.saturating_sub(self.live_cursor);
             let cursor = self.live_cursor;
             self.clear_data(lang);
-            if self.history_error.is_some(){return false;}
+            if self.history_error.is_some()||self.after_cache.is_some(){return false;}
             self.live_cursor = dropped.max(source.1);
             self.gap_notice = Some(if lost > 0 {
                 format!(
@@ -645,12 +644,20 @@ impl DataAnalysisPanel {
         drop(update);
     }
     fn ui_inner(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
+        self.example_window(ui.ctx(),lang);
         if let Some(view)=&mut self.source_view {if !view.show(ui.ctx()) {self.source_view=None;}}
         if self.cache_job.as_ref().is_some_and(|job|job.handle.is_finished()) {self.finish_checkpoint();}
+        if self.after_cache.is_some(){
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            self.resume_transition(lang);
+        }
         if self.export_job.as_ref().is_some_and(|job|job.is_finished()) {
             self.export_message=Some(self.export_job.take().unwrap().join().unwrap_or_else(|_|Err("导出线程退出".into())).unwrap_or_else(|e|e));
         }
         self.poll_pending_load(lang);
+        if let Some(q)=self.imported_quality.as_ref().filter(|q|q["preview_bytes"].is_number()){
+            ui.label(format!("{} {} / {} B",if lang==Lang::Zh{"仅首段预览 · 统计非全量"}else{"Prefix preview · partial statistics"},q["preview_bytes"],q["total"]));
+        }
         if self.pending_load.is_some() {
             // Keep spinner animating even if this frame started before the job was queued.
             ui.ctx().request_repaint();
@@ -696,7 +703,7 @@ impl DataAnalysisPanel {
             egui::vec2(plot_w, body_h),
         );
 
-        let browser_h = (body_h * 0.25).clamp(120.0, 220.0).min((body_h * 0.45).max(1.0));
+        let browser_h = (body_h * 0.39).clamp(196.0, 352.0).min((body_h * 0.5).max(1.0));
         let rules_h = (body_h - browser_h - PANEL_GAP).max(1.0);
         let browser_rect =
             egui::Rect::from_min_size(side_rect.min, egui::vec2(side_w, browser_h));
@@ -847,6 +854,7 @@ impl DataAnalysisPanel {
                 }
                 if let Some(message)=&self.export_message {ui.label(message);}
                 if let Some(notice)=&self.gap_notice {ui.label(notice);}
+                if self.after_cache.is_some() && ui.small_button(if lang==Lang::Zh{"正在写入 · 取消切换"}else{"Saving · cancel switch"}).clicked(){self.after_cache=None;}
                 if let Some(error)=&self.history_error { ui.colored_label(tokens.text_primary,error); }
                 if self.cache_quarantined && ui.button(if lang==Lang::Zh {"保留数据并重建历史缓存"} else {"Rebuild history cache without clearing data"}).clicked() {
                     self.rebuild_quarantined_cache();
@@ -881,15 +889,20 @@ impl DataAnalysisPanel {
             ui.horizontal(|ui|{ui.label(RichText::new(tr(lang,"data.rules")).size(ui_theme::FONT_TITLE).strong());ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui_theme::primary_btn_sized(ui,tokens,tr(lang,"data.apply"),egui::vec2(56.,28.)).clicked(){apply_now=true;}});});
             ui.separator();
             egui::ScrollArea::vertical().id_salt("data-rules-scroll").auto_shrink([false,false]).show(ui,|ui|{
-                ui.set_width(width);ui.spacing_mut().item_spacing=egui::vec2(6.,6.);
-                ui_theme::form_row(ui,&tr(lang,"data.source"),|ui|{
+                ui.set_max_width(ui.available_width().min(width));ui.spacing_mut().item_spacing=egui::vec2(6.,6.);
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let label_width = [tr(lang,"data.source"), tr(lang,"data.frame_header"), tr(lang,"data.series_count"),
+                    DataKind::Voltage.label(lang), DataKind::Current.label(lang), DataKind::Temperature.label(lang)]
+                    .iter().map(|label| ui.painter().layout_no_wrap(label.to_string(), font.clone(), tokens.text_primary).size().x.ceil())
+                    .fold(0.0_f32, f32::max);
+                ui_theme::measured_form_row(ui,&tr(lang,"data.source"),label_width,|ui|{
                     let before=self.source;
                     let mut next=before;
                     egui::ComboBox::from_id_salt("data_source").selected_text(tr(lang,if self.source==DataSource::File{"data.source_file"}else{"data.source_serial"})).width(ui.available_width()).show_ui(ui,|ui|{ui.selectable_value(&mut next,DataSource::File,tr(lang,"data.source_file"));ui.selectable_value(&mut next,DataSource::SerialLive,tr(lang,"data.source_serial"));});
                     if before!=next {wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||{self.source=next;self.load_rules_revision=self.load_rules_revision.saturating_add(1);});source_changed=true;}
                 });
-                ui_theme::form_row(ui,&tr(lang,"data.frame_header"),|ui|{let mut next=self.frame_header.clone();let r=ui.add_sized([ui.available_width(),ui_theme::CTRL_H],egui::TextEdit::singleline(&mut next).hint_text(if lang==Lang::Zh{"留空按行"}else{"Blank: one row per line"}));apply_now|=r.lost_focus();if r.changed(){wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||{self.frame_header=next;self.load_rules_revision=self.load_rules_revision.saturating_add(1);});}r.on_hover_text(tr(lang,"data.frame_header_hint"));});
-                ui_theme::form_row(ui,&tr(lang,"data.series_count"),|ui|{let before=self.series_count;let mut next=before;egui::ComboBox::from_id_salt("data_series_count").selected_text(before.to_string()).width(ui.available_width()).show_ui(ui,|ui|{for n in 1..=MAX_SERIES{ui.selectable_value(&mut next,n,n.to_string());}});if before!=next{wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||{self.series_count=next;self.load_rules_revision=self.load_rules_revision.saturating_add(1);});apply_now=true;}});
+                ui_theme::measured_form_row(ui,&tr(lang,"data.frame_header"),label_width,|ui|{let mut next=self.frame_header.clone();let r=ui.add_sized([ui.available_width(),ui_theme::CTRL_H],egui::TextEdit::singleline(&mut next).hint_text(if lang==Lang::Zh{"留空按行"}else{"Blank: one row per line"}));apply_now|=r.lost_focus();if r.changed(){wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||{self.frame_header=next;self.load_rules_revision=self.load_rules_revision.saturating_add(1);});}r.on_hover_text(tr(lang,"data.frame_header_hint"));});
+                ui_theme::measured_form_row(ui,&tr(lang,"data.series_count"),label_width,|ui|{let before=self.series_count;let mut next=before;egui::ComboBox::from_id_salt("data_series_count").selected_text(before.to_string()).width(ui.available_width()).show_ui(ui,|ui|{for n in 1..=MAX_SERIES{ui.selectable_value(&mut next,n,n.to_string());}});if before!=next{wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||{self.series_count=next;self.load_rules_revision=self.load_rules_revision.saturating_add(1);});apply_now=true;}});
                 ui.add_space(2.);ui.separator();
                 for i in 0..self.series_count{
                     ui.push_id(i,|ui|{
@@ -923,9 +936,9 @@ impl DataAnalysisPanel {
                 let mut voltage=(self.thr_voltage_on,self.thr_voltage);
                 let mut current=(self.thr_current_on,self.thr_current);
                 let mut temperature=(self.thr_temperature_on,self.thr_temperature);
-                let mut dirty=threshold_row(ui,tokens,lang,DataKind::Voltage,&mut voltage.0,&mut voltage.1);
-                dirty|=threshold_row(ui,tokens,lang,DataKind::Current,&mut current.0,&mut current.1);
-                dirty|=threshold_row(ui,tokens,lang,DataKind::Temperature,&mut temperature.0,&mut temperature.1);
+                let mut dirty=threshold_row(ui,label_width,lang,DataKind::Voltage,&mut voltage.0,&mut voltage.1);
+                dirty|=threshold_row(ui,label_width,lang,DataKind::Current,&mut current.0,&mut current.1);
+                dirty|=threshold_row(ui,label_width,lang,DataKind::Temperature,&mut temperature.0,&mut temperature.1);
                 self.commit_thresholds(voltage,current,temperature);
                 if dirty{self.persist_rules();}
             });
@@ -943,128 +956,34 @@ impl DataAnalysisPanel {
         }); }
     }
 
-    fn browser_panel(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
-        let card_w = ui.available_width();
-        let inner_w = (card_w - f32::from(CARD_MARGIN_X) * 2.0).max(80.0);
-        Frame::NONE
-            .fill(tokens.surface_bg)
-            .stroke(Stroke::new(1.0_f32, tokens.divider))
-            .corner_radius(CornerRadius::same(ui_theme::RADIUS_CARD))
-            .inner_margin(Margin::symmetric(CARD_MARGIN_X, 6))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.set_min_height(ui.available_height());
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 6.0);
-                let ctrl_w = inner_w;
-
-                ui.label(
-                    RichText::new(tr(lang, "data.browser_dir"))
-                        .size(ui_theme::FONT_TITLE)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                let browser_edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.browser_dir)
-                        .desired_width(ctrl_w)
-                        .hint_text(tr(lang, "data.browser_hint"))
-                        .margin(egui::vec2(6.0, 4.0)),
-                );
-                if browser_edit.lost_focus() {
-                    self.refresh_data_browser();
-                    self.persist_browser_dir();
-                }
-
-                let gap = 6.0;
-                let btn_w = ((ctrl_w - gap) * 0.5).max(48.0);
-                ui.horizontal(|ui| {
-                    ui.set_max_width(ctrl_w);
-                    ui.spacing_mut().item_spacing.x = gap;
-                    if ui
-                        .add_sized(
-                            egui::vec2(btn_w, ui_theme::CTRL_H),
-                            egui::Button::new(tr(lang, "btn.browse_dir")),
-                        )
-                        .clicked()
-                    {
-                        self.pick_browser_dir();
-                    }
-                    if ui
-                        .add_sized(
-                            egui::vec2(btn_w, ui_theme::CTRL_H),
-                            egui::Button::new(tr(lang, "btn.refresh_browser")),
-                        )
-                        .clicked()
-                    {
-                        self.refresh_data_browser();
-                    }
-                });
-
-                self.ensure_data_browser_fresh();
-
-                if self.browser_dir.trim().is_empty() && self.browser_folders.is_empty() {
-                    ui.label(
-                        RichText::new(tr(lang, "data.browser_hint"))
-                            .size(ui_theme::FONT_CAPTION)
-                            .color(tokens.text_muted),
-                    );
-                } else if self.browser_folders.is_empty() {
-                    ui.label(
-                        RichText::new(tr(lang, "data.browser_empty"))
-                            .size(ui_theme::FONT_CAPTION)
-                            .color(tokens.text_muted),
-                    );
-                } else {
-                    let list_h = ui.available_height().max(72.0);
-                    let selected_path = self.last_open_path.clone();
-                    let mut open_path: Option<PathBuf> = None;
-                    ui.spacing_mut().scroll.floating = false;
-                    egui::ScrollArea::vertical()
-                        .id_salt("data_browser_tree")
-                        .max_height(list_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_max_width(ctrl_w);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            for folder in &self.browser_folders {
-                                let header =
-                                    format!("{}  ({})", folder.name, folder.files.len());
-                                egui::CollapsingHeader::new(
-                                    RichText::new(header)
-                                        .size(ui_theme::FONT_BODY)
-                                        .strong()
-                                        .color(tokens.text_primary),
-                                )
-                                .id_salt(("data-browser-folder", folder.name.as_str()))
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    ui.set_max_width(ctrl_w);
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    for (name, path) in &folder.files {
-                                        let selected = selected_path
-                                            .as_ref()
-                                            .is_some_and(|p| same_path(p, path));
-                                        let resp = ui.selectable_label(
-                                            selected,
-                                            RichText::new(name)
-                                                .size(ui_theme::FONT_BODY)
-                                                .color(tokens.text_primary),
-                                        );
-                                        if resp.clicked() {
-                                            open_path = Some(path.clone());
-                                        }
-                                    }
-                                });
-                            }
-                            ui.add_space(8.0);
-                        });
-                    if let Some(path) = open_path {
-                        self.open_file(path, lang);
-                    }
-                }
-            });
+    fn browser_panel(&mut self, ui:&mut egui::Ui, lang:Lang,tokens:&Tokens){
+        use crate::sidebar_file_tree::view;
+        let actions=view::header(ui,tokens,lang,view::Kind::Data,&mut self.browser_dir);
+        if actions.commit{self.extracts=false;self.refresh_data_browser();self.persist_browser_dir();}
+        if actions.browse{self.extracts=false;self.pick_browser_dir();self.refresh_data_browser();}
+        if actions.refresh{self.refresh_data_browser();}
+        ui.horizontal(|ui|{
+            let was=self.extracts;
+            ui.selectable_value(&mut self.extracts,false,if lang==Lang::Zh{"目录"}else{"Files"});
+            ui.selectable_value(&mut self.extracts,true,if lang==Lang::Zh{"提取缓存"}else{"Extracts"});
+            if was!=self.extracts{self.refresh_data_browser();}
+        });
+        let active=self.last_open_path.as_ref().map(|p|p.to_string_lossy());
+        let browser=if self.extracts{&mut self.extract_browser}else{&mut self.browser_folders};
+        if let Some(path)=browser.show(ui,tokens,lang,active.as_deref()){self.open_file(path,lang);}
     }
 
+    fn example_window(&mut self,ctx:&egui::Context,lang:Lang){
+        if !self.example_open{return}
+        egui::Window::new(if lang==Lang::Zh{"合成示例 · 只读"}else{"Synthetic example · read only"})
+            .open(&mut self.example_open).show(ctx,|ui|{
+            ui.label(if lang==Lang::Zh{"模拟数据，不参与当前分析或 AI 取证"}else{"Synthetic only · excluded from active analysis and AI"});
+            ui.monospace("VIN=5000   VIN=5150   VIN=5050    ·   key:VIN   ·   mV");
+            egui_plot::Plot::new("example-voltage").height(180.).show(ui,|plot|{
+                plot.line(egui_plot::Line::new(egui_plot::PlotPoints::from(vec![[0.,5000.],[1.,5150.],[2.,5050.]])));
+            });
+        });
+    }
     fn plot_area(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
         let height = ui.available_height().max(80.0);
         let loading = self.is_loading();
@@ -1079,6 +998,13 @@ impl DataAnalysisPanel {
         }
         if !has_points {
             let hint = self.empty_plot_hint(lang);
+            ui.horizontal_wrapped(|ui|{
+                if ui.button(if lang==Lang::Zh{"选择日志"}else{"Open log"}).clicked(){self.pick_open_file(lang);}
+                if !self.wants_live_serial() && ui.button(if lang==Lang::Zh{"跟随串口"}else{"Follow serial"}).clicked(){self.source=DataSource::SerialLive;self.on_source_changed(lang);}
+                if !self.wants_live_serial() && ui.button(if lang==Lang::Zh{"示例曲线"}else{"Example"}).clicked(){
+                    self.example_open=true;
+                }
+            });
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), height),
                 egui::Layout::centered_and_justified(egui::Direction::TopDown),
@@ -1755,8 +1681,7 @@ impl DataAnalysisPanel {
     fn clear_data(&mut self, lang: Lang) {
         self.data_review_lease.mutate_always(||());
         if matches!(self.source, DataSource::SerialLive) && self.frame_count > 0 {
-            self.flush_live_cache();
-            if self.history_error.is_some(){return;}
+            if !self.prepare_transition(AfterCache::Clear){return;}
         }
         let (old_series,old_text,old_load) = wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),|| {
             self.imported_query=None;self.imported_quality=None;
@@ -1792,7 +1717,7 @@ impl DataAnalysisPanel {
         match self.source {
             DataSource::SerialLive => {
                 let (old_points,old_text,old_load)=wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),|| {
-                    self.start_live_session();
+                    self.start_live_session();self.imported_quality=None;self.imported_query=None;
                     let old_points:Vec<_>=self.series.iter_mut().map(|s| {
                         let old=(std::mem::take(&mut s.points),std::mem::take(&mut s.mapped));
                         s.disp_dirty=true;s.y_min=0.0;s.y_max=0.0;s.y_scale=1.0;s.y_offset=0.0;old
@@ -1816,8 +1741,7 @@ impl DataAnalysisPanel {
             }
             DataSource::File => {
                 if self.frame_count > 0 {
-                    self.flush_live_cache();
-                    if self.history_error.is_some(){wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||{self.source=DataSource::SerialLive;self.load_rules_revision=self.load_rules_revision.saturating_add(1);});return;}
+                    if !self.prepare_transition(AfterCache::ToFile){wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||{self.source=DataSource::SerialLive;self.load_rules_revision=self.load_rules_revision.saturating_add(1);});return;}
                 }
                 self.refresh_data_browser();
                 self.live_auto_fit = false;
@@ -1841,8 +1765,7 @@ impl DataAnalysisPanel {
             }
             DataSource::SerialLive => {
                 if self.frame_count > 0 {
-                    self.flush_live_cache();
-                    if self.history_error.is_some(){return;}
+                    if !self.prepare_transition(AfterCache::Rules){return;}
                 }
                 let old=wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||{
                     let old=std::mem::take(&mut self.series);
@@ -1902,73 +1825,14 @@ impl DataAnalysisPanel {
             return None;
         }
         let root = project_path(raw);
-        root.is_dir().then_some(root)
+        Some(root)
     }
 
     fn refresh_data_browser(&mut self) {
         let scanned_key = self.browser_dir.trim().to_owned();
         self.browser_scanned_dir = scanned_key;
-        self.browser_folders.clear();
-        let mut folders = Vec::new();
-        if let Some(root) = self.resolve_browser_root() {
-            if let Ok(entries) = fs::read_dir(&root) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    let Ok(files) = fs::read_dir(&path) else {
-                        continue;
-                    };
-                    let mut data_files = Vec::new();
-                    for file in files.flatten() {
-                        let file_path = file.path();
-                        if !file_path.is_file() {
-                            continue;
-                        }
-                        if !is_data_source_ext(&file_path) {
-                            continue;
-                        }
-                        let name = file_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| file_path.display().to_string());
-                        data_files.push((name, file_path));
-                    }
-                    if data_files.is_empty() {
-                        continue;
-                    }
-                    data_files
-                        .sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    folders.push(DataBrowserFolder {
-                        name,
-                        files: data_files,
-                    });
-                }
-            }
-        }
-        folders.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-        let extracts = list_cached_extracts();
-        if !extracts.is_empty() {
-            folders.insert(
-                0,
-                DataBrowserFolder {
-                    name: "提取缓存 / Extract Cache".into(),
-                    files: extracts,
-                },
-            );
-        }
-        self.browser_folders = folders;
-    }
-
-    fn ensure_data_browser_fresh(&mut self) {
-        if self.browser_dir.trim() != self.browser_scanned_dir.trim() {
-            self.refresh_data_browser();
-        }
+        if self.extracts{self.extract_browser.reset(Some(data_extract_cache::cache_dir()))}
+        else{let root=self.resolve_browser_root();self.browser_folders.reset(root)}
     }
 
     fn open_file(&mut self, path: PathBuf, lang: Lang) {
@@ -1980,26 +1844,18 @@ impl DataAnalysisPanel {
             self.status = tr(lang, "data.status_loading_busy");
             return;
         }
-        if self.wants_live_serial() {self.flush_live_cache();if self.history_error.is_some(){return;}}
+        if self.wants_live_serial() && !self.prepare_transition(AfterCache::Open(path.clone())){return;}
         let header = self.frame_header.trim().to_owned();
         let filters = self.rules_filter_vec();
         let kinds = self.rules_kind_vec();
         let (tx, rx) = unbounded();
-        let old=wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),|| {
-            self.imported_query=None;
-            let old_quality=self.imported_quality.take();
-            self.source=DataSource::File;self.live_auto_fit=false;self.live_tail.clear();self.live_cursor=0;
-            self.last_open_path=Some(path.clone());
+        wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),|| {
             self.load_rules_revision=self.load_rules_revision.saturating_add(1);
             self.pending_load=Some(PendingDataLoad{rx,rules_revision:self.load_rules_revision});
-            self.agent_generation=self.agent_generation.wrapping_add(1);self.frame_count=0;
-            (std::mem::take(&mut self.series),old_quality)
+            self.agent_generation=self.agent_generation.wrapping_add(1);
         });
-        drop(old);
         self.load_progress = 0;
         self.load_progress_target = 0;
-        self.cached_extent = None;
-        self.invalidate_lod();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2035,7 +1891,7 @@ impl DataAnalysisPanel {
             return;
         }
         let kinds = self.rules_kind_vec();
-        let path = self.last_open_path.clone();
+        let path = if self.imported_quality.is_some(){None}else{self.last_open_path.clone()};
         let (tx, rx) = unbounded();
         wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||self.pending_load=Some(PendingDataLoad { rx, rules_revision:self.load_rules_revision }));
         self.load_progress = 0;
@@ -2097,16 +1953,9 @@ impl DataAnalysisPanel {
             match msg {
                 Ok(ok) => self.apply_load_ok(ok, lang),
                 Err(e) => {
-                    let old=wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),|| {
-                        self.agent_generation=self.agent_generation.wrapping_add(1);self.frame_count=0;
-                        (std::mem::take(&mut self.series),self.file_text.take())
-                    });
-                    drop(old);
-                    self.cached_extent = None;
-                    self.invalidate_lod();
                     self.load_progress = 0;
                     self.load_progress_target = 0;
-                    self.status = format!("{}: {e}", tr(lang, "data.status_read_err"));
+                    self.status = format!("{}: {e} · {} {}", tr(lang, "data.status_read_err"),if lang==Lang::Zh{"保留原视图"}else{"Previous view retained"},self.last_open_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default());
                 }
             }
             return;
@@ -2147,9 +1996,13 @@ impl DataAnalysisPanel {
         let old = wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),|| {
             self.imported_query=None;
             let old_quality=self.imported_quality.take();
+            self.extract_cache=Arc::default();
             self.source = DataSource::File;
             self.live_auto_fit = false;
-            if let Some(path) = ok.path { self.last_open_path = Some(path); }
+            if let Some((end,total))=ok.preview{
+                self.imported_quality=Some(json!({"quality_complete":false,"preview_bytes":end,"total":total,"scope":"prefix only"}));
+            }else if ok.path.is_none(){self.imported_quality=old_quality.clone();}
+            if let Some(path) = ok.path {self.live_tail.clear();self.live_cursor=0;self.last_open_path = Some(path); }
             if let Some(catalog) = ok.field_catalog {
                 self.discovered_fields = catalog.fields;
                 self.field_catalog_truncated = catalog.truncated;
@@ -2293,6 +2146,27 @@ impl DataAnalysisPanel {
             .collect()
     }
 
+    fn prepare_transition(&mut self,next:AfterCache)->bool{
+        if self.after_cache.is_some(){return false}
+        self.checkpoint_live(false);
+        if self.cache_job.is_some(){
+            self.after_cache=Some(next);
+            self.status="等待历史缓存写入 / Waiting for history checkpoint".into();
+            return false
+        }
+        self.history_error.is_none()
+    }
+    fn resume_transition(&mut self,lang:Lang){
+        if self.cache_job.is_some(){return}
+        let Some(action)=self.after_cache.take() else{return};
+        if self.history_error.is_some(){return}
+        match action{
+            AfterCache::Clear=>self.clear_data(lang),
+            AfterCache::Open(path)=>self.start_open_file(path,lang),
+            AfterCache::Rules=>self.apply_rules(lang),
+            AfterCache::ToFile=>{self.source=DataSource::File;self.on_source_changed(lang)}
+        }
+    }
     fn flush_live_cache(&mut self) {
         self.checkpoint_live(true);
     }
@@ -2954,6 +2828,7 @@ fn map_drafts_inplace_progress(
 
 fn save_extract_cache_worker(
     path: &Path,
+    fp: String,
     header: &str,
     filters: &[String],
     kinds: &[String],
@@ -2963,7 +2838,6 @@ fn save_extract_cache_worker(
     lo: u8,
     hi: u8,
 ) {
-    let fp = file_content_fp(path);
     let cache_path = data_extract_cache::cache_path_for(&fp, header, filters, kinds);
     let meta = data_extract_cache::WidaHeader {
         source_key: path.to_string_lossy().into_owned(),
@@ -2988,12 +2862,13 @@ fn save_extract_cache_worker(
             )
         })
         .collect();
-    let _ = data_extract_cache::save_wida_from_parts(&cache_path, meta, &parts, |frac| {
+    let outcome = data_extract_cache::save_wida_from_parts(&cache_path, meta, &parts, |frac| {
         if let Some(tx) = tx {
             let pct = lo as f32 + (hi - lo) as f32 * frac;
             send_progress(tx, pct.round().clamp(0.0, 99.0) as u8);
         }
     });
+    if let Err(error) = outcome { tracing::warn!(%error, "Extraction cache was not saved"); }
 }
 
 fn wida_to_load_ok(
@@ -3028,7 +2903,7 @@ fn wida_to_load_ok(
         .collect();
     map_drafts_inplace_progress(&mut series, tx, 70, 95);
     DataLoadOk {
-        field_catalog,
+        preview:None,field_catalog,
         path: Some(path),
         file_text,
         frame_count: payload.meta.frame_count as usize,
@@ -3069,8 +2944,8 @@ fn load_file_worker(
     }
 
     send_progress(tx, 5);
-    let text = match read_text_file(&path) {
-        Ok(t) => Arc::new(t),
+    let (text,preview) = match read_data_preview(&path) {
+        Ok((t,range)) => (Arc::new(t),range),
         Err(e) => {
             send_done(Err(e));
             return;
@@ -3085,10 +2960,10 @@ fn load_file_worker(
         let kinds=vec!["scalar".into();selectors.len()];
         (selectors,kinds)
     };
-    let fp = file_content_fp(&path);
+    let fp = file_content_fp(&path, &text);
     let cache_path = data_extract_cache::cache_path_for(&fp, &header, &filters, &kinds);
-    if let Ok(payload) = load_wida(&cache_path) {
-        if payload.meta.content_fp == fp && payload.meta.header == header {
+    if preview.is_none(){if let Ok(payload) = load_wida(&cache_path) {
+        if payload.meta.content_fp == fp.as_str() && payload.meta.header == header {
             send_progress(tx, 55);
             send_done(Ok(wida_to_load_ok(
                 path,
@@ -3101,6 +2976,7 @@ fn load_file_worker(
         }
     }
 
+    }
     let filter_refs: Vec<&str> = filters.iter().map(|s| s.as_str()).collect();
     send_progress(tx, 15);
     let parsed = match parse_data_file_progress(&text, &header, &filter_refs, tx) { Ok(v) => v, Err(e) => { send_done(Err(e)); return; } };
@@ -3135,8 +3011,10 @@ fn load_file_worker(
         .collect();
     layout_and_map_drafts_progress(&mut series, Some(tx), 78, 88);
     send_progress(tx, 88);
+    if preview.is_none(){
     save_extract_cache_worker(
         &path,
+        fp,
         &header,
         &filters,
         &kinds,
@@ -3146,9 +3024,10 @@ fn load_file_worker(
         88,
         97,
     );
+    }
     send_progress(tx, 98);
     send_done(Ok(DataLoadOk {
-        field_catalog: Some(catalog),
+        preview,field_catalog: Some(catalog),
         path: Some(path),
         file_text: Some(text),
         frame_count,
@@ -3177,12 +3056,12 @@ fn reparse_text_worker(
         send_done(Err("empty filters".into()));
         return;
     }
-    if let Some(ref p) = path {
+    let fingerprint = path.as_ref().map(|p| file_content_fp(p, &text));
+    if let (Some(p), Some(fp)) = (&path, &fingerprint) {
         send_progress(tx, 10);
-        let fp = file_content_fp(p);
         let cache_path = data_extract_cache::cache_path_for(&fp, &header, &filters, &kinds);
         if let Ok(payload) = load_wida(&cache_path) {
-            if payload.meta.content_fp == fp && payload.meta.header == header {
+            if payload.meta.content_fp == fp.as_str() && payload.meta.header == header {
                 send_progress(tx, 55);
                 send_done(Ok(wida_to_load_ok(
                     p.clone(),
@@ -3228,9 +3107,10 @@ fn reparse_text_worker(
         .collect();
     layout_and_map_drafts_progress(&mut series, Some(tx), 78, 88);
     send_progress(tx, 88);
-    if let Some(ref p) = path {
+    if let (Some(p), Some(fp)) = (&path, fingerprint) {
         save_extract_cache_worker(
             p,
+            fp,
             &header,
             &filters,
             &kinds,
@@ -3243,7 +3123,7 @@ fn reparse_text_worker(
     }
     send_progress(tx, 98);
     send_done(Ok(DataLoadOk {
-        field_catalog: None,
+        preview:None,field_catalog: None,
         path,
         file_text: Some(text),
         frame_count,
@@ -3527,15 +3407,15 @@ fn status_with_counts(lang: Lang, key: &str, frames: usize, points: usize) -> St
 }
 
 /// One threshold row: color swatch + checkbox + value + unit. Returns true if changed.
-fn threshold_row(ui:&mut egui::Ui,tokens:&Tokens,lang:Lang,kind:DataKind,on:&mut bool,value:&mut f64)->bool{
+fn threshold_row(ui:&mut egui::Ui,label_width:f32,lang:Lang,kind:DataKind,on:&mut bool,value:&mut f64)->bool{
     let mut dirty=false;
-    ui_theme::form_row(ui,&kind.label(lang),|ui|{
+    ui_theme::measured_form_row(ui,&kind.label(lang),label_width,|ui|{
         dirty|=ui.checkbox(on,"").on_hover_text(tr(lang,"data.threshold_hint")).changed();
         let width=ui.available_width();
         let response=ui.add_sized([width,ui_theme::CTRL_H],egui::DragValue::new(value).speed(0.01).max_decimals(4).min_decimals(2).suffix(format!(" {}",kind.unit())));
         dirty|=response.drag_stopped()||response.lost_focus();
     });
-    let _=tokens;dirty
+    dirty
 }
 
 fn format_eng_short(value: f64) -> String {
@@ -3684,7 +3564,7 @@ fn series_color(index: usize) -> Color32 {
     tek_channel_color(&ch).unwrap_or(Color32::from_rgb(0x3B, 0x82, 0xF6))
 }
 
-fn is_data_source_ext(path: &Path) -> bool {
+pub(crate) fn is_data_source_ext(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -3707,11 +3587,57 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Prefer UTF-8; fall back to lossy decode so GBK/ANSI logs still open.
-fn read_text_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    match String::from_utf8(bytes) {
-        Ok(s) => Ok(s),
-        Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+fn read_text_file(path:&Path)->Result<String,String>{
+    let (text,preview)=read_data_preview(path)?;
+    if preview.is_some(){return Err("Source is a partial preview; full source verification unavailable".into())}
+    Ok(text)
+}
+fn read_data_preview(path: &Path) -> Result<(String,Option<(usize,u64)>), String> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e|e.to_string())?;
+    let total=file.metadata().map_err(|e|e.to_string())?.len();
+    let preview=total>256*1024*1024;
+    let mut file=file.take(if preview{8*1024*1024}else{256*1024*1024+1});
+    let mut text = String::new();
+    let mut block = vec![0u8; 65536 + 3];
+    // Lossy UTF-8 expands invalid bytes. Keep file offsets independent of display text.
+    let mut bytes_read = 0;
+    let mut covered_bytes = 0;
+    let mut carry = 0;
+    loop {
+        if text.len()>256*1024*1024{return Err("Input changed or decoded text exceeds 256 MiB".into());}
+        let count = file.read(&mut block[carry..]).map_err(|e|e.to_string())?;
+        if count == 0 {
+            if carry > 0 { text.push('\u{fffd}'); }
+            if preview{
+                let end=text.rfind('\n').ok_or("No complete line in first 8 MiB")?+1;
+                text.truncate(end);return Ok((text,Some((covered_bytes,total))))
+            }
+            return Ok((text,None));
+        }
+        let end = carry + count;
+        if preview {
+            if let Some(i) = block[carry..end].iter().rposition(|&byte| byte == b'\n') {
+                covered_bytes = bytes_read + i + 1;
+            }
+            bytes_read += count;
+        }
+        let mut start = 0;
+        while start < end {
+            match std::str::from_utf8(&block[start..end]) {
+                Ok(valid) => { text.push_str(valid); start = end; }
+                Err(error) => {
+                    let valid_end = start + error.valid_up_to();
+                    text.push_str(std::str::from_utf8(&block[start..valid_end]).unwrap());
+                    start = valid_end;
+                    let Some(skip) = error.error_len() else { break };
+                    text.push('\u{fffd}');
+                    start += skip;
+                }
+            }
+        }
+        carry = end - start;
+        block.copy_within(start..end, 0);
     }
 }
 
@@ -4332,4 +4258,65 @@ mod live_history_tests {
             assert_eq!(s.points.last().unwrap(), &[n as f64, 13.]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn chunked_text_preserves_split_utf8_and_invalid_sequences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.txt");
+    let mut bytes = vec![b'x';65535];
+    bytes.extend_from_slice("测量".as_bytes());
+    bytes.extend_from_slice(&[0xff, 0xf0, 0x90]);
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(read_text_file(&path).unwrap(), String::from_utf8_lossy(&bytes));
+}
+
+#[test]
+fn global_bad_switch_retains_source(){
+    let mut p=DataAnalysisPanel::new(&AppConfig::default());p.frame_count=42;p.last_open_path=Some("A".into());
+    p.start_open_file(PathBuf::from("absent-invalid-global-test/B"),Lang::Zh);
+    assert_eq!(p.frame_count,42);
+    for _ in 0..500{p.poll_pending_load(Lang::Zh);if !p.is_loading(){break}thread::sleep(std::time::Duration::from_millis(2));}
+    assert!(!p.is_loading());assert_eq!(p.last_open_path,Some("A".into()));assert_eq!(p.frame_count,42);
+    let (tx,rx)=unbounded::<()>();
+    p.cache_job=Some(CacheJob{session_id:p.live_session_id.clone(),series_count:p.series.len(),handle:thread::spawn(move||{rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();Err("disk full".into())}),rebuilding:false,cancel:Arc::new(std::sync::atomic::AtomicBool::new(false))});
+    assert!(!p.prepare_transition(AfterCache::Clear));tx.send(()).unwrap();p.finish_checkpoint();p.resume_transition(Lang::Zh);
+    assert_eq!(p.frame_count,42);assert!(p.history_error.is_some());
+}
+
+#[test]
+fn global_prefix_is_not_full(){
+    use std::io::Write;
+    let mut f=tempfile::NamedTempFile::new().unwrap();f.write_all(b"VIN=5\n").unwrap();
+    f.as_file().set_len(257*1024*1024).unwrap();
+    let(text,range)=read_data_preview(f.path()).unwrap();
+    assert_eq!(text,"VIN=5\n");assert_eq!(range,Some((6,257*1024*1024)));
+}
+
+#[test]
+fn global_lossy_prefix_counts_source_bytes() {
+    use std::io::Write;
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(b"\xff\n").unwrap();
+    let total = 257 * 1024 * 1024;
+    f.as_file().set_len(total).unwrap();
+    let (text, range) = read_data_preview(f.path()).unwrap();
+    assert_eq!(text, "\u{fffd}\n");
+    assert_eq!(range, Some((2, total)));
+
+    // Incomplete UTF-8 carried from one block into the next counts only once.
+    f.write_all(&vec![b'a'; 65533]).unwrap();
+    f.write_all(b"\xe2\x82\xac\r\n").unwrap();
+    let (text, range) = read_data_preview(f.path()).unwrap();
+    assert!(text.ends_with("€\r\n"));
+    assert_eq!(range, Some((65540, total)));
+}
+
+#[test]
+fn global_example_isolation(){
+    let mut p=DataAnalysisPanel::new(&AppConfig::default());p.filters[0]="custom:unit".into();p.frame_header="USR".into();
+    let before=p.api_snapshot();let ctx=egui::Context::default();p.example_open=true;
+    let _=ctx.run(Default::default(),|ctx|p.example_window(ctx,Lang::Zh));
+    assert_eq!(before,p.api_snapshot());assert!(p.pending_load.is_none());assert!(p.file_text.is_none());
 }

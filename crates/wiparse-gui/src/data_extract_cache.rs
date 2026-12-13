@@ -7,7 +7,6 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 use wiparse_core::paths::project_path;
 
 const MAGIC: &[u8; 4] = b"WIDA";
@@ -67,16 +66,9 @@ pub fn live_flush_interval() -> usize {
     LIVE_FLUSH_EVERY
 }
 
-/// Fingerprint for a source text file (path + len + mtime).
-pub fn file_content_fp(path: &Path) -> String {
-    let meta = fs::metadata(path).ok();
-    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    let mtime = meta
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{}|{}|{}", path.to_string_lossy(), len, mtime)
+/// Bind cached series to the same decoded snapshot that will be reparsed.
+pub fn file_content_fp(path: &Path, text: &str) -> String {
+    format!("{}|sha256:{}", path.display(), wiparse_core::update::hex_sha256(text.as_bytes()))
 }
 
 pub fn rules_hash(header: &str, filters: &[String], kinds: &[String]) -> u64 {
@@ -132,51 +124,15 @@ pub fn save_wida(path: &Path, payload: &WidaPayload) -> Result<(), String> {
 pub fn save_wida_with_progress<F>(
     path: &Path,
     payload: &WidaPayload,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(f32),
 {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut meta = payload.meta.clone();
-    meta.series = payload
-        .series
-        .iter()
-        .map(|s| WidaSeriesMeta {
-            label: s.label.clone(),
-            kind: s.kind.clone(),
-            y_scale: s.y_scale,
-            y_offset: s.y_offset,
-            y_min: s.y_min,
-            y_max: s.y_max,
-            n: s.points.len() as u32,
-        })
-        .collect();
-    let json = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-    let mut file = File::create(path).map_err(|e| e.to_string())?;
-    file.write_all(MAGIC).map_err(|e| e.to_string())?;
-    file.write_all(&[VERSION]).map_err(|e| e.to_string())?;
-    let len = json.len() as u32;
-    file.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
-    file.write_all(&json).map_err(|e| e.to_string())?;
-
-    let total_pts: usize = payload.series.iter().map(|s| s.points.len()).sum::<usize>().max(1);
-    let mut written = 0usize;
-    let report_every = (total_pts / 40).max(4096);
-    for s in &payload.series {
-        for p in &s.points {
-            file.write_all(&p[0].to_le_bytes()).map_err(|e| e.to_string())?;
-            file.write_all(&p[1].to_le_bytes()).map_err(|e| e.to_string())?;
-            written += 1;
-            if written % report_every == 0 || written == total_pts {
-                on_progress(written as f32 / total_pts as f32);
-            }
-        }
-    }
-    on_progress(1.0);
-    Ok(())
+    let parts: Vec<_> = payload.series.iter().map(|s| (
+        s.label.clone(), s.kind.clone(), s.y_scale, s.y_offset, s.y_min, s.y_max, s.points.as_slice()
+    )).collect();
+    save_wida_from_parts(path, payload.meta.clone(), &parts, on_progress)
 }
 
 /// Write cache from borrowed point buffers (avoids cloning large series).
@@ -202,7 +158,9 @@ pub fn save_wida_from_parts(
         })
         .collect();
     let json = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-    let mut file = File::create(path).map_err(|e| e.to_string())?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut stage = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut file = std::io::BufWriter::with_capacity(64 * 1024, stage.as_file_mut());
     file.write_all(MAGIC).map_err(|e| e.to_string())?;
     file.write_all(&[VERSION]).map_err(|e| e.to_string())?;
     let len = json.len() as u32;
@@ -222,6 +180,10 @@ pub fn save_wida_from_parts(
             }
         }
     }
+    file.flush().map_err(|e| e.to_string())?;
+    drop(file);
+    stage.as_file().sync_all().map_err(|e| e.to_string())?;
+    stage.persist(path).map_err(|e| e.to_string())?;
     on_progress(1.0);
     Ok(())
 }
@@ -249,6 +211,12 @@ pub fn load_wida(path: &Path) -> Result<WidaPayload, String> {
     let mut json = vec![0u8; json_len];
     file.read_exact(&mut json).map_err(|e| e.to_string())?;
     let meta: WidaHeader = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
+    let required: u64 = meta.series.iter().map(|s| u64::from(s.n) * 16).sum();
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if required > size.saturating_sub(9 + json_len as u64) {
+        return Err("Incomplete WIDA series payload".into());
+    }
+    let mut block = vec![0u8; 64 * 1024];
     let mut series = Vec::with_capacity(meta.series.len());
     for sm in &meta.series {
         let n = sm.n as usize;
@@ -256,13 +224,15 @@ pub fn load_wida(path: &Path) -> Result<WidaPayload, String> {
         if n > MAX_SERIES_POINTS {
             return Err(format!("WIDA series too large (n={n})"));
         }
-        let mut raw = vec![0u8; n.saturating_mul(16)];
-        file.read_exact(&mut raw).map_err(|e| e.to_string())?;
-        let mut points = Vec::with_capacity(n);
-        for chunk in raw.chunks_exact(16) {
-            let xb: [u8; 8] = chunk[0..8].try_into().unwrap();
-            let yb: [u8; 8] = chunk[8..16].try_into().unwrap();
-            points.push([f64::from_le_bytes(xb), f64::from_le_bytes(yb)]);
+        let mut points = Vec::new();
+        points.try_reserve_exact(n).map_err(|_| "Insufficient memory for WIDA series")?;
+        while points.len() < n {
+            let bytes = ((n - points.len()) * 16).min(block.len());
+            file.read_exact(&mut block[..bytes]).map_err(|e| e.to_string())?;
+            for chunk in block[..bytes].chunks_exact(16) {
+                points.push([f64::from_le_bytes(chunk[..8].try_into().unwrap()),
+                             f64::from_le_bytes(chunk[8..].try_into().unwrap())]);
+            }
         }
         series.push(WidaSeriesData {
             label: sm.label.clone(),
@@ -359,4 +329,28 @@ fn load_live_checkpoint(path: &Path) -> Result<WidaPayload, Box<dyn std::error::
         });
     }
     Ok(WidaPayload { meta, series })
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "large synthetic WIDA disk benchmark"]
+fn million_frame_cache_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frames.wida");
+    let points: Vec<_> = (0..1_000_000).map(|i| [i as f64, (i % 1234) as f64]).collect();
+    for count in [1, 8] {
+        let parts: Vec<_> = (0..count).map(|i| (format!("ch{i}"), "scalar".to_string(), 1., 0., 0., 1233., points.as_slice())).collect();
+        let header = WidaHeader { source_key: "s".into(), content_fp: "f".into(), header: String::new(), filters: vec![],
+            kinds: vec![], frame_count: points.len() as u32, series: vec![] };
+        let start = std::time::Instant::now();
+        save_wida_from_parts(&path, header, &parts, |_| {}).unwrap();
+        let write_ms = start.elapsed().as_millis();
+        let start = std::time::Instant::now();
+        let read = load_wida(&path).unwrap();
+        let read_ms = start.elapsed().as_millis();
+        assert_eq!(read.series.len(), count);
+        for s in &read.series { assert_eq!(s.points, points); }
+        println!("WIDA channels={count} frames={} bytes={} write_ms={write_ms} read_ms={read_ms}",
+            points.len(), fs::metadata(&path).unwrap().len());
+    }
 }

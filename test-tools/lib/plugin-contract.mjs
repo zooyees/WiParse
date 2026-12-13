@@ -488,6 +488,7 @@ export function writeRunJson(layout, plugin, result) {
     schema: "wiparse.run/v1",
     plugin: plugin?.id,
     plugin_version: plugin?.version,
+    test_id: layout.test_id,
     test_matrix: result?.test_matrix ?? null,
     project: layout.project,
     stamp: layout.stamp,

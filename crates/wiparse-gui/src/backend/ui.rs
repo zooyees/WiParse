@@ -35,6 +35,9 @@ pub struct UiHost<'a> {
 }
 
 pub fn handle(host: &mut UiHost<'_>, method: &str, params: &Value) -> Option<(InvokeReply, bool)> {
+    if method.starts_with("ui.report.") || method.starts_with("ui.project.") || method=="ui.state"{
+        host.test_report.sync_context(&host.test_tool.data_root_path(),&host.test_tool.current_project_id());
+    }
     match method {
         "system.ui.state" | "ui.state" => Some((ui_state(host), false)),
         "ui.show" => Some(ui_show(host, params)),
@@ -273,6 +276,7 @@ fn ui_project_list(host: &mut UiHost<'_>) -> InvokeReply {
 }
 
 fn ui_project_select(host: &mut UiHost<'_>, params: &Value) -> (InvokeReply, bool) {
+    if host.test_tool.report_project_locked(){return (err("ui.project.select","TEST.BUSY_OR_UNSAVED"),false);}
     let Some(id) = params.get("id").and_then(|v| v.as_str()) else {
         return (err("ui.project.select", "missing id"), false);
     };
@@ -287,6 +291,7 @@ fn ui_project_select(host: &mut UiHost<'_>, params: &Value) -> (InvokeReply, boo
 }
 
 fn ui_project_create(host: &mut UiHost<'_>, params: &Value) -> (InvokeReply, bool) {
+    if host.test_tool.report_project_locked(){return (err("ui.project.create","TEST.BUSY_OR_UNSAVED"),false);}
     let Some(id) = params.get("id").and_then(|v| v.as_str()) else {
         return (err("ui.project.create", "missing id"), false);
     };
@@ -369,7 +374,9 @@ fn ui_report_open(host: &mut UiHost<'_>, params: &Value) -> (InvokeReply, bool) 
                     host.test_report.open_markdown(path, *host.lang);
                 }
                 ArtifactView::External => {
-                    let _ = crate::test_report::open_path_external(&path);
+                    *host.show_test_report=true;
+                    *host.active=MainTab::TestReport;
+                    host.test_report.open_in_pane(path, view, overlay, *host.lang);
                 }
             }
             (ok("ui.report.open", meta), true)

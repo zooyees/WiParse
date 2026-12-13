@@ -76,11 +76,7 @@ impl InstrumentControlPanel {
                 } else {
                     self.source_channel_grid(ui, lang, t, index, 250.0);
                 }
-                if let Some(sample) = self
-                    .samples
-                    .iter()
-                    .filter(|s| s.resource == self.devices[index].resource)
-                    .last()
+                if let Some(sample) = self.samples.last(id)
                 {
                     ui.label(
                         RichText::new(format!(
@@ -180,7 +176,7 @@ impl InstrumentControlPanel {
                             self.dispatch_scope_commands(id, commands);
                             ui.separator();
                             ui.label(
-                                RichText::new(text(lang, "实测读数", "Measured readings")).strong(),
+                                RichText::new(self.reading_caption(id,lang)).strong(),
                             );
                             for (label, key) in [
                                 (text(lang, "电压", "Voltage"), "Voltage"),
@@ -651,7 +647,7 @@ mod tests {
                             }],
                         );
                     }
-                    let jobs: Vec<_> = rx.try_iter().collect();
+                    let jobs: Vec<_> = rx.try_iter().flat_map(dispatch::unpack).collect();
                     assert_eq!(
                         jobs.len(),
                         if matches!(

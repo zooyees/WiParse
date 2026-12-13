@@ -69,11 +69,12 @@ fn call_json(url: &str, method: &str, body: Option<&Value>) -> Result<Value, Str
 }
 
 fn read_json(resp: ureq::Response) -> Result<Value, String> {
-    let mut text = String::new();
-    resp.into_reader()
-        .read_to_string(&mut text)
+    let mut text = Vec::new();
+    resp.into_reader().take(wiparse_core::platform_api::RESULT_MAX_BYTES as u64+1)
+        .read_to_end(&mut text)
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| format!("invalid API JSON: {e}; body={text}"))
+    if text.len()>wiparse_core::platform_api::RESULT_MAX_BYTES{return Err(format!("API response >16 MiB. {}",wiparse_core::platform_api::RESULT_GUIDE))}
+    serde_json::from_slice(&text).map_err(|e| format!("invalid API JSON: {e}"))
 }
 
 pub fn stream_events(url: &str, since_seq: u64) -> Result<(), String> {
@@ -87,19 +88,17 @@ pub fn stream_events(url: &str, since_seq: u64) -> Result<(), String> {
         .map_err(|e| format!("events connect failed: {e}"))?;
     let mut reader = resp.into_reader();
     let mut buf = [0u8; 4096];
-    let mut pending = String::new();
+    let mut pending=Vec::new();
     loop {
-        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-        while let Some(pos) = pending.find('\n') {
-            let line = pending[..pos].trim_end_matches('\r').to_string();
-            pending = pending[pos + 1..].to_string();
-            if !line.is_empty() {
-                println!("{line}");
-                let _ = io_flush();
+        let n=reader.read(&mut buf).map_err(|e|e.to_string())?;
+        if n==0{if !pending.is_empty(){return Err("incomplete event".into())} break}
+        for part in buf[..n].split_inclusive(|&b|b==b'\n'){
+            if pending.len()+part.len()>16*1024*1024{return Err("event exceeds 16 MiB".into())}
+            pending.extend_from_slice(part);
+            if pending.last()==Some(&b'\n'){
+                let line=std::str::from_utf8(&pending).map_err(|e|e.to_string())?.trim_end_matches(['\r','\n']);
+                if !line.is_empty(){println!("{line}");io_flush().map_err(|e|e.to_string())?;}
+                pending.clear();
             }
         }
     }

@@ -64,10 +64,12 @@ impl InstrumentProfile {
 pub fn detect_profile(identity: &Identity, requested: Option<InstrumentKind>) -> InstrumentProfile {
     let vendor = identity.manufacturer.to_uppercase();
     let model = identity.model.to_uppercase();
-    let kind = requested.unwrap_or_else(|| classify_instrument_kind(&vendor, &model));
+    // A caller may opt down to plain SCPI. A suggested role cannot prove capability.
+    let detected=classify_instrument_kind(&vendor,&model);
+    let kind=if requested.is_some_and(|k| k!=detected) {InstrumentKind::Generic} else {detected};
     let mut profile = InstrumentProfile::generic(kind, &identity.manufacturer);
     profile.name = if vendor.contains("TEKTRONIX") {
-        "Tektronix oscilloscope".into()
+        format!("Tektronix {}",kind.label())
     } else if vendor.contains("RIGOL") {
         format!("RIGOL {}", kind.label())
     } else if vendor.contains("KEYSIGHT") || vendor.contains("AGILENT") {
@@ -190,25 +192,16 @@ pub fn estimate_dc_source_channels(model: &str) -> u8 {
 pub fn classify_instrument_kind(vendor: &str, model: &str) -> InstrumentKind {
     let vendor = vendor.to_uppercase();
     let model = model.to_uppercase();
-    if vendor.contains("TEKTRONIX")
-        || vendor.contains("SIGLENT")
-        || model.starts_with("MDO")
-        || model.starts_with("MSO")
-        || model.starts_with("DPO")
-        || model.starts_with("TBS")
-        || model.starts_with("TDS")
-        || model.starts_with("DSO")
-        || model.starts_with("DS1")
-        || model.starts_with("DS2")
-        || model.starts_with("DS4")
-        || model.starts_with("DS6")
-        || model.starts_with("DS7")
-        || model.starts_with("SDS")
+    let model=model.trim();
+    let family=|prefix:&str| model.strip_prefix(prefix).is_some_and(|s|s.trim_start().starts_with(|c:char| c.is_ascii_digit()));
+    if ["MDO","MSO","DPO","TBS","TDS","DSO","SDS"].into_iter().any(family)
+        || ["DS1","DS2","DS4","DS6","DS7"].iter().any(|s|model.starts_with(s))
         || model.contains("OSCILLOSCOPE")
-        || (vendor.contains("RIGOL") && (model.starts_with("DS") || model.starts_with("MSO")))
+        || (vendor.contains("TEKTRONIX") && model=="3 SERIES MDO")
+        || (vendor.contains("RIGOL") && family("DS"))
     {
         InstrumentKind::Oscilloscope
-    } else if model.starts_with("DP")
+    } else if family("DP")
         || model.starts_with("E36")
         || model.starts_with("N67")
         || model.starts_with("N57")
@@ -216,7 +209,6 @@ pub fn classify_instrument_kind(vendor: &str, model: &str) -> InstrumentKind {
         || model.contains("SOURCE")
         || model.contains("POWER SUPPLY")
         || (vendor.contains("ITECH") && model.starts_with("IT63"))
-        || (vendor.contains("RIGOL") && model.starts_with("DP"))
     {
         InstrumentKind::DcSource
     } else if model.starts_with("IT8")
@@ -226,22 +218,19 @@ pub fn classify_instrument_kind(vendor: &str, model: &str) -> InstrumentKind {
         || model.contains("ELECTRONIC LOAD")
     {
         InstrumentKind::ElectronicLoad
-    } else if vendor.contains("KEITHLEY")
-        || model.starts_with("34")
-        || model.starts_with("DM")
+    } else if model.starts_with("34")
+        || family("DM")
         || model.contains("DMM")
         || model.contains("MULTIMETER")
         || (vendor.contains("KEYSIGHT") && (model.starts_with("344") || model.starts_with("345")))
     {
         InstrumentKind::Multimeter
-    } else if vendor.contains("WIPARSE")
-        || model.contains("WIPARSE-DONGLE")
+    } else if model.contains("WIPARSE-DONGLE")
         || model.contains("WIPARSE DONGLE")
         || (vendor.contains("WIPARSE") && model.contains("CMSIS-DAP"))
     {
         InstrumentKind::WiparseDongle
-    } else if vendor.contains("SEGGER")
-        || model.contains("J-LINK")
+    } else if model.contains("J-LINK")
         || model.contains("JLINK")
         || model.contains("ST-LINK")
         || model.contains("STLINK")
@@ -3474,6 +3463,27 @@ fn on_off(enabled: bool) -> &'static str {
 mod tests {
     use super::*;
     use crate::instrument::MockTransport;
+
+    #[test]
+    fn vendor_alone_never_grants_instrument_controls(){
+        for vendor in ["TEKTRONIX","SIGLENT","KEITHLEY","WIPARSE","SEGGER"]{
+            for model in ["","UNKNOWN","?","N/A"]{
+                let id=Identity::parse(format!("{vendor},{model},S,F"));
+                for role in [None,Some(InstrumentKind::Oscilloscope),Some(InstrumentKind::DcSource)]{
+                    let p=detect_profile(&id,role);
+                    assert_eq!(p.kind,InstrumentKind::Generic);
+                    assert!(!p.capabilities.waveform&&!p.capabilities.source_output);
+                    assert!(!p.name.to_ascii_lowercase().contains("oscilloscope"));
+                }
+            }
+        }
+        assert_eq!(classify_instrument_kind("SIGLENT","SDS1104"),InstrumentKind::Oscilloscope);
+        assert_eq!(classify_instrument_kind("KEITHLEY","DMM6500"),InstrumentKind::Multimeter);
+        assert_eq!(classify_instrument_kind("TEKTRONIX","POWER SUPPLY"),InstrumentKind::DcSource);
+        let id=Identity::parse("TEKTRONIX,3 Series MDO,S,F");
+        assert_eq!(detect_profile(&id,Some(InstrumentKind::Generic)).kind,InstrumentKind::Generic);
+        assert_eq!(detect_profile(&id,Some(InstrumentKind::DcSource)).kind,InstrumentKind::Generic);
+    }
 
     #[test]
     fn detects_common_profiles() {

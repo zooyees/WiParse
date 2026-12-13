@@ -5798,7 +5798,7 @@ dependencies = [
 
 [[package]]
 name = "wiparse-cli"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5806,13 +5806,15 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "ureq",
  "wiparse-core",
 ]
 
 [[package]]
 name = "wiparse-core"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -5841,7 +5843,7 @@ dependencies = [
 
 [[package]]
 name = "wiparse-gui"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "bytemuck",
  "chrono",
@@ -5869,13 +5871,14 @@ dependencies = [
  "ureq",
  "uuid",
  "windows",
+ "winit",
  "winresource",
  "wiparse-core",
 ]
 
 [[package]]
 name = "wiparse-service"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "chrono",
  "rusqlite",

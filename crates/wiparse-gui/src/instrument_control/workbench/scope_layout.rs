@@ -484,7 +484,7 @@ mod tests {
                 }],
             );
         }
-        let jobs: Vec<_> = rx.try_iter().collect();
+        let jobs: Vec<_> = rx.try_iter().flat_map(dispatch::unpack).collect();
         assert_eq!(jobs.len(), 1);
         assert!(matches!(
             &jobs[0],
@@ -519,7 +519,7 @@ mod tests {
                 }],
             );
         }
-        let jobs: Vec<_> = rx.try_iter().collect();
+        let jobs: Vec<_> = rx.try_iter().flat_map(dispatch::unpack).collect();
         assert_eq!(jobs.len(), 2);
         assert!(
             matches!(&jobs[0],Job::Command{command:ControlCommand::ScopeTimebase(v),..} if *v==3e-6)

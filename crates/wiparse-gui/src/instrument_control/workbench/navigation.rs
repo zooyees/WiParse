@@ -2,15 +2,11 @@ use super::design::*;
 use super::*;
 
 pub(super) fn scan(panel: &mut InstrumentControlPanel, lang: Lang) {
-    if panel.scanning {
-        return;
+    #[cfg(test)]
+    if std::env::var_os("WIPARSE_INSTRUMENT_AUDIT").is_some(){panic!("scan prohibited in native audit")}
+    if panel.try_job(Job::Scan{library:panel.visa_library.clone(),timeout_ms:panel.timeout_ms}).is_ok(){
+        panel.status=text(lang,"正在查找设备…","Looking for devices…").into();
     }
-    panel.scanning = true;
-    panel.status = text(lang, "正在查找设备…", "Looking for devices…").into();
-    let _ = panel.tx.send(Job::Scan {
-        library: panel.visa_library.clone(),
-        timeout_ms: panel.timeout_ms,
-    });
 }
 
 pub(super) fn sidebar(
@@ -32,10 +28,10 @@ pub(super) fn sidebar(
                         .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
+                    if (panel.show_overview() && !panel.devices.is_empty() || !panel.show_overview() && panel.active_device_index().is_some()) && ui
                         .add_enabled(
                             !panel.scanning,
-                            egui::Button::new(text(lang, "查找", "Discover")).stroke(Stroke::NONE),
+                            egui::Button::new(text(lang, "查找设备", "Scan devices")).stroke(Stroke::NONE),
                         )
                         .clicked()
                     {
@@ -72,28 +68,13 @@ pub(super) fn sidebar(
             );
             ui.add_space(4.0);
             let mut picked = None;
-            let height = (ui.available_height() - 34.0).max(40.0);
+            let height = (ui.available_height() - 46.0).max(40.0);
             egui::ScrollArea::vertical()
                 .id_salt("instrument-source-list")
-                .max_height(height)
+                .max_height((height-18.).max(40.))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let mut kinds = vec![
-                        InstrumentKind::Oscilloscope,
-                        InstrumentKind::DcSource,
-                        InstrumentKind::ElectronicLoad,
-                        InstrumentKind::Multimeter,
-                        InstrumentKind::DebugProbe,
-                        InstrumentKind::UsbBridge,
-                        InstrumentKind::WiparseDongle,
-                    ];
-                    if panel
-                        .devices
-                        .iter()
-                        .any(|d| d.kind == InstrumentKind::Generic)
-                    {
-                        kinds.push(InstrumentKind::Generic);
-                    }
+                    let kinds=KINDS.map(|k|k.0);
                     for kind in kinds {
                         let devices: Vec<_> =
                             panel.devices.iter().filter(|d| d.kind == kind).collect();
@@ -112,13 +93,16 @@ pub(super) fn sidebar(
                                 picked = Some((kind, None));
                             }
                         } else {
+                            if ui.small_button(format!("+ {}",instrument_name(lang,kind))).clicked(){
+                                panel.selected_kind=kind;panel.selected_id=None;panel.overview_open=false;panel.admission.editing=true;panel.admission.focus=None;
+                            }
                             for d in devices {
                                 let demo = d.resource.starts_with("DEMO::")
                                     || d.resource.contains("serial=DEMO");
                                 let detail = if demo {
-                                    format!("{} · {}", d.identity.model, text(lang, "模拟", "Demo"))
+                                    format!("#{} · {} · {}",d.id,text(lang,"模拟","Demo"),d.identity.model)
                                 } else {
-                                    d.identity.model.clone()
+                                    format!("#{} · {}",d.id,d.identity.model)
                                 };
                                 if nav_row(
                                     ui,
@@ -130,7 +114,7 @@ pub(super) fn sidebar(
                                         && panel.selected_kind == kind
                                         && panel.selected_id == Some(d.id),
                                     !demo,
-                                )
+                                ).on_hover_text(panel.display_address(d))
                                 .clicked()
                                 {
                                     picked = Some((kind, Some(d.id)));
@@ -160,7 +144,8 @@ pub(super) fn sidebar(
             ui.add(
                 egui::Label::new(RichText::new(status).size(11.0).color(t.text_muted)).truncate(),
             )
-            .on_hover_text(&panel.status);
+            .on_hover_text(panel.display_status(lang));
+            ui.add(egui::Label::new(RichText::new(panel.display_status(lang)).size(11.).color(t.text_primary)).truncate()).on_hover_text(panel.display_status(lang));
         });
 }
 
@@ -204,14 +189,14 @@ pub(super) fn header(
                     .color(t.text_muted),
             );
             ui.add(
-                egui::Label::new(RichText::new(&d.identity.model).size(24.0).strong()).truncate(),
+                egui::Label::new(RichText::new(format!("#{} · {}",d.id,d.identity.model)).size(20.0).strong()).truncate(),
             );
             let demo = d.resource.starts_with("DEMO::") || d.resource.contains("serial=DEMO");
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
                         "{}  ·  {}",
-                        d.identity.manufacturer,
+                        panel.display_address(d),
                         if demo {
                             text(lang, "模拟设备", "Simulated device")
                         } else {
@@ -271,8 +256,8 @@ pub(super) fn header(
             .max_rect(actions)
             .layout(egui::Layout::top_down(egui::Align::Max)),
         |ui| {
-            if ui.button(text(lang, "断开", "Disconnect")).clicked() {
-                let _ = panel.tx.send(Job::Disconnect(id));
+            if ui.add_enabled(!panel.admission.closing.contains(&id),egui::Button::new(text(lang,"断开","Disconnect"))).clicked(){
+                let _=panel.try_job(Job::Disconnect(id));
             }
         },
     );
@@ -300,58 +285,77 @@ pub(super) fn connection(
     );
     ui.add_space(4.0);
     egui::ScrollArea::vertical().show(ui, |ui| {
-        section(
-            ui,
-            t,
-            text(lang, "连接设备", "Connect an instrument"),
-            "",
-            |ui| {
-                let slot = instrument_kind_slot(panel.selected_kind);
-                property(ui, t, text(lang, "设备地址", "Resource"), |ui| {
-                    field(
-                        ui,
-                        &mut panel.resource_inputs[slot],
-                        "USB / TCPIP / probe:// …",
-                    );
+        let width = ui.available_width().min(640.);
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(width);
+            section(
+                ui,
+                t,
+                text(lang, "连接设备", "Connect an instrument"),
+                "",
+                |ui| {
+                    let slot = instrument_kind_slot(panel.selected_kind);
+                    property(ui, t, text(lang, "设备地址", "Resource"), |ui| {
+                        if field(
+                            ui,
+                            &mut panel.resource_inputs[slot],
+                            "USB / TCPIP / probe:// …",
+                        ).changed(){panel.admission.focus=None;}
+
+                    });
+                    ui.add_space(4.0);
+                    action_group(ui, 2, |ui| {
+                        let ready=panel.resolve_card_resource(panel.selected_kind).is_some_and(|a|panel.target_state(&a).is_none())&&!panel.admission.offline;
+                        let connect=action_enabled(ui,t,text(lang,"连接","Connect"),true,ready);
+                        #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("audit.connect"),connect.rect));
+                        if connect.clicked() {
+                            panel.begin_connect(panel.selected_kind, lang);
+                        }
+                        if action_enabled(ui, t, text(lang, "查找设备", "Discover"), false, !panel.scanning).clicked() {
+                            scan(panel, lang);
+                        }
+                    });
+                },
+            );
+        });
+        let slot=instrument_kind_slot(panel.selected_kind);
+        let typed=panel.resource_inputs[slot].trim().to_owned();
+        let choices:Vec<_>=panel.resources.iter().filter(|r|r.kind==Some(panel.selected_kind)||r.kind.is_none()||r.kind==Some(InstrumentKind::Generic)).cloned().collect();
+        let tip=match panel.target_state(&typed){
+            Some("pending")=>text(lang,"正在连接","Connecting"),
+            Some("closing")=>text(lang,"正在断开","Disconnecting"),
+            Some(_)=>text(lang,"此地址已连接","Already connected"),
+            None if typed.is_empty()=>text(lang,"请点选下方地址或手动输入","Select a resource below or enter an address"),
+            None=>text(lang,"连接目标","Target"),
+        };
+        ui.allocate_ui_with_layout(egui::vec2(width,0.),egui::Layout::top_down(egui::Align::Min),|ui|{
+            ui.set_width(width);
+            ui.add(egui::Label::new(RichText::new(format!("{tip}  {typed}")).color(t.text_primary)).wrap());
+            if !choices.is_empty(){
+                section(ui,t,text(lang,"已发现","Discovered"),"",|ui|{
+                    for (index,r) in choices.iter().enumerate(){
+                        let state=match panel.target_state(&r.address){
+                            Some("pending")=>text(lang,"连接中","Connecting"),
+                            Some("closing")=>text(lang,"断开中","Disconnecting"),
+                            Some(_)=>text(lang,"已连接","Connected"),
+                            None if r.probe_error.is_some()=>text(lang,"探测失败","Probe failed"),
+                            None if r.kind.is_none()||r.kind==Some(InstrumentKind::Generic)=>text(lang,"未识别","Unidentified"),
+                            None=>text(lang,"可选择","Available"),
+                        };
+                        let name=r.identity.as_ref().map_or(r.transport.as_str(),|i|i.model.as_str());
+                        let mut label=format!("{name}  ·  {state}
+{}",r.address);
+                        if let Some(e)=&r.probe_error{label.push_str(&format!("
+{e}"));}
+                        let selected=dispatch::key(&typed)==dispatch::key(&r.address);
+                        let resp=ui.push_id(index,|ui|ui.add(egui::Button::new(RichText::new(label).color(t.text_primary)).wrap().min_size(egui::vec2(ui.available_width(),44.)).fill(if selected{t.accent_soft}else{t.button_bg}).stroke(Stroke::NONE).corner_radius(6))).inner;
+                        #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("audit.target",index)),resp.rect));
+                        if resp.clicked(){panel.resource_inputs[slot]=r.address.trim().to_string();panel.admission.focus=None;}
+                    }
                 });
-                ui.add_space(4.0);
-                action_group(ui, 2, |ui| {
-                    if action(ui, t, text(lang, "连接", "Connect"), true).clicked() {
-                        panel.begin_connect(panel.selected_kind, lang);
-                    }
-                    if action(ui, t, text(lang, "查找设备", "Discover"), false).clicked() {
-                        scan(panel, lang);
-                    }
-                });
-            },
-        );
-        let resources: Vec<_> = panel
-            .resources
-            .iter()
-            .filter(|r| r.kind == Some(panel.selected_kind) || r.kind.is_none())
-            .map(|r| {
-                (
-                    r.address.clone(),
-                    r.identity
-                        .as_ref()
-                        .map(|i| i.model.clone())
-                        .unwrap_or_else(|| short_resource(&r.address)),
-                )
-            })
-            .collect();
-        if !resources.is_empty() {
-            section(ui, t, text(lang, "已发现", "Discovered"), "", |ui| {
-                for (address, name) in resources {
-                    if ui
-                        .selectable_label(false, name)
-                        .on_hover_text(&address)
-                        .clicked()
-                    {
-                        panel.resource_inputs[instrument_kind_slot(panel.selected_kind)] = address;
-                    }
-                }
-            });
-        }
+            }
+            ui.add(egui::Label::new(panel.display_status(lang)).wrap());
+        });
     });
 }
 
@@ -376,28 +380,25 @@ pub(super) fn overview(
         .color(t.text_muted),
     );
     ui.add_space(4.0);
-    if panel
-        .resources
-        .iter()
-        .any(|r| !panel.devices.iter().any(|d| d.resource == r.address))
-    {
-        if action(
-            ui,
-            t,
-            text(lang, "连接已发现设备", "Connect discovered devices"),
-            false,
-        )
-        .clicked()
-        {
-            let _ = panel.queue_connect_all(lang);
+    ui.horizontal_wrapped(|ui|{
+        if ui.button(text(lang,"添加连接","Add connection")).clicked(){
+            panel.overview_open=false;panel.selected_id=None;panel.admission.editing=true;panel.admission.focus=None;
         }
-        ui.add_space(4.0);
-    }
+        let count=panel.resources.iter().filter(|r|panel.candidate(r)).count();
+        if count>0 && ui.button(format!("{} ({count})",text(lang,"连接已识别设备","Connect identified"))).clicked(){
+            panel.queue_connect_all(lang);
+        }
+    });
     let mut picked = None;
     egui::ScrollArea::vertical()
         .id_salt("instrument-overview-list")
         .show(ui, |ui| {
-            if panel.devices.is_empty() {
+            panel.export_history_ui(ui,lang);
+            if !panel.admission.connecting.is_empty(){for (id,addr) in &panel.admission.connecting{ui.label(format!("#{id} · {} · {addr}",text(lang,"正在连接","Connecting")));}}
+            for r in &panel.resources{
+                if panel.candidate(r){ui.label(format!("{} · {}",instrument_name(lang,r.kind.unwrap()),r.address));}
+            }
+            if panel.devices.is_empty(){
                 section(
                     ui,
                     t,
@@ -408,7 +409,7 @@ pub(super) fn overview(
                         "Connect your lab instruments over USB or the network.",
                     ),
                     |ui| {
-                        if action(ui, t, text(lang, "查找设备", "Discover instruments"), true)
+                        if action_enabled(ui, t, text(lang, "查找设备", "Discover instruments"), true, !panel.scanning)
                             .clicked()
                         {
                             scan(panel, lang);
@@ -433,20 +434,27 @@ pub(super) fn overview(
                             instrument_name(lang, d.kind),
                             |ui| {
                                 ui.add_space(4.0);
-                                let reading = panel
-                                    .latest
-                                    .iter()
-                                    .filter(|((id, _), _)| *id == d.id)
-                                    .min_by(|a, b| a.0.cmp(b.0))
-                                    .map(|(_, r)| r);
-                                metric(
-                                    ui,
-                                    t,
-                                    text(lang, "最近读数", "Last reading"),
-                                    reading,
-                                    26.0,
-                                );
-                                ui.add_space(4.0);
+                                let demo=dispatch::is_demo(&d.resource);
+                                let label=if demo{text(lang,"模拟","Demo")}else{text(lang,"会话","Session")};
+                                ui.add(egui::Label::new(format!("{label} #{} · {}",d.id,panel.display_address(d))).wrap());
+                                let state=if panel.admission.closing.contains(&d.id){text(lang,"正在断开","Disconnecting")}
+                                    else if d.last_error.is_some(){text(lang,"上次操作失败","Last operation failed")}
+                                    else if panel.measurement_pending.contains(&d.id){text(lang,"读取中","Reading")}
+                                    else if d.acquiring&&d.paused{text(lang,"已暂停","Paused")}
+                                    else if d.acquiring{text(lang,"采集中","Sampling")}
+                                    else if panel.samples.count(d.id)>0{text(lang,"已停止 · 历史值","Stopped · history")}
+                                    else{text(lang,"尚未采集","No samples")};
+                                ui.label(RichText::new(state).color(if d.last_error.is_some(){t.stop_bg}else{t.text_muted}));
+                                if let Some(s)=panel.samples.last(d.id){
+                                    ui.label(format!("{} · {}",s.timestamp.format("%T%.3f"),s.channel));
+                                    if let Some(v)=s.value{ui.label(RichText::new(format!("{v:.4} {}",s.unit)).monospace().size(21.));}
+                                    else{ui.label(&s.status);}
+                                }
+                                if let Some(e)=&d.last_error{ui.add(egui::Label::new(e).truncate()).on_hover_text(e);}
+                                if d.kind==InstrumentKind::DcSource{
+                                    for (n,e) in d.controls.output_request.iter().enumerate().take(d.capabilities.channels as usize){ui.label(format!("CH{} · {}",n+1,e.label(lang)));}
+                                }else if d.kind==InstrumentKind::ElectronicLoad{ui.label(d.controls.input_request.label(lang));}
+                                ui.add_space(4.);
                                 if action(ui, t, text(lang, "打开控制台", "Open console"), false)
                                     .clicked()
                                 {

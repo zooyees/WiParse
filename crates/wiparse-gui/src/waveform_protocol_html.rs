@@ -112,16 +112,17 @@ pub(crate) fn render_protocol_report(report: &ProtocolReport) -> String {
 pub(crate) fn write_protocol_html(slot: &mut Option<PathBuf>, html: &str) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join("wiparse");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    if let Some(old) = slot.take() {
+    use std::io::Write;
+    let mut next = tempfile::Builder::new()
+        .prefix("protocol-")
+        .suffix(".html")
+        .tempfile_in(dir)
+        .map_err(|e| e.to_string())?;
+    next.write_all(html.as_bytes()).map_err(|e| e.to_string())?;
+    let (_, path) = next.keep().map_err(|e| e.to_string())?;
+    if let Some(old) = slot.replace(path.clone()) {
         let _ = fs::remove_file(old);
     }
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = dir.join(format!("protocol-{millis}.html"));
-    fs::write(&path, html).map_err(|e| e.to_string())?;
-    *slot = Some(path.clone());
     Ok(path)
 }
 

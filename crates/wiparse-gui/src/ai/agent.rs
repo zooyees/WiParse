@@ -120,7 +120,14 @@ struct QueuedQuestion{
     permissions:(bool,bool,bool),
     skills: Vec<String>,
 }
+mod workbench_view;
+#[cfg(test)] mod workbench_tests;
+#[cfg(all(test,windows))] mod capture;
 pub(crate) struct Session {
+    channel:crate::ai::workbench::Route,
+    duration:Option<u64>,
+    gaps:Vec<String>,
+    text_only:bool,
     task_source_lease: wiparse_core::ai::source_lease::SourceLease,
     reviewed_calculation_task: bool,
     reviewed_wave_task: bool,
@@ -276,7 +283,7 @@ impl Default for Session {
             max_rounds: 16,
             workflow: Default::default(),
             usage: Default::default(),
-            native_base: None,
+            native_base: None,channel:Default::default(),duration:None,gaps:vec![],text_only:false,
             journal:None,recovery:None,uncertain:vec![],
             started: None,
             status: String::new(),
@@ -498,6 +505,7 @@ impl Session {
                 .is_some_and(|old| old.project != context.project)
             {
                 self.messages.clear();
+                self.steps.clear();self.gaps.clear();
                 self.observations.clear();
             }
             self.observations.clear();
@@ -589,6 +597,7 @@ impl Session {
         let Ok(tool) = contract::validate(&request.call) else {
             return false;
         };
+        if !self.plan_allows(&request.call){return false;}
         if self.reviewed_local_task() && !self.reviewed_tool_allowed(&request.call.method) {return false;}
         if matches!(tool.effect,Effect::Device|Effect::Test)
             && binding_for(&request.context,"test_tool")!=binding_for(current,"test_tool") {return false;}
@@ -697,6 +706,7 @@ impl Session {
         self.reviewed_source_guarded = false;
         self.reviewed_calculator_only = false;
         if !reason.is_empty(){self.queue_paused=true;}
+        self.duration=self.started.map(|v|v.elapsed().as_millis() as u64).or(self.duration);
         if let Some(start)=self.started{tracing::info!(target:"wiparse_ai_outcome",task_id=%self.task,rounds=self.round,outcome,elapsed_ms=start.elapsed().as_millis() as u64,first_evidence_ms=self.first_evidence_ms,repairs=self.repairs,confirmations=self.confirmations,usage=%serde_json::json!(self.usage));}
         self.awaiting_input=false;
         self.revision=None;
@@ -726,6 +736,21 @@ impl Session {
         self.status = reason.into();
         self.error = false;
     }
+    fn plan_allows(&self,call:&Call)->bool{
+        if self.text_only{return false;}
+        let q=&self.question;
+        let protected=q.starts_with("联合取证\n") || q.starts_with("Correlate sources\n") || q.contains("禁止控制设备") || q.to_lowercase().contains("do not control devices");
+        if !protected {return true;}
+        // Generic invocation has dynamic effects. LocalCompute also includes
+        // report.create, which writes a file. Keep this mode a closed read set.
+        if !matches!(call.method.as_str(),
+            "agent.help"|"agent.evidence"|"agent.plan"|"agent.align"|"agent.recipe"|
+            "serial.inspect"|"serial.logs"|"log.files"|"log.analyze"|
+            "wave.channels"|"wave.measure"|"wave.timing"|"wave.frames"|
+            "report.read"|"report.inspect"|"report.search"|"calc.evaluate"){return false;}
+        let id=match call.method.split('.').next().unwrap_or(""){"report"=>"test_result","wave"=>"waveform","log"|"serial"=>"serial_log",_=>return true};
+        !wiparse_core::ai::skills::skill_excluded(q,id)
+    }
     fn evidence_allowed(&self,method:&str)->bool{
         self.read_data&&wiparse_core::ai::skills::permits(&self.selected_skills,method)
             &&contract::tool(method).is_some_and(|t|(self.application||t.effect!=Effect::Application)
@@ -736,6 +761,7 @@ impl Session {
     }
     fn enqueue(&mut self, mut call: Call, internal: bool) {
         self.invalidate_task_source();
+        if !internal && !self.plan_allows(&call){self.finish_error("当前计划排除此操作 / Excluded by the active plan");return;}
         if self.reviewed_local_task() && !self.reviewed_tool_allowed(&call.method) {
             self.finish_error("审阅任务只允许本地计算及授权的只读工具；其他工具未执行。 / Reviewed task only permits authorized local read-only tools.");return;
         }
@@ -788,11 +814,27 @@ impl Session {
             self.accept_host(value);
         }else{self.outgoing.push_back(request);}
     }
+    fn revise_plan(&mut self){
+            self.invalidate_task_source();
+            self.initial_reads.clear();
+            self.revision=Some(std::mem::take(&mut self.prompt));
+            if let Some(model)=self.model.take(){model.cancel();}
+            self.approval=None;
+            self.approval_since=None;
+            self.confirmed=None;
+            if self.waiting.as_ref().is_some_and(|w|!w.dispatched){
+                self.outgoing.clear();self.waiting=None;
+            }
+            self.resume_model=true;
+            self.status="已收到修正，将在当前操作返回后应用。".into();
+        }
     fn request_model(&mut self, service: &AiService) {
         if let Some(revision) = self.revision.take() {
             self.question.push_str("\n");
             self.question.push_str(&revision);
+            self.text_only|=crate::ai::workbench::no_tools(&revision);
             self.workflow.revise_request(&revision);
+            self.gaps=self.request_gaps(&self.question);
             self.message("user",revision);
             self.native_base=None;
             self.native_rounds.clear();
@@ -805,17 +847,19 @@ impl Session {
             self.finish_error("达到本任务工具轮数上限；已保留证据。可缩小范围或继续提问。");
             return;
         }
+        if self.text_only && self.reviewed_local_task(){self.finish_error("当前仅文字，请另发不含快照的问题 / Text only, remove the snapshot");return;}
         if self.reviewed_local_task() && (!self.review_outbound || !self.read_data) {
             self.finish_error("审阅或读取权限已撤销，计算任务已停止。 / Review or read permission revoked.");return;
         }
         let Some(context) = &self.context else { return };
-        let source_free = !self.reviewed_local_task() && self.review_outbound && wiparse_core::ai::context::source_free_explanation(&self.question);
+        let source_free = self.text_only || !self.reviewed_local_task() && self.review_outbound && wiparse_core::ai::context::source_free_explanation(&self.question);
         let calculator_only=self.review_outbound && self.read_data && context.page=="calculator" && self.question.trim_start().starts_with("【计算器快照】");
         let workspace_only=self.review_outbound && self.read_data && context.page=="test_tool" && self.question.trim_start().starts_with("【测试工作区快照】");
         let data_only=self.review_outbound && self.read_data && context.page=="data_analysis" && self.question.trim_start().starts_with("【数据视图快照】");
         let paired_only=self.review_outbound && self.read_data && self.cross_tools
             && matches!(context.page.as_str(),"calculator"|"data_analysis") && self.question.trim_start().starts_with("【计算器与数据视图】");
         let native = !source_free && !calculator_only && !workspace_only && !data_only && !paired_only && !self.recovery_policy.json_fallback && service.native_tools_enabled();
+        self.channel=if native{crate::ai::workbench::Route::Native}else if source_free||calculator_only||workspace_only||data_only||paired_only{crate::ai::workbench::Route::Text}else{crate::ai::workbench::Route::Json};
         let catalog = if native { "Tool method names are in the function schema. Use agent.help for exact parameters.".into() } else { contract::catalog_for_skills(
             &context.page,
             self.cross_tools,
@@ -839,7 +883,7 @@ impl Session {
             .collect();
         history.reverse();
         wiparse_core::ai::context::deduplicate_current(&mut history, &self.question);
-        let mut request=AiRequest{purpose:format!("{}\n{}\nNative transport accepts up to four independent read-only queries in one response. Ask for report pages together only when their coordinates are already known. Submit mutations, plans and dependent work separately. JSON transport accepts one call at a time. Follow the active transport contract. Relevant read-only analysis is already authorized; do not ask the user to say scan/start/continue. A plan without a call is not completion.",format!("{}\n{}\n{}",if native {wiparse_core::ai::context::NATIVE}else{contract::CONTRACT},wiparse_core::ai::workflow::GUIDANCE,wiparse_core::ai::workflow::profile(&context.page)),catalog),text:json!({"task_id":self.task,"user_request":self.question,"page":context.page,"project":context.project,"permissions":{"read_current_data":self.read_data,"cross_tools":self.cross_tools,"application_changes":self.application,"device_and_test_actions":"explicit operator confirmation per concrete action"},"verified_evidence":self.observations.iter().filter(|e|e["scope"]["binding"]==context.binding&&e["tool"].as_str().is_some_and(|m|self.evidence_allowed(m))).collect::<Vec<_>>(),"workflow":self.workflow.state(),"evidence_index":if self.read_data{self.evidence_index()}else{Value::Null},"budget":{"round":self.round,"max_rounds":self.max_rounds},"testing_active":context.testing}).to_string()};
+        let mut request=AiRequest{purpose:format!("{}\n{}\nTreat preflight_gaps as unresolved until supported by direct evidence. Report missing coverage and the next check explicitly. Native transport accepts up to four independent read-only queries in one response. Ask for report pages together only when their coordinates are already known. Submit mutations, plans and dependent work separately. JSON transport accepts one call at a time. Follow the active transport contract. Relevant read-only analysis is already authorized; do not ask the user to say scan/start/continue. A plan without a call is not completion.",format!("{}\n{}\n{}",if native {wiparse_core::ai::context::NATIVE}else{contract::CONTRACT},wiparse_core::ai::workflow::GUIDANCE,wiparse_core::ai::workflow::profile(&context.page)),catalog),text:json!({"task_id":self.task,"user_request":self.question,"page":context.page,"project":context.project,"permissions":{"read_current_data":self.read_data,"cross_tools":self.cross_tools,"application_changes":self.application,"device_and_test_actions":"explicit operator confirmation per concrete action"},"preflight_gaps":self.gaps,"verified_evidence":self.observations.iter().filter(|e|e["scope"]["binding"]==context.binding&&e["tool"].as_str().is_some_and(|m|self.evidence_allowed(m))).collect::<Vec<_>>(),"workflow":self.workflow.state(),"evidence_index":if self.read_data{self.evidence_index()}else{Value::Null},"budget":{"round":self.round,"max_rounds":self.max_rounds},"testing_active":context.testing}).to_string()};
         request.purpose.push_str(&wiparse_core::ai::skills::guidance_for(&self.question, &self.selected_skills));
         if self.reviewed_local_task() {
             request.purpose=format!("{}\nOnly local calc.evaluate, agent.plan, agent.evidence, agent.help{} are permitted. No file reads, live devices or UI mutations. Frozen decoded samples do not prove file integrity or physical acquisition. Measure only listed channels. Dual-channel timing requires explicit thresholds, aligned sample times and independent calibration; observed dead time is not a product verdict. Cite host evidence IDs.\n{}",if native {"Use the advertised native functions. Finish with wiparse_answer and actual evidence IDs."}else{"Return a JSON object with reply and call fields; call has method and params fields, or is null for a final response. Ask agent.help for exact parameters."},if self.reviewed_data_task {", data.snapshot.read and data.snapshot.stats; follow next_offset until null, distinguish the frozen window from complete source coverage"}else if self.reviewed_protocol_task {", wave.measure, wave.timing and wave.frames; follow next_offset until null and disclose decoder truncation or errors"}else if self.reviewed_wave_task {", wave.measure and wave.timing"}else{""},contract::CALC_SCHEMA);
@@ -917,7 +961,7 @@ impl Session {
                 Some(snapshot)=>service.submit_reviewed_snapshot(snapshot),
                 None=>Err(AiError::Config("数据视图状态已变化或正在更新，请重新提交 / Data view changed or is updating; retry")),
             }
-        } else if source_free {
+        } else if source_free && self.review_outbound {
             let lease = wiparse_core::ai::source_lease::SourceLease::default();
             match wiparse_core::ai::ReviewedSnapshot::capture(&lease, || (request,history,None)) {
                 Some(snapshot) => service.submit_reviewed_snapshot(snapshot),
@@ -944,11 +988,17 @@ impl Session {
         if question.is_empty() || question.len() > 16000 {
             return;
         }
+        let inherit_text=self.text_only && crate::ai::workbench::plain_continue(&question);
+        let text_only=inherit_text || crate::ai::workbench::no_tools(&question);
+        if text_only && question.starts_with('【'){self.finish_error("快照与禁止读取冲突，请选择纯文字问题 / Remove snapshot for text-only mode");return;}
         if question.starts_with("【审阅报告任务】") {
             self.status="REPORT.REVIEW_EXTERNAL_SOURCE_UNVERIFIED：报告预览不能证明外部文件和附件未变化，审阅外发暂不可用。 / Report preview is not an authoritative external source; reviewed export is blocked.".into();
             self.error=true;return;
         }
         let explicit_data=question.starts_with("【审阅数据任务】");
+        if question.starts_with('【') && ["【审阅数据任务】","【计算器快照】","【测试工作区快照】","【数据视图快照】","【计算器与数据视图】"].iter().any(|p|question.starts_with(p)) && (!self.read_data || !self.review_outbound || (question.starts_with("【计算器与数据视图】")&&!self.cross_tools)){
+            self.status=text(self.language,"快照需开启读取与外发审阅，联合快照还需跨工具。","Enable reading and outbound review, plus cross-tool access for paired snapshots.").into();self.error=true;return;
+        }
         if explicit_data && !self.data_capture_ready {
             self.data_review_candidate=None;self.pending_data_capture=Some(question);
             self.status="正在固定当前数据快照… / Capturing current data snapshot…".into();self.error=false;return;
@@ -984,7 +1034,7 @@ impl Session {
         }
         let requested_scope=self.context.as_ref().map(|c|(c.project.clone(),c.page.clone(),c.binding.clone(),
             (self.read_data,self.cross_tools,self.application)));
-        if self.auto_skill_route && !explicit_calculation && !explicit_wave && !explicit_data && !recovery_matches
+        if self.auto_skill_route && !inherit_text && !explicit_calculation && !explicit_wave && !explicit_data && !recovery_matches
             && !(self.recovery.is_none() && requested_scope.is_some() && self.turn_scope == requested_scope && self.workflow.skill_ids == self.selected_skills
                 && wiparse_core::ai::workflow::continues_task(&question, self.awaiting_input))
             && (self.selected_skills.is_empty() || self.auto_selected_skill) {
@@ -996,29 +1046,27 @@ impl Session {
                     && (self.read_data || tool.effect==Effect::LocalCompute)
                     && (self.application || tool.effect!=Effect::Application)).map(|tool|tool.method).collect();
                 let device=capture_device_available(context, &question);
-                let candidates=wiparse_core::ai::skills::contextual_candidates_scoped(&question,&context.page,route_sources(context),Some(!context.project.is_empty()),device,&methods);
-                if let [candidate]=candidates.as_slice() {
-                    if candidate.missing.is_empty() {
-                        self.selected_skills.push(candidate.skill.id.to_owned());
-                        self.auto_selected_skill=true;
-                    }
-                }
+                let candidates=crate::ai::workbench::preflight(&question,&context.page,route_sources(context),Some(!context.project.is_empty()),device,&methods);
+                self.selected_skills=crate::ai::workbench::automatic(&question,&candidates);
+                self.auto_selected_skill=!self.selected_skills.is_empty();
             }
         }
         let recovering = recovery_matches;
         self.recovery_needs_fresh_log = false;
         self.recovery_scan_request = None;
         let scope=requested_scope;
-        let compatible_workflow=self.turn_scope==scope && self.workflow.skill_ids==self.selected_skills;
-        let continuing=!explicit_calculation && !explicit_wave && !explicit_data && self.recovery.is_none() && scope.is_some() && self.turn_scope==scope && self.workflow.skill_ids==self.selected_skills
+        let compatible_workflow=!text_only && self.turn_scope==scope && self.workflow.skill_ids==self.selected_skills;
+        let continuing=(inherit_text || !text_only && !self.text_only) && !explicit_calculation && !explicit_wave && !explicit_data && self.recovery.is_none() && scope.is_some() && self.turn_scope==scope && self.workflow.skill_ids==self.selected_skills
             && (!self.reviewed_local_task() || self.review_outbound && self.read_data)
             && wiparse_core::ai::workflow::continues_task(&question,self.awaiting_input);
         let calculation_task=explicit_calculation || continuing && self.reviewed_calculation_task;
         let wave_task=explicit_wave || continuing && self.reviewed_wave_task;
         let protocol_task=explicit_protocol || continuing && self.reviewed_protocol_task;
         let data_task=explicit_data || continuing && self.reviewed_data_task;
+        if !continuing { self.gaps=self.request_gaps(&question); }
         self.turn_scope=scope;
         self.cancel_task("");
+        self.text_only=text_only;
         self.reviewed_calculation_task=calculation_task;
         if explicit_wave {self.wave_review_pinned=self.wave_review_candidate.take();}
         else if !wave_task {self.wave_review_pinned=None;}
@@ -1032,6 +1080,7 @@ impl Session {
         if !continuing {self.uncertain.clear();self.task = uuid::Uuid::new_v4().to_string();}
         if continuing {self.question.push_str("\n");self.question.push_str(&question);} else {self.question = question.clone();}
         self.prompt.clear();
+        self.channel=Default::default();self.duration=None;
         self.round = 0;self.repairs=0;self.confirmations=0;self.first_evidence_ms=None;
         self.native_rounds.clear();
         self.recovery_policy=Default::default();
@@ -1040,7 +1089,7 @@ impl Session {
         if !continuing{if !compatible_workflow || calculation_task || wave_task{self.workflow=Default::default();}self.workflow.new_task();self.workflow.bind_request(&self.question);}else{self.workflow.follow_up(&question);}self.workflow.skill_ids=self.selected_skills.clone();
         if !continuing {self.workflow.bind_skill_route(self.auto_selected_skill,&question);}
         self.usage=Default::default();self.native_base=None;
-        if !wiparse_core::ai::skills::explanatory_only(&question) { if let Err(error) = self.workflow.initialize_skill_plan_for(&question) {
+        if !self.text_only { if let Err(error) = self.workflow.initialize_skill_plan_for(&question) {
             self.finish_error(&error);
             return;
         }}
@@ -1073,7 +1122,7 @@ impl Session {
             && !wiparse_core::ai::skills::skill_excluded(&self.question,"waveform")
             && (self.question.contains("游标") || self.question.to_lowercase().contains("cursor"));
         let wants_log = self.selected_skill("serial_log") || self.selected_skill("charging_protection");
-        let excludes_read = self.reviewed_local_task() || wiparse_core::ai::skills::explanatory_only(&self.question)
+        let excludes_read = self.text_only || self.reviewed_local_task() || wiparse_core::ai::skills::explanatory_only(&self.question)
             || (self.review_outbound && self.read_data && self.context.as_ref().is_some_and(|c|
                 (c.page=="test_tool" && self.question.trim_start().starts_with("【测试工作区快照】"))
                 || (c.page=="calculator" && self.question.trim_start().starts_with("【计算器快照】"))
@@ -1331,6 +1380,9 @@ impl Session {
                             }
                         }
                     }else if !wiparse_core::ai::workflow::is_read_confirmation_loop(&reply.text)&&!reply.text.trim().starts_with('{')&&!reply.text.trim().starts_with("```"){contract::parse(&json!({"reply":reply.text}).to_string())}else if !reply.text.trim().starts_with('{')&&!reply.text.trim().starts_with("```"){Err("AGENT.STRUCTURED_RESULT_REQUIRED: use a host tool or wiparse_answer; a future plan is not completion".into())}else{contract::parse(&reply.text)};
+                    if self.text_only && (reply.tool_message.is_some() || proposed.as_ref().is_ok_and(|a|a.call.is_some())){
+                        self.finish_error("AGENT.TOOLS_DISABLED · 本轮仅文本，工具未派发 / Text-only turn, no tools dispatched");return;
+                    }
                     match proposed.and_then(|mut answer|{
                         if self.reviewed_source_guarded && !self.reviewed_local_task() {
                             if answer.call.is_some() { return Err("AGENT.SOURCE_FREE_TOOLS_DISABLED".into()); }
@@ -1403,6 +1455,7 @@ impl Session {
                                     self.finish_error("模型重复了相同调用，已终止循环；已有结果可在执行记录中查看。");
                                     return;
                                 }
+                                if !self.plan_allows(&call){self.finish_error("当前计划排除此操作 / Excluded by the active plan");return;}
                                 let tool = contract::validate(&call).unwrap();
                                 let Some(context) = self.context.as_ref() else {
                                     return;
@@ -1450,11 +1503,11 @@ impl Session {
                                     self.status = format!("正在{}…", tool.title);
                                 }
                             } else {
-                                let elapsed_ms=self.started.take().map(|t|t.elapsed().as_millis() as u64);
+                                let elapsed_ms=self.started.take().map(|t|t.elapsed().as_millis() as u64);self.duration=elapsed_ms;
                                 tracing::info!(target:"wiparse_ai_outcome", task_id=%self.task, rounds=self.round,elapsed_ms,first_evidence_ms=self.first_evidence_ms,repairs=self.repairs,confirmations=self.confirmations,usage=%serde_json::json!(self.usage), outcome=if needs_input {"needs_input"} else if self.workflow.partially_completed() {"partial"} else {"completed"});
-                                self.checkpoint(if needs_input{"needs_input"}else if self.workflow.partially_completed(){"partial"}else{"completed"},None);
+                                self.checkpoint(if needs_input{"needs_input"}else if !self.gaps.is_empty()||self.workflow.partially_completed(){"partial"}else{"completed"},None);
                                 self.awaiting_input=needs_input;
-                                self.status = if needs_input{"等待补充必要信息。"}else if self.workflow.partially_completed(){"已完成可执行部分；阻塞项和证据已保留。"}else{"分析完成；证据与执行记录已保留。"}.into();
+                                self.status = if needs_input{"等待补充必要信息。"}else if !self.gaps.is_empty()||self.workflow.partially_completed(){"已完成可执行部分；阻塞项和证据已保留。"}else{"分析完成；证据与执行记录已保留。"}.into();
                             }
                         }
                     }
@@ -1496,6 +1549,7 @@ impl Session {
     ) {
         self.language=lang;
         self.poll(ctx, service);
+        self.workbench_ui(ui,lang,false);
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(text(lang, "工程智能任务", "Engineering task"))
@@ -1503,7 +1557,7 @@ impl Session {
                     .strong(),
             );
             if let Some(context) = &self.context {
-                ui.weak(format!("{} · {}", context.project, context.page));
+                ui.weak(format!("{} · {}", context.project, crate::ai::workbench::page_label(&context.page,lang)));
             }
         });
         ui.add(egui::Label::new(
@@ -1539,27 +1593,6 @@ impl Session {
                     }
                 }
             });
-            if self.selected_skills.is_empty() && !self.prompt.trim().is_empty() {
-                let page = self.context.as_ref().map_or("", |context| context.page.as_str());
-                let methods: Vec<_> = contract::TOOLS.iter().filter(|tool|
-                    (self.cross_tools || matches!(tool.page,"any"|"current") || tool.page == page)
-                    && (self.read_data || tool.effect == Effect::LocalCompute)
-                    && (self.application || tool.effect != Effect::Application)).map(|tool| tool.method).collect();
-                let project = self.context.as_ref().map(|context| !context.project.trim().is_empty());
-                let devices = self.context.as_ref().and_then(|context| capture_device_available(context, &self.prompt));
-                let sources = self.context.as_ref().map(route_sources).unwrap_or_default();
-                let skills = wiparse_core::ai::skills::contextual_candidates_scoped(&self.prompt,page,sources,project,devices,&methods);
-                for candidate in skills {
-                    let title=if lang == Lang::Zh {candidate.skill.title} else {wiparse_core::ai::skills::english_title(candidate.skill.id)};
-                    let status = if candidate.missing.is_empty() { text(lang,"可用","Available") } else { text(lang,"待核实","Needs checks") };
-                    let response = ui.weak(format!("{} {} · {}", text(lang,"建议技能","Suggested skill"),title,status));
-                    if !candidate.missing.is_empty() {
-                        let reasons = candidate.missing.iter().map(|reason| if lang == Lang::Zh { *reason } else { wiparse_core::ai::skills::english_missing(reason) }).collect::<Vec<_>>();
-                        response.on_hover_text(reasons.join("\n"));
-                        ui.small(format!("{}{}", reasons[0], if reasons.len() > 1 { text(lang,"（还有其他条件）"," (more checks)") } else { "" }));
-                    }
-                }
-            }
             if !self.selected_skills.is_empty() {
                 if let Some(context)=&self.context {
                     let methods:Vec<_>=contract::TOOLS.iter().filter(|tool|
@@ -1630,7 +1663,7 @@ impl Session {
             ));
         }
         if !busy {if let Some(j)=&self.journal{j.menu(ui,"global",lang);if let Some(recovery)=j.poll_recovery(ui.ctx(),"global"){self.prompt=recovery.draft.clone();self.recovery=Some(recovery);}}}
-        crate::ai::journal::show_progress(ui,&self.workflow);
+        crate::ai::journal::show_progress(ui,&self.workflow,lang);
         if !self.plan.is_empty() && self.workflow.progress().is_empty() {
             egui::CollapsingHeader::new(text(lang, "任务计划", "Task plan"))
                 .default_open(true)
@@ -1640,7 +1673,7 @@ impl Session {
                     }
                 });
         }
-        let height = (ui.available_height() - 180.).clamp(120., 480.);
+        let height = if self.messages.is_empty() {0.}else{(ui.available_height() - 210.).clamp(90., 390.)};
         egui::ScrollArea::vertical()
             .id_salt("engineering-agent-messages")
             .max_height(height)
@@ -1687,7 +1720,7 @@ impl Session {
                                     if lang == Lang::En && step.status == "完成" { "Completed" } else { step.status.as_str() }, step.elapsed
                                 ))
                                 .show(ui, |ui| {
-                                    ui.label(format!("{} · {} · {}",step.call.method,step.scope.page,step.scope.project));
+                                    ui.label(format!("{} · {} · {}",step.call.method,crate::ai::workbench::page_label(&step.scope.page,lang),step.scope.project));
                                     ui.weak(format!("任务 {}",step.task));
                                     ui.label(step.call.params.to_string());
                                     let data=&step.data["data"];
@@ -1818,6 +1851,13 @@ impl Session {
         }
         if !self.status.is_empty() {
             let status = if lang == Lang::En { match self.status.as_str() {
+                    "正在读取所选日志的结构与覆盖范围…" => "Reading the selected log structure and coverage…",
+                    "正在读取所选技能的数据…" => "Reading data for the selected skills…",
+                    "正在规划或分析…" => "Planning or analysing…",
+                    "已取得宿主结果，继续分析…" => "Host result received. Continuing analysis…",
+                    "等待补充必要信息。" => "Waiting for more information.",
+                    "已完成可执行部分；阻塞项和证据已保留。" => "Partially complete. Evidence and gaps retained.",
+                    "分析完成；证据与执行记录已保留。" => "Analysis complete. Evidence and activity retained.",
                     "等待确认具体操作，尚未执行。" => "Waiting for confirmation; no action has been sent.",
                     "模型重复了相同调用，已终止循环；已有结果可在执行记录中查看。" => "The model repeated a call; the loop stopped. See execution records for results.",
                     other => other,
@@ -1877,14 +1917,7 @@ impl Session {
         }
         if self.busy() && ui.add_enabled(self.revision.is_none() && !self.prompt.trim().is_empty()
             && self.prompt.len()<=16000, egui::Button::new(text(lang,"修正当前任务","Revise current task"))).clicked() {
-            self.invalidate_task_source();
-            self.revision=Some(std::mem::take(&mut self.prompt));
-            if let Some(model)=self.model.take(){model.cancel();}
-            self.approval=None;
-            self.approval_since=None;
-            self.confirmed=None;
-            self.resume_model=true;
-            self.status="已收到修正，将在当前操作返回后应用。".into();
+            self.revise_plan();
         }
         if ready
             && !self.busy()
@@ -1894,7 +1927,7 @@ impl Session {
             self.start(service);
         }
         if self.pending_data_capture.is_some() {ui.ctx().request_repaint();}
-        ui.horizontal_wrapped(|ui|{if ui.add_enabled(ready&&!self.busy()&&!self.prompt.trim().is_empty(),egui::Button::new(RichText::new(text(lang,"开始任务","Start task")).color(t.accent_text)).min_size(egui::vec2(100.,28.)).fill(t.accent_fill)).clicked(){self.start(service);}if self.busy()&&ui.button(text(lang,"停止任务","Stop waiting")).clicked(){self.cancel_task("已停止等待，已发送的硬件动作不会自动回滚。请核对设备状态。");}if !self.busy()&&ui.button(text(lang,"清空记录","Clear history")).clicked(){self.turn_scope=None;self.awaiting_input=false;self.workflow=Default::default();self.messages.clear();self.steps.clear();self.plan.clear();self.observations.clear();self.status.clear();}if self.pending_data_capture.is_some(){ui.ctx().request_repaint();}if !self.busy()&&!self.steps.is_empty()&&ui.button(text(lang,"导出分析记录…","Export analysis…")).clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("AI分析记录.md").save_file(){let mut report=format!("# WiParse AI分析记录\n\n工程：{}\n\n任务：{}\n\n辅助工程分析，不改写正式测试判定。\n",self.context.as_ref().map_or("",|c|c.project.as_str()),self.task);for message in &self.messages{report+=&format!("\n## {}\n\n{}\n",message.role,message.text);}for step in &self.steps{report+=&format!("\n## {} · {} · {}\n\n```json\n{}\n```\n",step.id,step.title,step.status,serde_json::to_string_pretty(&json!({"task_id":step.task,"scope":step.scope,"call":step.call,"elapsed_s":step.elapsed,"recorded_unix_ms":step.recorded_unix_ms,"result":step.data})).unwrap_or_default());}self.status=match std::fs::write(path,report){Ok(())=>"已导出分析记录。".into(),Err(e)=>format!("导出失败：{e}")};}}});
+        ui.horizontal_wrapped(|ui|{if ui.add_enabled(ready&&!self.busy()&&!self.prompt.trim().is_empty(),egui::Button::new(RichText::new(text(lang,"开始任务","Start task")).color(t.accent_text)).min_size(egui::vec2(100.,28.)).fill(t.accent_fill)).clicked(){self.start(service);}if self.busy()&&ui.button(text(lang,"停止任务","Stop waiting")).clicked(){self.cancel_task("已停止等待，已发送的硬件动作不会自动回滚。请核对设备状态。");}if !self.busy()&&ui.button(text(lang,"清空记录","Clear history")).clicked(){self.turn_scope=None;self.awaiting_input=false;self.workflow=Default::default();self.messages.clear();self.steps.clear();self.plan.clear();self.observations.clear();self.status.clear();self.gaps.clear();}if self.pending_data_capture.is_some(){ui.ctx().request_repaint();}if !self.busy()&&!self.steps.is_empty()&&ui.button(text(lang,"导出分析记录（含敏感原文）…","Export (sensitive data)…")).clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("AI分析记录.md").save_file(){let mut report=format!("# WiParse AI分析记录\n\n工程：{}\n\n任务：{}\n\n辅助工程分析，不改写正式测试判定。\n",self.context.as_ref().map_or("",|c|c.project.as_str()),self.task);for message in &self.messages{report+=&format!("\n## {}\n\n{}\n",message.role,message.text);}for step in &self.steps{report+=&format!("\n## {} · {} · {}\n\n```json\n{}\n```\n",step.id,step.title,step.status,serde_json::to_string_pretty(&json!({"task_id":step.task,"scope":step.scope,"call":step.call,"elapsed_s":step.elapsed,"recorded_unix_ms":step.recorded_unix_ms,"result":step.data})).unwrap_or_default());}self.status=match std::fs::write(path,report){Ok(())=>"已导出分析记录。".into(),Err(e)=>format!("导出失败：{e}")};}}});
         if !ready {
             ui.weak(text(
                 lang,

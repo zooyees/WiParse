@@ -11,6 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod evidence;
+pub use evidence::{artifact_path, checked_child, read_run, RunInfo};
+
 pub const PROJECT_SCHEMA: &str = "wiparse.project/v1";
 pub const MAX_GROUP_FILES: usize = 500;
 
@@ -132,7 +135,7 @@ impl ProjectDoc {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputSpec {
     pub id: String,
     pub label: String,
@@ -162,10 +165,11 @@ impl OutputSpec {
                             .collect::<Vec<_>>()
                     })
                     .filter(|v| !v.is_empty())
+                    .or_else(|| o["glob"].as_str()?.rsplit('/').next().map(|g| vec![g.to_owned()]))
                     .unwrap_or_else(|| vec!["*".into()]);
                 Some(OutputSpec {
                     label: o
-                        .get("label")
+                        .get("label").or_else(|| o.get("title"))
                         .and_then(|x| x.as_str())
                         .unwrap_or(&id)
                         .to_owned(),
@@ -174,7 +178,7 @@ impl OutputSpec {
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_owned(),
-                    view: ArtifactView::parse(o.get("view").and_then(|x| x.as_str()).unwrap_or("")),
+                    view: ArtifactView::parse(o.get("view").or_else(||o.get("kind")).and_then(|x| x.as_str()).unwrap_or("")),
                     include,
                     always: o.get("always").and_then(|x| x.as_bool()).unwrap_or(false),
                     id,
@@ -184,7 +188,7 @@ impl OutputSpec {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginMeta {
     pub id: String,
     pub name: String,
@@ -246,12 +250,28 @@ pub struct IndexedGroup {
 /// One Hub `run` (stamp folder under the test case).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedResult {
+    pub info: RunInfo,
     pub stamp: String,
     pub ok: Option<bool>,
     pub groups: Vec<IndexedGroup>,
 }
 
 impl IndexedResult {
+    pub fn product_label(&self)->&str{
+        let v=self.info.product.trim();
+        if v.eq_ignore_ascii_case("fail")||v.eq_ignore_ascii_case("failed"){return "fail"}
+        if !self.info.record || !self.info.problem.is_empty() || !self.info.missing.is_empty() ||
+            !matches!(self.info.mode.as_str(),"hardware"|"live") ||
+            self.ok==Some(false) || !matches!(self.info.execution.to_ascii_lowercase().as_str(),"completed"|"success"|"passed"|"ok"|"succeeded") ||
+            !matches!(self.info.validation.to_ascii_lowercase().as_str(),"pass"|"passed"|"valid"|"verified"|"ok") {return "unknown"}
+        if v.eq_ignore_ascii_case("pass")||v.eq_ignore_ascii_case("passed"){"pass"}else{"unknown"}
+    }
+    pub fn outcome(&self)->Value{
+        serde_json::json!({"execution":self.info.execution,"execution_ok":self.ok,"mode":self.info.mode,
+        "product":self.product_label(),"product_declared":self.info.product,"validation":self.info.validation,
+        "receipt_present":self.info.record,"missing_count":self.info.missing.len(),"receipt_error":!self.info.problem.is_empty()})
+    }
+
     pub fn file_count(&self) -> usize {
         self.groups.iter().map(|g| g.files.len()).sum()
     }
@@ -513,18 +533,6 @@ pub fn test_dir(data_root: &Path, project_id: &str, test_id: &str) -> PathBuf {
         .join(test_id)
 }
 
-fn is_inside(child: &Path, parent: &Path) -> bool {
-    let parent = match parent.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    let child = match child.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    child.starts_with(&parent)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProjectLoad {
     Strict,
@@ -533,7 +541,7 @@ enum ProjectLoad {
 }
 
 fn normalize_project_doc(doc: &mut ProjectDoc, fallback_id: &str) {
-    doc.id = sanitize_id(&doc.id, fallback_id);
+    doc.id = fallback_id.to_owned();
     if doc.name.trim().is_empty() {
         doc.name = doc.id.clone();
     }
@@ -575,7 +583,8 @@ fn try_load_project(data_root: &Path, project_id: &str) -> Option<(ProjectDoc, P
     let fallback = sanitize_id(project_id, "default");
     let dir = project_dir(data_root, &fallback);
     let path = dir.join("project.json");
-    if let Ok(text) = fs::read_to_string(&path) {
+    if path_in_project_jail(data_root,&fallback,&path) {
+    if let Ok(text) = evidence::read_small(&path) {
         if let Ok(mut doc) = serde_json::from_str::<ProjectDoc>(&text) {
             normalize_project_doc(&mut doc, &fallback);
             return Some((doc, ProjectLoad::Strict));
@@ -587,7 +596,8 @@ fn try_load_project(data_root: &Path, project_id: &str) -> Option<(ProjectDoc, P
             }
         }
     }
-    if dir.is_dir() {
+    }
+    if dir.is_dir() && checked_child(data_root,&dir) {
         let mut doc = ProjectDoc::new(&fallback, None);
         doc.tests = merge_testcase_refs(data_root, &doc);
         return Some((doc, ProjectLoad::DiskOnly));
@@ -597,7 +607,8 @@ fn try_load_project(data_root: &Path, project_id: &str) -> Option<(ProjectDoc, P
 
 /// Canonical child must live under `projects/{id}`. Missing files are rejected.
 pub fn path_in_project_jail(data_root: &Path, project_id: &str, candidate: &Path) -> bool {
-    is_inside(candidate, &project_dir(data_root, project_id))
+    let home=project_dir(data_root,project_id);
+    is_valid_id(project_id) && checked_child(data_root,&home) && checked_child(&home,candidate)
 }
 
 pub fn load_project(data_root: &Path, project_id: &str) -> Option<ProjectDoc> {
@@ -605,9 +616,14 @@ pub fn load_project(data_root: &Path, project_id: &str) -> Option<ProjectDoc> {
 }
 
 pub fn save_project(data_root: &Path, doc: &ProjectDoc) -> std::io::Result<PathBuf> {
+    if !is_valid_id(&doc.id){return Err(std::io::ErrorKind::InvalidInput.into());}
     let dir = project_dir(data_root, &doc.id);
+    for part in [projects_root(data_root),dir.clone(),dir.join("project.json")] {
+        if part.symlink_metadata().is_ok() && !checked_child(data_root,&part) {return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));}
+    }
     fs::create_dir_all(&dir)?;
     let path = dir.join("project.json");
+    if fs::metadata(&path).is_ok_and(|m|m.len()>4*1024*1024){return Err(std::io::ErrorKind::InvalidData.into());}
     let mut out = doc.clone();
     out.schema = PROJECT_SCHEMA.into();
     out.id = sanitize_id(&out.id, "default");
@@ -631,7 +647,8 @@ pub fn ensure_project(data_root: &Path, project_id: &str, name: Option<&str>) ->
             }
             if kind == ProjectLoad::DiskOnly {
                 let src = project_json_path(data_root, &id);
-                if src.is_file() {
+                if src.is_file() && checked_child(data_root,&src) && src.metadata().is_ok_and(|m|m.len()<=4*1024*1024)
+                    && src.with_extension("json.bak").symlink_metadata().is_err(){
                     let _ = fs::copy(&src, src.with_extension("json.bak"));
                 }
             }
@@ -649,6 +666,7 @@ pub fn ensure_project(data_root: &Path, project_id: &str, name: Option<&str>) ->
 pub fn list_projects(data_root: &Path) -> Vec<ProjectDoc> {
     let root = projects_root(data_root);
     let mut out = Vec::new();
+    if !checked_child(data_root,&root){return out;}
     let Ok(entries) = fs::read_dir(&root) else {
         return out;
     };
@@ -786,75 +804,6 @@ fn push_file(
         });
 }
 
-fn ingest_run_json(
-    map: &mut HashMap<String, Vec<IndexedFile>>,
-    seen: &mut HashSet<PathBuf>,
-    run_dir: &Path,
-    outputs: &[OutputSpec],
-) {
-    let path = run_dir.join("run.json");
-    let Ok(text) = fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
-        return;
-    };
-    let items = v
-        .get("artifacts")
-        .and_then(|a| a.get("items"))
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    for item in items {
-        let rel = item.get("path").and_then(|x| x.as_str()).unwrap_or("");
-        if rel.is_empty() {
-            continue;
-        }
-        let p = PathBuf::from(rel);
-        if !is_inside(&p, run_dir) {
-            continue;
-        }
-        let output = item
-            .get("output")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .trim();
-        let spec = outputs.iter().find(|o| o.id == output);
-        let view = item
-            .get("view")
-            .and_then(|x| x.as_str())
-            .map(ArtifactView::parse)
-            .or_else(|| spec.map(|s| s.view))
-            .unwrap_or_else(|| ArtifactView::from_filename(&p.display().to_string()));
-        let oid = if output.is_empty() {
-            spec.map(|s| s.id.as_str()).unwrap_or("_other")
-        } else {
-            output
-        };
-        push_file(map, seen, oid, view, p);
-    }
-}
-
-fn glob_output_dir(
-    map: &mut HashMap<String, Vec<IndexedFile>>,
-    seen: &mut HashSet<PathBuf>,
-    run_dir: &Path,
-    spec: &OutputSpec,
-) {
-    let dir = run_dir.join("artifacts").join(&spec.id);
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
-    for ent in entries.flatten() {
-        let path = ent.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !spec.include.iter().any(|g| match_simple_glob(name, g)) {
-            continue;
-        }
-        push_file(map, seen, &spec.id, spec.view, path);
-    }
-}
-
 fn finish_groups(
     outputs: &[OutputSpec],
     mut map: HashMap<String, Vec<IndexedFile>>,
@@ -875,81 +824,30 @@ fn finish_groups(
             files,
         });
     }
-    let mut leftover: Vec<IndexedFile> = map.into_values().flatten().collect();
-    if leftover.is_empty() {
-        return groups;
-    }
-    if outputs.is_empty() {
-        leftover.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
-        leftover.truncate(MAX_GROUP_FILES);
-        groups.push(IndexedGroup {
-            id: "run".into(),
-            label: "Run output".into(),
-            label_zh: "运行产物".into(),
-            view: leftover
-                .first()
-                .map(|f| f.view)
-                .unwrap_or(ArtifactView::External),
-            files: leftover,
-        });
-    } else {
-        leftover.sort_by(|a, b| b.mtime.cmp(&a.mtime));
-        leftover.truncate(MAX_GROUP_FILES);
-        groups.push(IndexedGroup {
-            id: "_other".into(),
-            label: "Other".into(),
-            label_zh: "其它".into(),
-            view: ArtifactView::External,
-            files: leftover,
-        });
+    for (id, mut files) in std::collections::BTreeMap::from_iter(map) {
+        files.sort_by(|a,b|b.mtime.cmp(&a.mtime).then_with(||a.path.cmp(&b.path)));
+        files.truncate(MAX_GROUP_FILES);
+        groups.push(IndexedGroup {label:id.clone(),label_zh:id.clone(),id,view:files[0].view,files});
     }
     groups
 }
 
-fn peek_run_ok(run_dir: &Path) -> Option<bool> {
-    let text = fs::read_to_string(run_dir.join("run.json")).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    v.get("ok").and_then(|x| x.as_bool())
-}
-
 fn peek_plugin_id(test_dir: &Path) -> Option<String> {
-    let runs = test_dir.join("runs");
-    let entries = fs::read_dir(&runs).ok()?;
-    for ent in entries.flatten() {
-        let text = fs::read_to_string(ent.path().join("run.json")).ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
-        if let Some(p) = v.get("plugin").and_then(|x| x.as_str()) {
-            let p = p.trim();
-            if !p.is_empty() {
-                return Some(p.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn index_one_run(run_dir: &Path, outputs: &[OutputSpec]) -> IndexedResult {
-    let stamp = run_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut map: HashMap<String, Vec<IndexedFile>> = HashMap::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    ingest_run_json(&mut map, &mut seen, run_dir, outputs);
-    for spec in outputs {
-        glob_output_dir(&mut map, &mut seen, run_dir, spec);
-    }
-    IndexedResult {
-        stamp,
-        ok: peek_run_ok(run_dir),
-        groups: finish_groups(outputs, map),
-    }
+    let runs=test_dir.join("runs");
+    if !checked_child(test_dir,&runs) {return None;}
+    fs::read_dir(&runs).ok()?.flatten().find_map(|ent|{
+        let path=ent.path();
+        if !checked_child(&runs,&path){return None;}
+        let doc=read_run(&path).ok()?;
+        doc["plugin"].as_str().filter(|s|is_valid_id(s)).map(str::to_owned)
+    })
 }
 
 fn merge_testcase_refs(data_root: &Path, doc: &ProjectDoc) -> Vec<ProjectTestRef> {
     let mut refs = doc.tests.clone();
     let mut seen: HashSet<String> = refs.iter().map(|t| t.id.clone()).collect();
     let tests_root = project_dir(data_root, &doc.id).join("tests");
+    if !checked_child(data_root,&tests_root){return refs;}
     if let Ok(entries) = fs::read_dir(&tests_root) {
         for ent in entries.flatten() {
             let path = ent.path();
@@ -957,7 +855,7 @@ fn merge_testcase_refs(data_root: &Path, doc: &ProjectDoc) -> Vec<ProjectTestRef
                 continue;
             }
             let id = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !is_valid_id(id) || !seen.insert(id.to_owned()) {
+            if !checked_child(&tests_root,&path) || !is_valid_id(id) || !seen.insert(id.to_owned()) {
                 continue;
             }
             let plugin_id = peek_plugin_id(&path).unwrap_or_default();
@@ -986,18 +884,20 @@ pub fn index_project(data_root: &Path, doc: &ProjectDoc, plugins: &[PluginMeta])
         let outputs = plugin.map(|p| p.outputs.as_slice()).unwrap_or(&[]);
         let mut results = Vec::new();
         let runs = test_dir(data_root, &doc.id, &tref.id).join("runs");
+        if checked_child(data_root,&runs) {
         if let Ok(entries) = fs::read_dir(&runs) {
             for ent in entries.flatten() {
                 let run_dir = ent.path();
-                if !run_dir.is_dir() {
+                if !run_dir.is_dir() || !checked_child(&runs,&run_dir) {
                     continue;
                 }
-                let result = index_one_run(&run_dir, outputs);
-                if result.groups.iter().all(|g| g.files.is_empty()) && result.ok.is_none() {
+                let result = evidence::index_run(&run_dir, outputs, plugins, &doc.id, &tref.id);
+                if result.groups.iter().all(|g| g.files.is_empty()) && result.ok.is_none() && !result.info.record {
                     continue;
                 }
                 results.push(result);
             }
+        }
         }
         results.sort_by(|a, b| b.stamp.cmp(&a.stamp));
         tests.push(IndexedTest {
@@ -1051,7 +951,7 @@ pub fn tree_snapshot(index: &IndexedProject) -> Value {
                 .map(|r| {
                     serde_json::json!({
                         "stamp": r.stamp,
-                        "ok": r.ok,
+                        "ok": r.ok,"outcome":r.outcome(),
                         "file_count": r.file_count(),
                         "groups": r.groups.iter().map(group_snapshot).collect::<Vec<_>>(),
                     })
@@ -1101,6 +1001,7 @@ mod tests {
             output_id: "docs".into(),
         };
         let mut result = IndexedResult {
+            info: Default::default(),
             stamp: "run".into(),
             ok: Some(true),
             groups: vec![IndexedGroup {
@@ -1144,6 +1045,7 @@ mod tests {
             output_id: "reports".into(),
         };
         let result = IndexedResult {
+            info: Default::default(),
             stamp: "run".into(),
             ok: Some(true),
             groups: vec![IndexedGroup {
@@ -1534,4 +1436,15 @@ mod tests {
         assert_eq!(doc.tests[0].id, "scope-serial-monitor");
         fs::remove_dir_all(&root).ok();
     }
+}
+
+#[test]
+fn global_product_evidence(){
+    let mut r=IndexedResult{info:Default::default(),stamp:String::new(),ok:Some(true),groups:vec![]};
+    assert_eq!(r.product_label(),"unknown");
+    r.info.product="FAIL".into();assert_eq!(r.product_label(),"fail");
+    r.info.execution="completed".into();r.info.product="PASS".into();r.info.validation="PASS".into();r.info.record=true;
+    r.info.mode="simulation".into();assert_eq!(r.product_label(),"unknown");
+    r.info.mode="hardware".into();assert_eq!(r.product_label(),"pass");
+    r.info.missing.push("a".into());assert_eq!(r.product_label(),"unknown");
 }

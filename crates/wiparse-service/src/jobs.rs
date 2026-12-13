@@ -2,7 +2,7 @@ use crate::storage::{atomic_json, file_hash, safe_input};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap,BTreeMap},
     fs,
     io::{Read, Write},
     path::PathBuf,
@@ -36,7 +36,7 @@ struct Lease {
 }
 pub struct State {
     root: PathBuf,
-    jobs: HashMap<String, Job>,
+    jobs: BTreeMap<String, Job>,
     cancel: HashMap<String, Arc<AtomicBool>>,
     leases: HashMap<String, Lease>,
     epoch: String,
@@ -58,14 +58,31 @@ impl State {
         } else {
             p.with_extension("json.bak")
         };
-        let mut jobs: HashMap<String, Job> = if source.exists() {
+        let mut jobs: BTreeMap<String, Job> = if source.exists() {
             serde_json::from_slice(&fs::read(source).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?
         } else {
-            HashMap::new()
+            BTreeMap::new()
         };
-        for j in jobs.values_mut() {
+        // jobs.json is the legacy checkpoint. Atomically committed records supersede
+        // individual entries. A leftover staging or backup file is never replayed.
+        let records = root.join("job-state");
+        fs::create_dir_all(&records).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(&records).map_err(|e|e.to_string())? {
+            let path = entry.map_err(|e|e.to_string())?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+            let job: Job = serde_json::from_reader(fs::File::open(&path).map_err(|e|e.to_string())?)
+                .map_err(|e|e.to_string())?;
+            if path.file_stem().and_then(|s| s.to_str()) != Some(&job.id) {
+                return Err("SERVICE.INVALID_JOB_RECORD".into());
+            }
+            jobs.insert(job.id.clone(), job);
+        }
+        let mut interrupted = Vec::new();
+        for (id, j) in jobs.iter_mut() {
+            if id != &j.id { return Err("SERVICE.INVALID_JOB_RECORD".into()); }
             if matches!(j.state.as_str(), "queued" | "running" | "cancelling") {
+                interrupted.push(j.id.clone());
                 j.state = "unknown".into();
                 j.error = Some("SERVICE.INTERRUPTED".into());
             }
@@ -78,13 +95,21 @@ impl State {
             epoch: uuid::Uuid::new_v4().to_string(),
             storage_fault: AtomicBool::new(false),
         };
-        s.persist()?;
+        if !p.exists() { s.persist()?; }
+        for id in interrupted { s.persist_job(&id)?; }
         Ok(s)
+    }
+    fn persist_job(&self, id: &str) -> Result<(), String> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return Err("SERVICE.INVALID_JOB_ID".into()); }
+        let job = self.jobs.get(id).ok_or("SERVICE.UNKNOWN_JOB")?;
+        let result = atomic_json(&self.root.join("job-state").join(format!("{id}.json")), job);
+        if result.is_err() { self.storage_fault.store(true, Ordering::SeqCst); }
+        result
     }
     fn persist(&self) -> Result<(), String> {
         let result = atomic_json(
             &self.root.join("jobs.json"),
-            &serde_json::to_value(&self.jobs).map_err(|e| e.to_string())?,
+            &self.jobs,
         );
         if result.is_err() {
             self.storage_fault.store(true, Ordering::SeqCst);
@@ -111,7 +136,7 @@ pub fn invoke(shared: &Arc<Mutex<State>>, v: &Value) -> Result<Value, String> {
         .load(Ordering::SeqCst)
         && !matches!(
             method,
-            "job.get"
+            "job.get" | "job.list"
                 | "job.cancel"
                 | "system.capabilities"
                 | "device.capabilities"
@@ -148,7 +173,7 @@ pub fn invoke(shared: &Arc<Mutex<State>>, v: &Value) -> Result<Value, String> {
         }
         "system.capabilities" => {
             return Ok(
-                json!({"schema_version":"wiparse.automation/1","implemented":["capture.correlate_window","wave.analyze","protocol.decode","check.evaluate","stream.validate","uart.capture","device.capabilities","device.lease.acquire","device.lease.release","job.get","job.cancel","time.mapping.fit","time.mapping.convert"],"industrial_approved":false,"unsupported":["dongle.capture.binary","instrument.output.control","scope.armed.verified","protocol.streaming"],"protocols":["uart","i2c","spi","i2s","ddsss","usb_pd","scp","ufcs"],"protocol_mode":"bounded_offline","legacy_instrument_owner":"GUI; not migrated to service"}),
+                json!({"schema_version":"wiparse.automation/1","implemented":["capture.correlate_window","wave.analyze","protocol.decode","check.evaluate","stream.validate","uart.capture","device.capabilities","device.lease.acquire","device.lease.release","job.get","job.list","job.cancel","time.mapping.fit","time.mapping.convert"],"industrial_approved":false,"unsupported":["dongle.capture.binary","instrument.output.control","scope.armed.verified","protocol.streaming"],"protocols":["uart","i2c","spi","i2s","ddsss","usb_pd","scp","ufcs"],"protocol_mode":"bounded_offline","legacy_instrument_owner":"GUI; not migrated to service"}),
             )
         }
         "device.capabilities" => {
@@ -163,6 +188,24 @@ pub fn invoke(shared: &Arc<Mutex<State>>, v: &Value) -> Result<Value, String> {
             let l: Limits =
                 serde_json::from_value(p["limits"].clone()).map_err(|e| e.to_string())?;
             return Ok(serde_json::to_value(evaluate(&m, &l)).unwrap());
+        }
+        "job.list" => {
+            let limit = match p.get("limit") {
+                None => 50,
+                Some(v) => v.as_u64().filter(|n| (1..=200).contains(n)).ok_or("JOB.INVALID_LIMIT")?,
+            } as usize;
+            let after = p.get("after").map(|v| v.as_str().ok_or("JOB.INVALID_CURSOR")).transpose()?.unwrap_or("");
+            let s = shared.lock().map_err(|_| "SERVICE.LOCK")?;
+            let mut ids:Vec<_>=s.jobs.range::<str,_>((std::ops::Bound::Excluded(after),std::ops::Bound::Unbounded))
+                .take(limit+1).map(|(id,_)|id).collect();
+            let more = ids.len() > limit;
+            ids.truncate(limit);
+            let next = if more { ids.last().copied() } else { None };
+            let rows: Vec<_> = ids.iter().map(|id| {
+                let j = &s.jobs[*id];
+                json!({"id": j.id, "method": j.method, "state": j.state})
+            }).collect();
+            return Ok(json!({"jobs":rows, "next":next}));
         }
         "job.get" => {
             let s = shared.lock().map_err(|_| "SERVICE.LOCK")?;
@@ -184,7 +227,7 @@ pub fn invoke(shared: &Arc<Mutex<State>>, v: &Value) -> Result<Value, String> {
                 return Ok(json!({"job_id":id,"state":s.jobs[id].state}));
             }
             s.jobs.get_mut(id).unwrap().cancel_requested = true;
-            s.persist()?;
+            s.persist_job(id)?;
             return Ok(json!({"job_id":id,"state":s.jobs[id].state,"cancel_requested":true}));
         }
         "device.lease.acquire" => {
@@ -372,7 +415,7 @@ pub fn invoke(shared: &Arc<Mutex<State>>, v: &Value) -> Result<Value, String> {
         cancel_requested: false,
     };
     s.jobs.insert(id.clone(), j);
-    if let Err(e) = s.persist() {
+    if let Err(e) = s.persist_job(&id) {
         s.jobs.remove(&id);
         return Err(e);
     }
@@ -387,7 +430,7 @@ pub fn invoke(shared: &Arc<Mutex<State>>, v: &Value) -> Result<Value, String> {
             let valid = method != "uart.capture"
                 || verify_lease(&s, p["resource"].as_str().unwrap_or(""), &p).is_ok();
             s.jobs.get_mut(&result_id).unwrap().state = "running".into();
-            let persisted = s.persist().is_ok();
+            let persisted = s.persist_job(&result_id).is_ok();
             valid && persisted
         };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -421,7 +464,7 @@ pub fn invoke(shared: &Arc<Mutex<State>>, v: &Value) -> Result<Value, String> {
             }
         }
         s.cancel.remove(&result_id);
-        if let Err(e) = s.persist() {
+        if let Err(e) = s.persist_job(&result_id) {
             eprintln!("DATA.JOB_COMMIT_FAILED: {e}");
             s.jobs.get_mut(&result_id).unwrap().state = "unknown".into();
         }
@@ -823,6 +866,72 @@ mod tests {
             .jobs
             .values()
             .all(|j| j.state == "unknown" && j.error.as_deref() == Some("SERVICE.INTERRUPTED")));
+    }
+    #[test]
+    fn global_history_scale(){
+        for count in [1000,10000,100000]{
+            let dir=Sandbox::new();
+            let mut s=State::open(dir.0.clone()).unwrap();
+            for i in 0..count{
+                let id=format!("{i:06}");
+                s.jobs.insert(id.clone(),Job{id:id.clone(),command_id:id,method:"offline".into(),params:Value::Null,state:"done".into(),result:Value::Null,error:None,cancel_requested:false});
+            }
+            let state=Arc::new(Mutex::new(s));let mut cursor=String::new();let mut n=0;
+            let (mut queries,mut cancelled,mut baseline)=(vec![],vec![],vec![]);
+            for _ in 0..20{
+                let now=Instant::now();let s=state.lock().unwrap();let mut ids:Vec<_>=s.jobs.keys().collect();ids.sort_unstable();std::hint::black_box(&ids);baseline.push(now.elapsed().as_micros());
+            }
+            loop{
+                let now=Instant::now();
+                let v=api(&state,"job.list",json!({"limit":50,"after":cursor})).unwrap();
+                queries.push(now.elapsed().as_micros());
+                for j in v["jobs"].as_array().unwrap(){assert_eq!(j["id"],format!("{n:06}"));n+=1;}
+                let now=Instant::now();let _=api(&state,"job.cancel",json!({"job_id":"000000","id":"000000"}));cancelled.push(now.elapsed().as_nanos());
+                let Some(next)=v["next"].as_str() else{break};cursor=next.to_owned();
+            }
+            assert_eq!(n,count);
+            for (name,mut v) in [("old_id_scan_us",baseline),("list_us",queries),("terminal_cancel_ns",cancelled)]{v.sort_unstable();println!("history={n} {name} p50={} p95={}",v[v.len()/2],v[v.len()*95/100]);}
+        }
+    }
+    #[test]
+    fn incremental_record_cost_and_legacy_recovery() {
+        for count in [1, 128, 1024] {
+            let dir = Sandbox::new();
+            let mut s = State::open(dir.0.clone()).unwrap();
+            for i in 0..count {
+                let id = format!("job-{i:04}");
+                s.jobs.insert(id.clone(), Job { id: id.clone(), command_id: id, method: "analysis".into(),
+                    params: Value::Null, state: "done".into(), result: json!("x".repeat(1024)), error: None, cancel_requested: false });
+            }
+            s.persist().unwrap();
+            let old = fs::read(dir.0.join("jobs.json")).unwrap();
+            s.jobs.get_mut("job-0000").unwrap().state = "running".into();
+            let mut times = Vec::new();
+            for _ in 0..20 {
+                let t = Instant::now();
+                s.persist_job("job-0000").unwrap();
+                times.push(t.elapsed().as_micros());
+            }
+            times.sort_unstable();
+            let delta = fs::metadata(dir.0.join("job-state/job-0000.json")).unwrap().len();
+            assert_eq!(fs::read(dir.0.join("jobs.json")).unwrap(), old);
+            let t = Instant::now();
+            let reopened = State::open(dir.0.clone()).unwrap();
+            println!("history={count} checkpoint={} record={delta} write_p95_us={} reopen_us={}", old.len(), times[18], t.elapsed().as_micros());
+            assert_eq!(reopened.jobs.len(), count);
+            assert_eq!(reopened.jobs["job-0000"].state, "unknown");
+            assert!(reopened.cancel.is_empty());
+            let state = Arc::new(Mutex::new(reopened));
+            let mut cursor = String::new();
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                let page = api(&state, "job.list", json!({"limit":37, "after":cursor})).unwrap();
+                for row in page["jobs"].as_array().unwrap() { assert!(seen.insert(row["id"].as_str().unwrap().to_owned())); }
+                let Some(next) = page["next"].as_str() else { break };
+                cursor = next.to_owned();
+            }
+            assert_eq!(seen.len(), count);
+        }
     }
     #[test]
     fn fencing_conflict_and_expiry() {

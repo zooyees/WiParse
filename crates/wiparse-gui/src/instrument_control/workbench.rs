@@ -151,9 +151,9 @@ impl InstrumentControlPanel {
     fn measurement_actions(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens, index: usize) {
         let id = self.devices[index].id;
         action_group(ui, 3, |ui| {
-            if action(ui, t, text(lang, "读取", "Read"), true).clicked() {
-                self.measurement_pending.insert(id);
-                let _ = self.tx.send(Job::Measure(id));
+            let waiting=self.measurement_pending.contains(&id);
+            if action_enabled(ui,t,if waiting{text(lang,"读取中","Reading")}else{text(lang,"读取","Read")},true,!waiting).clicked(){
+                let _=self.try_job(Job::Measure(id));
             }
             let acquiring = self.devices[index].acquiring;
             if !acquiring {
@@ -216,7 +216,7 @@ impl InstrumentControlPanel {
         section(
             ui,
             t,
-            text(lang, "实测读数", "Measured readings"),
+            self.reading_caption(id,lang),
             "",
             |ui| {
                 if kind == InstrumentKind::Oscilloscope {
@@ -308,11 +308,7 @@ impl InstrumentControlPanel {
                     self.measurement_actions(ui, lang, t, index);
                 }
                 ui.add_space(4.0);
-                if let Some(sample) = self
-                    .samples
-                    .iter()
-                    .filter(|s| s.resource == self.devices[index].resource)
-                    .last()
+                if let Some(sample) = self.samples.last(id)
                 {
                     ui.label(
                         RichText::new(format!(
@@ -346,8 +342,8 @@ impl InstrumentControlPanel {
                     ui.label(
                         RichText::new(text(
                             lang,
-                            "点击读取以获得实测值。",
-                            "Measure once to display an actual reading.",
+                            "点击读取以获得当前会话的读数。",
+                            "Measure once to display a session reading.",
                         ))
                         .color(t.text_muted)
                         .size(11.0),
@@ -417,6 +413,12 @@ impl InstrumentControlPanel {
             "",
             |ui| {
                 let d = &self.devices[index];
+                if self.display_address(d)!=d.resource{
+                    ui.label(format!("{} · {}",text(lang,"所选地址","Selected resource"),self.display_address(d)));
+                }
+                if matches!(kind,InstrumentKind::Oscilloscope|InstrumentKind::DcSource){
+                    ui.label(format!("{} {} · {} {}",text(lang,"驱动声明通道","Driver channels"),d.capabilities.channels,text(lang,"面板通道","Panel channels"),panel_channels(d)));
+                }
                 for (label, value) in [
                     (
                         text(lang, "制造商", "Manufacturer"),
@@ -601,17 +603,17 @@ mod tests {
             values.iter().all(|t| t.galley.rows.len() == 1),
             "numbers must not split across lines"
         );
-        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.accent && (r.rect.width()-104.0).abs()<1.0)), "start button must have toolbar size");
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.accent_fill && (r.rect.width()-104.0).abs()<1.0)), "start button must have toolbar size");
         panel.on_exit();
     }
 
     #[test]
     fn clearing_one_instrument_preserves_other_instrument_history() {
         let mut panel = InstrumentControlPanel::new(&AppConfig::default());
-        panel.samples.push(Sample::value("A", "Voltage", 5.0, "V"));
-        panel.samples.push(Sample::value("B", "Voltage", 9.0, "V"));
-        panel.samples.push(Sample::value("A", "Current", 1.0, "A"));
-        panel.samples.push(Sample::value("B", "Current", 2.0, "A"));
+        panel.samples.push(1,Sample::value("A", "Voltage", 5.0, "V"));
+        panel.samples.push(2,Sample::value("B", "Voltage", 9.0, "V"));
+        panel.samples.push(1,Sample::value("A", "Current", 1.0, "A"));
+        panel.samples.push(2,Sample::value("B", "Current", 2.0, "A"));
         for id in [1, 2] {
             panel.latest.insert(
                 (id, "Voltage".into()),
@@ -623,7 +625,7 @@ mod tests {
             );
         }
         panel.clear_device_samples(1, "A");
-        let remaining: Vec<_> = panel.samples.iter().collect();
+        let remaining: Vec<_> = panel.samples.all_rows().collect();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().all(|s| s.resource == "B"));
         assert_eq!(remaining[0].value, Some(9.0));
@@ -761,7 +763,7 @@ mod tests {
                     }],
                 );
             }
-            let jobs: Vec<_> = rx.try_iter().collect();
+            let jobs: Vec<_> = rx.try_iter().flat_map(dispatch::unpack).collect();
             assert_eq!(jobs.len(), 2);
             assert!(
                 matches!(&jobs[0], Job::Command { command: ControlCommand::DongleSetLink { host, i2c_port: 4444, .. }, .. } if host == "192.0.2.42")
@@ -989,7 +991,7 @@ mod tests {
                 }],
             );
         }
-        let jobs: Vec<_> = rx.try_iter().collect();
+        let jobs: Vec<_> = rx.try_iter().flat_map(dispatch::unpack).collect();
         assert_eq!(jobs.len(), 2);
         assert!(
             matches!(&jobs[0],Job::Command{command:ControlCommand::SourceVoltage{channel:3,value},..} if *value==18.0)
@@ -1011,7 +1013,7 @@ mod tests {
         panel.handle_event(
             &ctx,
             Event::Error {
-                id: Some(1),
+                op:Op::Other,id: Some(1),
                 job_id: None,
                 message: "SIM timeout".into(),
             },

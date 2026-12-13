@@ -30,13 +30,12 @@ enum AngleMode {
 }
 
 fn parse_byte_sequence(input: &str, base: ByteBase) -> Result<Vec<u8>, String> {
-    let normalized = input.replace([',', ';'], " ");
-    let tokens: Vec<&str> = normalized.split_whitespace().collect();
-    if tokens.is_empty() {
+    let mut tokens = input.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|s| !s.is_empty()).peekable();
+    if tokens.peek().is_none() {
         return Err("输入不能为空 / Input cannot be empty".into());
     }
     tokens
-        .into_iter()
         .map(|token| {
             let (digits, radix) = if let Some(rest) = token
                 .strip_prefix("0x")
@@ -71,15 +70,18 @@ fn utf8_to_bytes(input: &str, base: ByteBase) -> Result<String, String> {
     if input.is_empty() {
         return Err("输入不能为空 / Input cannot be empty".into());
     }
-    Ok(input
-        .as_bytes()
-        .iter()
-        .map(|byte| match base {
-            ByteBase::Decimal => byte.to_string(),
-            ByteBase::Hex => format!("{byte:02X}"),
-        })
-        .collect::<Vec<_>>()
-        .join(" "))
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.try_reserve(input.len().saturating_mul(match base { ByteBase::Decimal => 4, ByteBase::Hex => 3 }))
+        .map_err(|_| "Insufficient memory for byte conversion")?;
+    for (index, byte) in input.bytes().enumerate() {
+        if index != 0 { out.push(' '); }
+        match base {
+            ByteBase::Decimal => write!(out, "{byte}"),
+            ByteBase::Hex => write!(out, "{byte:02X}"),
+        }.expect("formatting into a String");
+    }
+    Ok(out)
 }
 
 fn parse_i128_radix(input: &str, source_base: u32) -> Result<i128, String> {
@@ -166,6 +168,7 @@ fn convert_radix(input: &str, source_base: u32, target_base: u32) -> Result<Stri
 struct ExprParser<'a> {
     input: &'a str,
     position: usize,
+    depth: usize,
     angle_mode: AngleMode,
 }
 
@@ -174,6 +177,7 @@ impl<'a> ExprParser<'a> {
         Self {
             input,
             position: 0,
+            depth: 0,
             angle_mode,
         }
     }
@@ -227,13 +231,16 @@ impl<'a> ExprParser<'a> {
     }
 
     fn unary(&mut self) -> Result<f64, String> {
-        if self.consume('+') {
-            self.unary()
-        } else if self.consume('-') {
-            finite(-self.unary()?)
-        } else {
-            self.power()
+        if self.depth >= 48 { return Err("表达式嵌套太深 / Expression nesting limit".into()); }
+        let mut negate = false;
+        loop {
+            if self.consume('-') { negate = !negate; }
+            else if !self.consume('+') { break; }
         }
+        self.depth += 1;
+        let value = self.power();
+        self.depth -= 1;
+        value.map(|n| if negate { -n } else { n })
     }
 
     fn power(&mut self) -> Result<f64, String> {
@@ -475,10 +482,12 @@ fn evaluate_expression(input: &str, angle_mode: AngleMode) -> Result<f64, String
     if input.trim().is_empty() {
         return Err("表达式不能为空 / Expression cannot be empty".into());
     }
+    if input.len() > 256 * 1024 { return Err("表达式过长 / Expression too long".into()); }
     ExprParser::new(input, angle_mode).parse()
 }
 
 pub struct ConverterPanel {
+    stale:[bool;3],
     tab: ConverterTab,
     byte_direction: ByteDirection,
     byte_base: ByteBase,
@@ -498,7 +507,7 @@ pub struct ConverterPanel {
 
 impl ConverterPanel {
     pub(crate) fn api_snapshot_matches(&self, snapshot:&Value)->bool {
-        snapshot["tab"].as_str()==Some(format!("{:?}",self.tab).as_str())
+        snapshot["stale"]==serde_json::json!(self.stale) && snapshot["tab"].as_str()==Some(format!("{:?}",self.tab).as_str())
             && snapshot["radix_input"].as_str()==Some(self.radix_input.as_str())
             && snapshot["source_base"].as_u64()==Some(self.source_base as u64)
             && snapshot["target_base"].as_u64()==Some(self.target_base as u64)
@@ -511,7 +520,7 @@ impl ConverterPanel {
     pub(crate) fn ai_summary(&self) -> Value {
         let clip = |text: &str, limit: usize| text.chars().take(limit).collect::<String>();
         json!({
-            "tab": format!("{:?}", self.tab),
+            "stale":self.stale,"input_modes":format!("{:?}/{:?}/{:?}",self.angle_mode,self.byte_direction,self.byte_base),"tab": format!("{:?}", self.tab),
             "byte_input": clip(&self.byte_input, 120),
             "byte_result": clip(&self.byte_result, 120),
             "byte_error": self.byte_error.as_ref().map(|error| clip(error, 120)),
@@ -528,7 +537,7 @@ impl ConverterPanel {
 
     pub fn new() -> Self {
         Self {
-            tab: ConverterTab::Ascii,
+            stale:[false;3],tab: ConverterTab::Ascii,
             byte_direction: ByteDirection::TextToBytes,
             byte_base: ByteBase::Decimal,
             byte_input: "Hello".into(),
@@ -548,7 +557,7 @@ impl ConverterPanel {
 
     pub(crate) fn api_get(&self) -> serde_json::Value {
         serde_json::json!({
-            "tab": format!("{:?}", self.tab),
+            "stale":self.stale,"input_modes":format!("{:?}/{:?}/{:?}",self.angle_mode,self.byte_direction,self.byte_base),"tab": format!("{:?}", self.tab),
             "radix_input": self.radix_input,
             "source_base": self.source_base,
             "target_base": self.target_base,
@@ -584,6 +593,10 @@ impl ConverterPanel {
                 _ => self.tab,
             };
         }
+        if fields.get("expression").is_some(){self.expression_result.clear();self.expression_error=None;self.stale[2]=true;}
+        if fields.get("byte_input").is_some(){self.byte_result.clear();self.byte_error=None;self.stale[0]=true;}
+        if ["radix_input","source_base","target_base"].iter().any(|k|fields.get(*k).is_some()){self.radix_result.clear();self.radix_error=None;self.stale[1]=true;}
+        self.stale[match self.tab{ConverterTab::Ascii=>0,ConverterTab::Radix=>1,ConverterTab::Scientific=>2}]=false;
         match self.tab {
             ConverterTab::Radix => match convert_radix(&self.radix_input, self.source_base, self.target_base)
             {
@@ -666,28 +679,31 @@ impl ConverterPanel {
     }
 
     fn ascii_ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
+        let mut changed=false;
         ui.horizontal(|ui| {
-            ui.selectable_value(
+            changed |= ui.selectable_value(
                 &mut self.byte_direction,
                 ByteDirection::TextToBytes,
                 text(lang, "字符串 → 字节", "Text → bytes"),
-            );
-            ui.selectable_value(
+            ).changed();
+            changed |= ui.selectable_value(
                 &mut self.byte_direction,
                 ByteDirection::BytesToText,
                 text(lang, "字节 → 字符串", "Bytes → text"),
-            );
+            ).changed();
         });
         ui.horizontal(|ui| {
             ui.label(text(lang, "显示/输入基数", "Byte base"));
-            ui.selectable_value(&mut self.byte_base, ByteBase::Decimal, "DEC");
-            ui.selectable_value(&mut self.byte_base, ByteBase::Hex, "HEX");
+            changed |= ui.selectable_value(&mut self.byte_base, ByteBase::Decimal, "DEC").changed();
+            changed |= ui.selectable_value(&mut self.byte_base, ByteBase::Hex, "HEX").changed();
         });
-        ui.add_sized(
+        changed |= ui.add_sized(
             [ui.available_width(), 58.0],
             egui::TextEdit::multiline(&mut self.byte_input),
-        );
+        ).changed();
+        if changed{self.stale[0]=true;self.byte_result.clear();self.byte_error=None;}
         if ui_theme::accent_button(ui, t, text(lang, "转换", "Convert")).clicked() {
+            self.stale[0]=false;
             let result = match self.byte_direction {
                 ByteDirection::TextToBytes => utf8_to_bytes(&self.byte_input, self.byte_base),
                 ByteDirection::BytesToText => bytes_to_utf8(&self.byte_input, self.byte_base),
@@ -703,6 +719,7 @@ impl ConverterPanel {
                 }
             }
         }
+        if self.stale[0]{ui.small(crate::converter::text(lang,"输入已修改，待计算","Changed · recalculate"));}
         error(ui, self.byte_error.as_deref());
         result_box(ui, t, &self.byte_result);
         note(
@@ -717,14 +734,17 @@ impl ConverterPanel {
     }
 
     fn radix_ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
+        let mut changed=false;
         ui.horizontal(|ui| {
             ui.label(text(lang, "源进制", "Source base"));
-            ui.add(egui::DragValue::new(&mut self.source_base).range(2..=36));
+            changed |= ui.add(egui::DragValue::new(&mut self.source_base).range(2..=36)).changed();
             ui.label(text(lang, "目标进制", "Target base"));
-            ui.add(egui::DragValue::new(&mut self.target_base).range(2..=36));
+            changed |= ui.add(egui::DragValue::new(&mut self.target_base).range(2..=36)).changed();
         });
-        ui.text_edit_singleline(&mut self.radix_input);
+        changed |= ui.text_edit_singleline(&mut self.radix_input).changed();
+        if changed{self.stale[1]=true;self.radix_result.clear();self.radix_error=None;}
         if ui_theme::accent_button(ui, t, text(lang, "转换", "Convert")).clicked() {
+            self.stale[1]=false;
             match convert_radix(&self.radix_input, self.source_base, self.target_base) {
                 Ok(result) => {
                     self.radix_result = result;
@@ -736,6 +756,7 @@ impl ConverterPanel {
                 }
             }
         }
+        if self.stale[1]{ui.small(crate::converter::text(lang,"输入已修改，待计算","Changed · recalculate"));}
         error(ui, self.radix_error.as_deref());
         result_box(ui, t, &self.radix_result);
         if let Ok(value) = parse_i128_radix(&self.radix_input, self.source_base) {
@@ -760,19 +781,22 @@ impl ConverterPanel {
     }
 
     fn scientific_ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
+        let mut changed=false;
         ui.horizontal(|ui| {
             ui.label(text(lang, "角度模式", "Angle mode"));
-            ui.selectable_value(&mut self.angle_mode, AngleMode::Radians, "RAD");
-            ui.selectable_value(&mut self.angle_mode, AngleMode::Degrees, "DEG");
+            changed |= ui.selectable_value(&mut self.angle_mode, AngleMode::Radians, "RAD").changed();
+            changed |= ui.selectable_value(&mut self.angle_mode, AngleMode::Degrees, "DEG").changed();
         });
         let response = ui.add_sized(
             [ui.available_width(), 54.0],
             egui::TextEdit::multiline(&mut self.expression),
-        );
-        scientific_keypad(ui, &mut self.expression, lang, t);
+        );changed|=response.changed();
+        let before=self.expression.clone();scientific_keypad(ui, &mut self.expression, lang, t);changed|=before!=self.expression;
         let enter = response.has_focus()
             && ui.input(|input| input.key_pressed(egui::Key::Enter) && !input.modifiers.shift);
+        if changed{self.stale[2]=true;self.expression_result.clear();self.expression_error=None;}
         if ui_theme::accent_button(ui, t, text(lang, "计算", "Calculate")).clicked() || enter {
+            self.stale[2]=false;
             match evaluate_expression(&self.expression, self.angle_mode) {
                 Ok(result) => {
                     self.expression_result = format!("{result:.12}");
@@ -784,6 +808,7 @@ impl ConverterPanel {
                 }
             }
         }
+        if self.stale[2]{ui.small(crate::converter::text(lang,"输入已修改，待计算","Changed · recalculate"));}
         error(ui, self.expression_error.as_deref());
         result_box(ui, t, &self.expression_result);
         note(
@@ -944,6 +969,26 @@ mod tests {
     }
 
     #[test]
+    fn expression_resource_limits_preserve_shallow_inputs() {
+        for expr in ["(".repeat(1000) + "1" + &")".repeat(1000), "1^".repeat(1000) + "1"] {
+            assert!(evaluate_expression(&expr, AngleMode::Degrees).is_err());
+        }
+        assert_eq!(evaluate_expression(&("-".repeat(6000) + "2^3^2"), AngleMode::Degrees).unwrap(),512.);
+    }
+
+    #[test]
+    fn byte_conversion_resource_samples() {
+        for len in [16, 65536, 1048576] {
+            let input = "A".repeat(len);
+            let start = std::time::Instant::now();
+            let result = utf8_to_bytes(&input, ByteBase::Hex).unwrap();
+            let encode_us = start.elapsed().as_micros();
+            let start = std::time::Instant::now();
+            assert_eq!(bytes_to_utf8(&result, ByteBase::Hex).unwrap(), input);
+            println!("converter input={len} output={} encode_us={encode_us} decode_us={}", result.len(), start.elapsed().as_micros());
+        }
+    }
+    #[test]
     fn expression_precedence_unary_power_and_scientific_notation() {
         close(
             evaluate_expression("2+3*4", AngleMode::Radians).unwrap(),
@@ -1051,6 +1096,7 @@ impl ConverterPanel{
    Some("scientific")=>{self.tab=ConverterTab::Scientific;self.expression=f["expression"].as_str().unwrap_or("").into();self.angle_mode=if f["angle_mode"]=="degrees"{AngleMode::Degrees}else{AngleMode::Radians};evaluate_expression(&self.expression,self.angle_mode).map(|v|v.to_string())},
    Some("radix")=>{self.tab=ConverterTab::Radix;self.radix_input=f["input"].as_str().unwrap_or("").into();self.source_base=f["source_base"].as_u64().unwrap_or(10) as u32;self.target_base=f["target_base"].as_u64().unwrap_or(16) as u32;convert_radix(&self.radix_input,self.source_base,self.target_base)},
    Some("ascii")=>{self.tab=ConverterTab::Ascii;self.byte_input=f["input"].as_str().unwrap_or("").into();self.byte_base=if f["base"]=="decimal"{ByteBase::Decimal}else{ByteBase::Hex};self.byte_direction=if f["direction"]=="bytes_to_text"{ByteDirection::BytesToText}else{ByteDirection::TextToBytes};match self.byte_direction{ByteDirection::TextToBytes=>utf8_to_bytes(&self.byte_input,self.byte_base),ByteDirection::BytesToText=>bytes_to_utf8(&self.byte_input,self.byte_base)}},_=>Err("未知转换工具".into())};
-  match result{Ok(value)=>{self.expression_error=None;self.radix_error=None;self.byte_error=None;match self.tab{ConverterTab::Scientific=>self.expression_result=value.clone(),ConverterTab::Radix=>self.radix_result=value.clone(),ConverterTab::Ascii=>self.byte_result=value.clone()};serde_json::json!({"ok":true,"data":{"input":f,"result":value,"calculation_only":true}})},Err(error)=>serde_json::json!({"ok":false,"error":error})}
+  match self.tab{ConverterTab::Ascii=>{self.byte_result.clear();self.byte_error=result.as_ref().err().cloned();self.stale[0]=false;},ConverterTab::Radix=>{self.radix_result.clear();self.radix_error=result.as_ref().err().cloned();self.stale[1]=false;},ConverterTab::Scientific=>{self.expression_result.clear();self.expression_error=result.as_ref().err().cloned();self.stale[2]=false;}}
+  match result{Ok(value)=>{match self.tab{ConverterTab::Scientific=>self.expression_result=value.clone(),ConverterTab::Radix=>self.radix_result=value.clone(),ConverterTab::Ascii=>self.byte_result=value.clone()};serde_json::json!({"ok":true,"data":{"input":f,"result":value,"calculation_only":true}})},Err(error)=>serde_json::json!({"ok":false,"error":error})}
  }
 }

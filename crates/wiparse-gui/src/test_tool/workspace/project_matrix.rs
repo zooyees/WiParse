@@ -7,7 +7,21 @@ fn display_value(value: &Value) -> String {
     }
 }
 
+pub(super) fn item_key(id:&Value,run:&Value,h:&Value)->String{
+    json!([id,run,h["attempt"],h["attempt_id"],h["result_ref"],h["config_sha256"]]).to_string()
+}
 impl Workspace {
+    pub(super) fn accepts_detail(&self,d:&Value)->bool{
+        let matrix=&self.snapshot["matrix"];
+        let Some(h)=matrix["items"].as_array().into_iter().flatten().find(|h|h["id"]==self.matrix_current) else{return false;};
+        h["result_ref"].as_str().is_some_and(|s|!s.is_empty()) && self.result_key==item_key(&h["id"],&matrix["run_id"],h)
+            && d["config_id"]==h["id"] && d["run_id"]==matrix["run_id"] && d["attempt"]==h["attempt"]
+            && d["result_ref"]==h["result_ref"] && (d["available"]!=true || (d["value"]["item_id"]==h["id"]
+                && d["value"]["run_id"]==matrix["run_id"] && d["value"]["attempt"]==h["attempt"]
+                && d["value"]["config_sha256"]==h["config_sha256"]
+                && (h["attempt_id"].is_null() || h["attempt_id"]==d["value"]["attempt_id"])))
+    }
+
     pub(super) fn merge_drafts(&mut self) {
         if let Some(rows) = self.snapshot["items"].as_array_mut() {
             for (id, row) in &self.drafts {
@@ -83,16 +97,6 @@ fn project_rows(snapshot: &Value, dirty_id: Option<&str>, shared_dirty: bool) ->
 }
 
 impl TestToolPanel {
-    pub fn take_workspace_result(&mut self) -> Option<PathBuf> {
-        let reference = self.workspace.result_ref.take()?;
-        // UI supplies project-relative references; the report tool revalidates them.
-        Some(
-            PathBuf::from(self.data_root_resolved())
-                .join("projects")
-                .join(self.effective_project_id())
-                .join(reference),
-        )
-    }
     pub(super) fn project_save_params(&self) -> Value {
         json!({"value":self.workspace.project_document,"expected_revision":self.workspace.snapshot["project_config"]["revision"],"expected_sha256":self.workspace.snapshot["project_config"]["sha256"]})
     }
@@ -450,7 +454,7 @@ impl TestToolPanel {
         });
         let stale = rows.iter().filter(|r| r["stale"] == true).count();
         if stale > 0 {
-            ui.colored_label(egui::Color32::YELLOW,if zh{format!("{stale} 项旧结论不代表当前配置；当前待测试，历史保留。")}else{format!("{stale} results do not certify current content. Current items are pending; history is retained.")});
+            ui.colored_label(ui.visuals().warn_fg_color,if zh{format!("{stale} 项旧结论不代表当前配置；当前待测试，历史保留。")}else{format!("{stale} results do not certify current content. Current items are pending; history is retained.")});
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = ui_theme::SPACE_SM;
@@ -655,34 +659,44 @@ impl TestToolPanel {
         };
         let historical = &row["historical"];
         let run = self.workspace.snapshot["matrix"]["run_id"].clone();
-        let request_key = format!("{}:{}:{}", row["id"], run, historical["attempt"]);
+        let request_key=item_key(&row["id"],&run,historical);
+        if self.workspace.result_key!=request_key{
+            self.workspace.result_key.clear();
+            self.workspace.result_details=Value::Null;
+        }
         if historical["result_ref"].is_string()
             && self.workspace.result_key != request_key
             && self.workspace.rx.is_none()
         {
-            self.workspace.result_key = request_key;
+            self.workspace.result_key = request_key.clone();
             self.workspace.result_details = Value::Null;
             self.workspace_send(
                 "result.get",
                 json!({"config_id":row["id"],"run_id":run,"attempt":historical["attempt"]}),
             );
         }
+        let mut clicked_ref=None;
         egui::ScrollArea::vertical().id_salt("matrix_detail").show(ui,|ui|{
             ui.heading(row["name"].as_str().unwrap_or(""));ui.weak(row["id"].as_str().unwrap_or(""));
             ui.label(matrix_status_label(row["status"].as_str().unwrap_or("pending"),zh));
-            if row["stale"]==true{ui.colored_label(egui::Color32::YELLOW,if zh{"历史结果已过期：用例或工程共享配置已变化。"}else{"Historical result is stale: item or shared configuration changed."});}
+            if row["stale"]==true{ui.colored_label(ui.visuals().warn_fg_color,if zh{"历史结果已过期：用例或工程共享配置已变化。"}else{"Historical result is stale: item or shared configuration changed."});}
             if historical.is_object(){ui.label(format!("{}: {} · #{}",if zh{"结果来源"}else{"Result source"},display_value(&run),display_value(&historical["attempt"])));ui.label(format!("{} · {}",matrix_status_label(historical["status"].as_str().unwrap_or(""),zh),historical["phase"].as_str().unwrap_or("")));for k in ["message","error_code"]{if let Some(t)=historical[k].as_str().filter(|t|!t.is_empty()){ui.add(egui::Label::new(t).wrap());}}}
             else{ui.label(if zh{"尚未测试。保存并预检后执行；采集计划见用例配置。"}else{"Not tested. Save and preflight to execute; see configuration for the capture plan."});}
-            let details=self.workspace.result_details.clone();
+            let details=&self.workspace.result_details;
+            let details=if self.workspace.result_key==request_key && self.workspace.accepts_detail(details){details}else{
+                if historical["result_ref"].is_string(){ui.weak(if zh{"等待当前项结果 · 可刷新重试"}else{"Waiting for this item · refresh to retry"});}
+                if self.workspace.rx.is_none() && historical["result_ref"].is_string() && ui.button(if zh{"重读结果"}else{"Retry result"}).clicked(){self.workspace.result_key.clear();}
+                &Value::Null
+            };
             if let Some(error)=details["error"].as_str(){ui.colored_label(crate::theme::error_color(ui),error);}
-            if details["available"]!=true {if let Some(reference)=details["result_ref"].as_str(){if ui.link(if zh{"查看未核验的历史原文件"}else{"Inspect unverified historical file"}).clicked(){self.workspace.result_ref=Some(reference.into());}}}
+            if details["available"]!=true {if let Some(reference)=details["result_ref"].as_str(){if ui.link(if zh{"查看未核验的历史原文件"}else{"Inspect unverified historical file"}).clicked(){clicked_ref=Some(reference.to_owned());}}}
             if details["available"]==true{
                 let value=&details["value"];
                 for (key,cn,en) in [("execution_status","执行状态","Execution"),("product_verdict","产品结论","Product verdict"),("verdict","结论","Verdict"),("started_at","开始时间","Started"),("completed_at","完成时间","Completed"),("error_code","错误代码","Error"),("message","说明","Message")]{if !value[key].is_null(){ui.add(egui::Label::new(format!("{}：{}",if zh{cn}else{en},display_value(&value[key]))).wrap());}}
                 let rules=value["rules"]["results"].as_array().or_else(||value["rules"].as_array()).or_else(||value["rule_results"].as_array()).or_else(||value["results"].as_array());
                 if let Some(rules)=rules{ui.separator();ui.strong(if zh{"判定规则 · 实际值 / 限值"}else{"Rules · measured / limits"});for r in rules.iter().take(500){ui.add_space(5.0);ui.label(format!("{} · {}",display_value(&r["id"]).replace('_'," "),display_value(&r["verdict"])));let unit=r["unit"].as_str().unwrap_or("");let bounds=if r["minimum"].is_null()&&r["maximum"].is_null(){String::new()}else{format!(" · {} {} – {}",if zh{"限值"}else{"Limits"},display_value(&r["minimum"]),display_value(&r["maximum"]))};ui.weak(format!("{} {} {unit}{bounds}",if zh{"实际"}else{"Measured"},display_value(&r["measured"])));}}
-                if let Some(reference)=details["result_ref"].as_str(){if ui.link(if zh{"打开本项结果与证据"}else{"Open item result and evidence"}).clicked(){self.workspace.result_ref=Some(reference.into());}}
-                for entry in details["evidence"].as_array().into_iter().flatten(){let label=entry["label"].as_str().unwrap_or("");if entry["available"]==true{if ui.link(label).clicked(){if let Some(reference)=entry["reference"].as_str(){self.workspace.result_ref=Some(reference.into());}}}else{ui.colored_label(egui::Color32::YELLOW,format!("{label} · {}",if zh{"证据缺失或路径无效"}else{"Missing evidence or invalid path"}));}}
+                if let Some(reference)=details["result_ref"].as_str(){if ui.link(if zh{"打开本项结果与证据"}else{"Open item result and evidence"}).clicked(){clicked_ref=Some(reference.to_owned());}}
+                for entry in details["evidence"].as_array().into_iter().flatten(){let label=entry["label"].as_str().unwrap_or("");if entry["available"]==true{if ui.link(label).clicked(){if let Some(reference)=entry["reference"].as_str(){clicked_ref=Some(reference.to_owned());}}}else{ui.colored_label(ui.visuals().warn_fg_color,format!("{label} · {}",if zh{"证据缺失或路径无效"}else{"Missing evidence or invalid path"}));}}
                 ui.collapsing(if zh{"完整结果"}else{"Full result"},|ui|{ui.add(egui::Label::new(serde_json::to_string_pretty(value).unwrap_or_default()).wrap());});
             }
             let m = self.workspace.snapshot["matrix"].clone();
@@ -692,6 +706,15 @@ impl TestToolPanel {
                 }
             });
         });
+        if let Some(reference)=clicked_ref {
+            let details=&self.workspace.result_details;
+            if self.workspace.result_key!=request_key || !self.workspace.accepts_detail(details){return;}
+            let guard=details["result_ref"].as_str().zip(details["result_sha256"].as_str()).map(|(p,h)|(p.replace('\\',"/"),h.to_owned()));
+            let verified=details["available"]==true && row["stale"]!=true && guard.is_some();
+            let mut link=ReportLink::matrix(self,reference,run.as_str().unwrap_or_default(),verified);
+            link.result_guard=guard;
+            self.report_request=Some(link);
+        }
     }
 }
 
@@ -965,4 +988,72 @@ fn matrix_row_pointer_selects_details_without_changing_execution_selection() {
     assert_eq!(p.workspace.matrix_current, "case_010");
     assert_eq!(p.workspace.selected.len(), 1);
     assert!(p.workspace.selected.contains("case_000"));
+}
+
+#[test]
+fn result_details_require_current_item_attempt_and_request(){
+    let mut w=Workspace::default();
+    let h=json!({"id":"A","attempt":1,"attempt_id":"one","result_ref":"results/A.json","config_sha256":"a"});
+    w.snapshot=json!({"matrix":{"run_id":"same","items":[h,{"id":"B"}]}});
+    w.matrix_current="A".into();
+    w.result_key=item_key(&h["id"],&json!("same"),&h);
+    let d=json!({"config_id":"A","run_id":"same","attempt":1,"available":true,"result_ref":h["result_ref"],"value":{"item_id":"A","attempt":1,"attempt_id":"one","run_id":"same","config_sha256":"a"}});
+    assert!(w.accepts_detail(&d));
+    w.matrix_current="B".into();
+    assert!(!w.accepts_detail(&d));
+    w.matrix_current="A".into();
+    w.snapshot["matrix"]["items"][0]["attempt"]=json!(2);
+    assert!(!w.accepts_detail(&d));
+    w.snapshot["matrix"]["items"][0]=h.clone();
+    w.snapshot["matrix"]["items"][0]["result_ref"]=json!("replaced");
+    assert!(!w.accepts_detail(&d));
+    w.snapshot["matrix"]["items"][0]=h;
+    w.result_key.clear();
+    assert!(!w.accepts_detail(&d));
+}
+
+#[test]
+#[ignore="Requires isolated example-smoke and FPGA simulation outputs"]
+fn click_hub_results(){
+    let ctx=egui::Context::default();
+    for matrix in [false,true]{
+        let root=PathBuf::from(std::env::var_os(if matrix{"WIPARSE_FPGA_DATA"}else{"WIPARSE_SMOKE_DATA"}).unwrap());
+        let mut p=super::tests::fixture(0);
+        p.data_root=root.display().to_string();
+        p.project_id="default".into();
+        let label=if matrix{
+            p.select_plugin("fpga-firmware-test".into());
+            let f:Value=serde_json::from_slice(&std::fs::read(root.join("fpga-ui-workspace.json")).unwrap()).unwrap();
+            p.workspace.snapshot=f["workspace"].clone();
+            p.workspace.matrix_current=f["details"]["config_id"].as_str().unwrap().into();
+            p.workspace.result_details=f["details"].clone();
+            p.workspace.result_key=item_key(&f["details"]["config_id"],&f["details"]["run_id"],&f["workspace"]["matrix"]["items"][0]);
+            assert!(p.workspace.accepts_detail(&f["details"]));
+            "Open item result and evidence"
+        }else{
+            p.select_plugin("example-smoke".into());
+            let host="cd284865-7eba-44dd-85c6-b17303fb643c";
+            let mut q=ReportLink::new_run(&p,"example-smoke","ExampleSmoke",host);
+            q.stamp="20261213_143758_125_cd284865".into();
+            p.agent_finished_key=Some(host.into());p.last_result=Some(q);
+            "View run results"
+        };
+        let rows=project_rows(&p.workspace.snapshot,None,false);
+        let mut pos=egui::Pos2::ZERO;
+        for frame in 0..4{
+            let mut input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1100.,2400.))),..Default::default()};
+            if frame>=2{input.events=vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:frame==2,modifiers:egui::Modifiers::default()}];}
+            let paint=ctx.run(input,|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
+                if matrix{p.matrix_details_ui(ui,Lang::En,&rows);}else{p.paint_runner_output(ui,Lang::En,&crate::theme::tokens_for_preference(false));}
+            });});
+            if frame==1{pos=paint.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.job.text==label=>Some(t.pos+egui::vec2(5.,5.)),_=>None}).expect("result link");}
+        }
+        let q=p.take_report_request().expect("click");
+        println!("{label} {} {} {:?} historical={}",q.test,q.stamp,q.reference,q.historical);
+        assert!(!q.historical);
+        let mut report=crate::test_report::TestReportPanel::new(&AppConfig::default());
+        report.follow(q,&root,"default",Lang::En);
+        println!("{}",report.status_text());
+        assert!(report.agent_has_report());
+    }
 }

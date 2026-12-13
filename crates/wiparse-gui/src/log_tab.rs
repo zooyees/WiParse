@@ -139,6 +139,7 @@ pub(crate) struct PaneState {
     pub(crate) filter_apply_at: Option<f64>,
     pub(crate) request_find: bool,
     pub(crate) request_goto: bool,
+    scan_lifetime: Option<Arc<()>>,
     filter_rx: Option<Receiver<FilterScanResult>>,
     filter_busy: bool,
     filter_generation: u64,
@@ -185,6 +186,7 @@ impl Default for PaneState {
             request_find: false,
             request_goto: false,
             filter_rx: None,
+            scan_lifetime: None,
             filter_busy: false,
             filter_generation: 0,
         }
@@ -387,8 +389,6 @@ pub struct LogTabPage {
     /// Lines indexed so far (file tab index build progress).
     pub index_progress: usize,
     backend: TabBackend,
-    ai_visible: bool,
-    ai_toggle_requested: bool,
     case_sensitive: bool,
     panes: Vec<PaneState>,
     selected_pane: usize,
@@ -440,8 +440,6 @@ impl LogTabPage {
             loading: false,
             index_progress: 0,
             backend: TabBackend::Live(LiveLogStore::new()),
-            ai_visible: false,
-            ai_toggle_requested: false,
             case_sensitive: false,
             panes: Vec::new(),
             selected_pane: 0,
@@ -463,6 +461,11 @@ impl LogTabPage {
             file_reload_rx: None,
             filter_dirty: false,
         }
+    }
+
+    pub fn fail_loading(&mut self, message: String) {
+        self.finish_loading();
+        self.edit_status = message;
     }
 
     pub fn display_title(&self) -> String {
@@ -526,6 +529,7 @@ impl LogTabPage {
                 if let Some(rx) = old_reload { while let Ok(ev) = rx.try_recv() { drop(ev); } }
                 for pane in &mut self.panes {
                     pane.filter_rx = None;
+                    pane.scan_lifetime = None;
                     pane.filter_busy = false;
                     pane.clear_sel();
                 }
@@ -854,6 +858,7 @@ impl LogTabPage {
     }
 
     pub fn set_file_store(&mut self, store: Arc<FileLogStore>) {
+        self.edit_status.clear();
         self.backend = TabBackend::File(store);
         self.loading = false;
         self.index_progress = self.line_count();
@@ -917,8 +922,6 @@ impl LogTabPage {
         Ok(serde_json::json!({"view_id":self.view_id,"title":self.display_title(),"first_line":first,"last_line":self.dropped()+self.line_count(),"search_query":pane.filter_applied,"search_pending":pane.filter_busy,"matched_occurrences":pane.find_hits.len(),"matches_truncated":pane.find_truncated,"hit_lines":pane.search_map.iter().take(20).map(|r|*r as u64+first).collect::<Vec<_>>(),"highlighted_line":pane.highlight_master.map(|r|r as u64+first),"line_numbering":"1-based original file / absolute live rows; not selection-relative","follow_latest":pane.scroll_pinned}))
     }
     pub(crate) fn ai_view_id(&self) -> u64 { self.view_id }
-    pub(crate) fn set_ai_visible(&mut self, visible: bool) { self.ai_visible = visible; }
-    pub(crate) fn take_ai_toggle(&mut self) -> bool { std::mem::take(&mut self.ai_toggle_requested) }
     pub(crate) fn ai_selection(&self) -> &str {
         self.panes.first().map(|pane| {
             let text = if pane.search_selection.last_selected_text.is_empty() { &pane.last_selected_text } else { &pane.search_selection.last_selected_text };
@@ -1062,15 +1065,19 @@ impl LogTabPage {
             return;
         }
         let (tx, rx) = crossbeam_channel::unbounded();
+        let lifetime = Arc::new(());
+        let current = Arc::downgrade(&lifetime);
         let generation = if let Some(pane) = self.panes.get_mut(pane_idx) {
             pane.filter_rx = Some(rx);
+            pane.scan_lifetime = Some(lifetime);
             pane.filter_busy = true;
             pane.filter_generation
         } else {
             return;
         };
         thread::spawn(move || {
-            let (hits, truncated) = collect_match_hits(file.as_ref(), &needles, case_sensitive);
+            let (hits, truncated) = wiparse_core::log::collect_match_hits_while(
+                file.as_ref(), &needles, case_sensitive, || current.strong_count() > 0);
             let _ = tx.send(FilterScanResult {
                 generation,
                 hits,
@@ -1099,6 +1106,7 @@ impl LogTabPage {
         if let Some(pane) = self.panes.get_mut(pane_idx) {
             pane.filter_generation = pane.filter_generation.wrapping_add(1);
             pane.filter_rx = None;
+            pane.scan_lifetime = None;
             pane.filter_busy = false;
             if needles.is_empty() {
                 pane.search_map.clear();
@@ -1165,27 +1173,30 @@ impl LogTabPage {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens, receiving: bool) {
         self.poll_background_tasks();
         let now = ui.input(|input| input.time);
         self.poll_filter_debounce(now);
         self.handle_view_shortcuts(ui);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5., 3.);
-            if !self.edit_mode {
-                self.toolbar_row_find(ui, lang, t);
-            }
-            // Let the same wrapping layout place navigation. A nested
-            // non-wrapping row can extend underneath an open AI panel.
-            self.toolbar_row_main(ui, lang, t);
-        });
         Frame::NONE
             .fill(t.panel_bg)
-            .inner_margin(Margin::symmetric(4, 4))
+            .inner_margin(Margin::symmetric(7, 4))
             .show(ui, |ui| {
-                self.content_body(ui, lang, t);
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                ui.spacing_mut().interact_size.y = 25.0;
+                ui.spacing_mut().button_padding.x = 6.0;
+                // A wrapped toolbar uses its actual height. The log always starts
+                // after the last row, including when the AI dock is resized.
+                ui.horizontal_wrapped(|ui| {
+                    if !self.edit_mode {
+                        self.toolbar_row_find(ui, lang, t);
+                    }
+                    self.toolbar_row_main(ui, lang, t);
+                });
             });
+        self.content_body(ui, lang, t, receiving);
         if self.has_background_filter()
             || self.panes.iter().any(|pane| pane.filter_apply_at.is_some())
         {
@@ -1445,14 +1456,11 @@ impl LogTabPage {
     fn toolbar_row_main(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
         if !self.live && !self.loading {
             self.toolbar_edit_controls(ui, lang, t);
+        }
+
+        if ui.available_width() > 150.0 {
             ui.separator();
         }
-
-        if ui.selectable_label(self.ai_visible, if lang == Lang::Zh { "AI 窗口" } else { "AI window" }).clicked() {
-            self.ai_toggle_requested = true;
-        }
-
-        ui.separator();
         if ui
             .checkbox(
                 &mut self.auto_scroll,
@@ -1470,7 +1478,8 @@ impl LogTabPage {
         }
 
         if ui
-            .add_sized([56.0, 24.0], egui::Button::new(tr(lang, "log.goto")))
+            .add(egui::Button::new(tr(lang, "log.goto")).stroke(Stroke::NONE))
+            .on_hover_text("Ctrl+G")
             .clicked()
         {
             self.open_goto_dialog();
@@ -1491,14 +1500,15 @@ impl LogTabPage {
 
         if self.live && self.line_count() >= MAX_LIVE_LINES {
             ui.label(
-                RichText::new(tr(lang, "log.live_cap"))
-                    .size(11.0)
-                    .color(Color32::from_rgb(0xF5, 0x9E, 0x0B)),
-            );
+                RichText::new(if lang == Lang::Zh { "已达行数上限" } else { "Limit reached" })
+                    .size(12.0)
+                    .color(t.warning),
+            ).on_hover_text(tr(lang, "log.live_cap"));
         }
 
         let pane_idx = self.selected_pane.min(self.panes.len().saturating_sub(1));
         if let Some(pane) = self.panes.get(pane_idx) {
+            if self.line_count() == 0 { return; }
             let line = pane
                 .sel_focus
                 .map(|caret| caret.row)
@@ -1508,7 +1518,7 @@ impl LogTabPage {
                 + 1;
             ui.label(
                 RichText::new(format!("{} {line}", tr(lang, "log.line")))
-                    .size(11.0)
+                    .size(12.0)
                     .color(t.text_muted),
             );
         }
@@ -1528,14 +1538,17 @@ impl LogTabPage {
         let focus_target = self.selected_pane.min(n_filters.saturating_sub(1));
 
         for i in 0..n_filters {
-            ui.label(RichText::new(tr(lang, "log.find")).size(12.5).color(t.text_muted));
+            let compact = ui.max_rect().width() < 680.0;
             {
                 let pane = &mut self.panes[i];
-                let filter_width = (ui.max_rect().width() * 0.23).clamp(100.,200.);
+                let filter_width = (ui.max_rect().width() * 0.26).clamp(112., 260.);
                 let edit = ui.add_sized(
-                    [filter_width, 24.0],
+                    [filter_width, 26.0],
                     egui::TextEdit::singleline(&mut pane.filter_draft)
-                        .hint_text(tr(lang, "log.filter_placeholder"))
+                        .desired_width(filter_width - 12.0)
+                        .hint_text(if compact { tr(lang, "log.find") } else {
+                            format!("{}　{}", tr(lang, "log.find"), tr(lang, "log.filter_placeholder"))
+                        })
                         .margin(egui::vec2(6.0, 3.0)),
                 );
                 let edit = edit.on_hover_text(tr(lang, "log.find_hint"));
@@ -1571,43 +1584,47 @@ impl LogTabPage {
                     next_idx = Some(i);
                 }
             }
-            if i == 0
-                && ui
-                    .checkbox(
-                        &mut self.case_sensitive,
-                        RichText::new(tr(lang, "log.case_sensitive")).size(12.5),
-                    )
-                    .changed()
-            {
+            let case_label = tr(lang, "log.case_sensitive");
+            let case = ui.add(egui::Button::new(
+                RichText::new("Aa").size(13.0).color(if self.case_sensitive { t.accent } else { t.text_primary })
+            ).selected(self.case_sensitive)).on_hover_text(&case_label);
+            case.widget_info(|| egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox, ui.is_enabled(), self.case_sensitive, &case_label,
+            ));
+            if case.clicked() {
+                self.case_sensitive = !self.case_sensitive;
                 refresh_case = true;
             }
-            ui.checkbox(
-                &mut self.panes[i].auto_parse,
-                RichText::new(tr(lang, "log.auto_parse")).size(12.5),
-            );
         }
 
         if let Some(i) = focused_filter {
             self.selected_pane = i;
         }
         let selected = self.selected_pane.min(n_filters.saturating_sub(1));
-
-        if ui
-            .add_sized([56.0, 24.0], egui::Button::new(tr(lang, "log.find_prev")))
-            .clicked()
-        {
-            prev_idx = Some(selected);
+        for (direction, key, shortcut) in [
+            (FindJump::Prev, "log.find_prev", "Shift+F3"),
+            (FindJump::Next, "log.find_next", "F3"),
+        ] {
+            let label = tr(lang, key);
+            let response = ui.add_sized(
+                [27.0, 25.0],
+                egui::Button::new("").stroke(Stroke::NONE),
+            ).on_hover_text(format!("{label} · {shortcut}"));
+            response.widget_info(|| egui::WidgetInfo::labeled(
+                egui::WidgetType::Button, ui.is_enabled(), &label,
+            ));
+            let sign = if matches!(direction, FindJump::Prev) { -1.0 } else { 1.0 };
+            let c = response.rect.center();
+            ui.painter().add(egui::Shape::line(
+                vec![c + egui::vec2(-4.0, -2.0 * sign), c + egui::vec2(0.0, 2.0 * sign),
+                     c + egui::vec2(4.0, -2.0 * sign)],
+                Stroke::new(1.5_f32, t.text_primary),
+            ));
+            if response.clicked() {
+                if sign < 0.0 { prev_idx = Some(selected); } else { next_idx = Some(selected); }
+            }
         }
-        if ui
-            .add_sized([56.0, 24.0], egui::Button::new(tr(lang, "log.find_next")))
-            .clicked()
-        {
-            next_idx = Some(selected);
-        }
-        if ui
-            .add_sized([72.0, 24.0], egui::Button::new(tr(lang, "log.list_all")))
-            .clicked()
-        {
+        if ui.add(egui::Button::new(tr(lang, "log.list_all")).stroke(Stroke::NONE)).clicked() {
             list_idx = Some(selected);
         }
 
@@ -1630,6 +1647,10 @@ impl LogTabPage {
         if !count_text.is_empty() {
             ui.label(RichText::new(count_text).size(12.0).color(t.text_muted));
         }
+        ui.checkbox(
+            &mut self.panes[selected].auto_parse,
+            RichText::new(tr(lang, "log.auto_parse")).size(12.5),
+        );
         if let Some(i) = list_idx {
             self.list_all_matches(i);
         } else if let Some(i) = apply_idx {
@@ -1996,20 +2017,49 @@ impl LogTabPage {
         });
     }
 
-    fn content_body(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
+    fn content_body(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens, receiving: bool) {
         let frame = Frame::NONE
-            .fill(t.input_bg)
-            .stroke(Stroke::new(1.0_f32, t.border))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(egui::Margin::same(4));
+            .fill(if t.scope_dark { t.canvas_bg } else { t.surface_bg })
+            .inner_margin(Margin::symmetric(6, 3));
 
         frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.set_min_height(ui.available_height().max(1.0));
             if self.edit_mode && !self.live {
                 self.edit_body(ui, lang, t);
                 return;
             }
-            self.show_pane(ui, 0, lang, t);
+            if self.line_count() == 0 && !self.loading {
+                let failed = !self.edit_status.is_empty();
+                let message = match (self.live, receiving, lang) {
+                    (true, true, Lang::Zh) => "正在监听，等待串口数据…",
+                    (true, true, _) => "Listening · waiting for serial data…",
+                    (true, false, Lang::Zh) => "选择端口并开始采集，或拖入日志文件",
+                    (true, false, _) => "Select a port and start capture, or drop a log file here",
+                    (false, _, Lang::Zh) => "日志文件为空",
+                    (false, _, _) => "This log file is empty",
+                };
+                let area = ui.available_rect_before_wrap();
+                if failed || area.width() < 300.0 || area.height() < 120.0 {
+                    ui.centered_and_justified(|ui| ui.label(RichText::new(if failed {
+                        &self.edit_status
+                    } else { message }).color(if failed { t.stop_bg } else { t.text_muted })));
+                } else {
+                    let center = area.center() - egui::vec2(0., 14.);
+                    let color = if receiving { t.success } else { t.accent };
+                    let pen = ui.painter();
+                    pen.circle_filled(center, 23.0, t.accent_soft);
+                    for (i, half) in [3., 7., 12., 5., 9., 4.].into_iter().enumerate() {
+                        pen.vline(center.x + (i as f32 - 2.5) * 4.5,
+                            center.y - half..=center.y + half, Stroke::new(2.2_f32, color));
+                    }
+                    let caption = pen.layout(message.to_owned(), egui::FontId::proportional(13.0),
+                        t.text_muted, area.width() - 16.0);
+                    pen.galley(center + egui::vec2(-caption.size().x * 0.5, 34.0), caption, t.text_muted);
+                }
+            } else {
+                self.show_pane(ui, 0, lang, t);
+            }
         });
     }
 
@@ -2035,19 +2085,21 @@ impl LogTabPage {
         let pane_salt = format!("log_{}_pane_{idx}", self.view_id);
         let search_salt = format!("log_{}_search_{idx}", self.view_id);
         let proto_w = if auto_parse {
-            self.panes[idx].proto_width
+            self.panes[idx].proto_width.min((full_w - PROTO_RESIZE_W - 124.0).max(1.0))
         } else {
             0.0
         };
         let resize_w = if auto_parse { PROTO_RESIZE_W } else { 0.0 };
-        let log_w = (full_w - proto_w - resize_w - if auto_parse { 4.0 } else { 0.0 }).max(120.0);
+        let log_w = (full_w - proto_w - resize_w - if auto_parse { 4.0 } else { 0.0 }).max(1.0);
 
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
             if auto_parse {
                 show_protocol_panel(ui, &mut self.panes[idx], idx, proto_w, full_h, t, lang);
                 let (handle_rect, handle_resp) =
                     ui.allocate_exact_size(egui::vec2(PROTO_RESIZE_W, full_h), egui::Sense::drag());
-                ui.painter().rect_filled(handle_rect, 0.0, t.border);
+                ui.painter().vline(handle_rect.center().x, handle_rect.y_range(),
+                    Stroke::new(1.0_f32, if handle_resp.hovered() || handle_resp.dragged() { t.accent } else { t.divider }));
                 if handle_resp.dragged() {
                     self.panes[idx].proto_width = (self.panes[idx].proto_width
                         + handle_resp.drag_delta().x)
@@ -2718,11 +2770,10 @@ mod tests {
                 crate::fonts::install_cjk_fonts(&ctx);
                 let tokens = crate::theme::apply_theme(&ctx, light);
                 let mut tab = LogTabPage::live_tab(Lang::En);
-                tab.ai_visible = true;
                 let output = ctx.run(egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0))),
                     ..Default::default()
-                }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| tab.ui(ui, Lang::En, &tokens)); });
+                }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| tab.ui(ui, Lang::En, &tokens, false)); });
                 let mut found = false;
                 for clipped in &output.shapes {
                     if let egui::Shape::Text(text) = &clipped.shape {

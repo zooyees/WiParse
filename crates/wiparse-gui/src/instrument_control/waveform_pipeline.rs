@@ -27,6 +27,7 @@ pub(super) enum PipelineJob {
 }
 
 pub(super) enum SaveSelection {
+    Manual(Option<(PathBuf, bool)>),
     Dialog {
         dir: PathBuf,
     },
@@ -52,13 +53,19 @@ pub(super) fn worker(jobs: Receiver<PipelineJob>, events: Sender<Event>) {
 }
 
 fn save_source(pending: PendingWaveformSave, selection: SaveSelection, events: &Sender<Event>) {
-    let update_save_dir = matches!(&selection, SaveSelection::Dialog { .. });
+    let started = Instant::now();
+    let id = pending.id;
+    let update_save_dir = matches!(&selection, SaveSelection::Dialog { .. } | SaveSelection::Manual(_));
+    let replace = !matches!(&selection, SaveSelection::Auto { overwrite: false, .. } | SaveSelection::Manual(Some((_, false))));
+    let native_dialog = matches!(&selection, SaveSelection::Dialog { .. });
     let secure_archive = matches!(&selection, SaveSelection::Secure { .. });
     let result = (|| -> Result<Option<Vec<PathBuf>>, String> {
         if pending.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
             return Err("AI.CANCELLED_BEFORE_SAVE".into());
         }
         let path = match selection {
+            SaveSelection::Manual(Some((path, _))) => path,
+            SaveSelection::Manual(None) => return Ok(None),
             SaveSelection::Secure { destination } => {
                 if pending.conversion_incomplete {
                     return Err("AI.EVIDENCE_INCOMPLETE_CHANNELS: multi-channel conversion omitted unreadable channels".into());
@@ -67,6 +74,7 @@ fn save_source(pending: PendingWaveformSave, selection: SaveSelection, events: &
                 if pending.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                     return Err("AI.CANCELLED_BEFORE_SAVE".into());
                 }
+                tracing::info!(device_id = id, format = %pending.effective_ext, "waveform archive write started");
                 return destination.write_new(&pending.bytes, &pending.effective_ext, pending.cancel.as_deref()).map(|path| Some(vec![path]));
             }
             SaveSelection::Dialog { dir } => {
@@ -76,17 +84,16 @@ fn save_source(pending: PendingWaveformSave, selection: SaveSelection, events: &
                     Local::now().format("%Y%m%d_%H%M%S"),
                     pending.effective_ext
                 );
-                // rfd's Windows backend initializes COM on the calling thread.
-                // Keep the dialog and file conversion off the egui thread.
-                let Some(path) = scope_waveform_save_dialog(
+                tracing::info!(device_id = id, "waveform save dialog opening");
+                let Some(path) = wave_dialog::choose(
                     &pending.vendor,
                     &dir,
                     &name,
                     &pending.effective_ext,
-                )
-                .save_file() else {
+                )? else {
                     return Ok(None);
                 };
+                tracing::info!(device_id = id, "waveform save dialog returned a selection");
                 if pending.traces.len() > 1
                     && path
                         .extension()
@@ -125,8 +132,27 @@ fn save_source(pending: PendingWaveformSave, selection: SaveSelection, events: &
         if pending.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
             return Err("AI.CANCELLED_BEFORE_SAVE".into());
         }
-        save_pending_waveform_source(&path, &pending).map(Some)
+        tracing::info!(device_id = id, requested_format = path.extension().and_then(|e| e.to_str()).unwrap_or(&pending.effective_ext),
+            "waveform export started");
+        save_pending_waveform_source_with_policy(&path, &pending, replace).map(Some)
     })();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match &result {
+        Ok(Some(_)) => tracing::info!(device_id = id, elapsed_ms, "waveform save completed"),
+        Ok(None) => tracing::info!(device_id = id, elapsed_ms, "waveform save dialog returned no selection"),
+        Err(error) => tracing::warn!(device_id = id, elapsed_ms, %error, "waveform save failed"),
+    }
+    if update_save_dir && !pending.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        let recover = match &result {
+            Err(error) => Some(error.clone()),
+            Ok(None) if native_dialog => Some("未选择保存位置，采集仍可保存 / No destination selected; capture retained".into()),
+            _ => None,
+        };
+        if let Some(error) = recover {
+            let _ = events.send(Event::ManualSaveFailed { pending, error });
+            return;
+        }
+    }
     let project_relative = if secure_archive {
         result.as_ref().ok().and_then(|saved| saved.as_ref()).and_then(|saved| saved.first())
             .and_then(|path| path.file_name()).map(|name| PathBuf::from("ai-evidence").join(name))
@@ -203,7 +229,9 @@ fn process_source(
             .collect::<Vec<_>>()
             .join("_");
         let all_isf = channel_files.len() > 1 && channel_files.iter().all(|(_, _, e)| e == "isf");
-        let (ch0, raw0, ext0) = &channel_files[0];
+        let single = channel_files.len() == 1;
+        let channels = channel_files.iter().map(|(ch, _, _)| *ch).collect();
+        let (ch0, _, ext0) = &channel_files[0];
         let (bytes, suggested_name) = if channel_files.len() == 1 {
             (Vec::new(), format!("waveform_CH{ch0}.{ext0}"))
         } else if all_isf {
@@ -219,7 +247,9 @@ fn process_source(
             (Vec::new(), format!("waveform_{ch_tag}.csv"))
         };
 
-        let traces = if channel_files.len() == 1 {
+        if all_isf { channel_files.clear(); }
+        let traces = if single {
+            let (ch0, raw0, ext0) = &channel_files[0];
             match load_waveform_bytes_all(raw0, ext0, &format!("CH{ch0}")).or_else(|first| {
                 match sniff_waveform_ext(raw0) {
                     Some(sniffed) if sniffed != *ext0 => {
@@ -279,10 +309,12 @@ fn process_source(
         };
         // Save owns the complete channel set; display shares CH1's Arc sample axes.
         // Once joined, keep no duplicate native channel blobs.
-        let channels = channel_files.iter().map(|(ch, _, _)| *ch).collect();
         let plot = traces.first().map(build_cached_wave_plot);
         let metrics = host_waveform_metrics(&traces);
-        let keep_parts = channel_files.len() <= 1;
+        tracing::info!(device_id = id, source_bytes = total_bytes, output_bytes = bytes.len(),
+            channels = traces.len(), points = traces.iter().map(|t| t.y.len()).sum::<usize>(),
+            elapsed_ms = started.elapsed().as_millis() as u64, "waveform source ready for preview and save");
+        let keep_parts = single;
         let _ = events.send(Event::WaveformSource {
             id,
             job_id,
@@ -304,7 +336,6 @@ fn process_source(
             },
             parse_error,
         });
-        let _ = total_bytes;
     }
     tracing::info!(
         device_id = id,

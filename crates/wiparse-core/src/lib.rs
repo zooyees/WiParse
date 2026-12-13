@@ -1,5 +1,6 @@
 //! WiParse shared core (protocol, config, metrics, serial).
 
+pub mod parse_page;
 pub mod brief;
 pub mod ai;
 pub mod automation;

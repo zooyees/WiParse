@@ -1,8 +1,14 @@
 //! Unified VISA instrument workbench.
 
 mod workbench;
+mod acquisition;
+mod dispatch;
+use dispatch::{Op,KINDS};
+#[cfg(test)] mod upgrade_tests;
+#[cfg(all(test,windows))] mod instrument_capture;
 mod agent_commands;
 mod waveform_pipeline;
+pub(crate) mod wave_dialog;
 mod secure_output;
 use waveform_pipeline::{PipelineJob, SourceRequest};
 
@@ -24,12 +30,12 @@ use wiparse_core::dongle::{self, DongleSession};
 use wiparse_core::i18n::Lang;
 use wiparse_core::instrument::{
     discover_resources_with_known_sessions, export_csv, humanize_scope_reading_text,
-    parse_control_command, AcquisitionBuffer, Capabilities, ControlCommand, Identity,
+    parse_control_command, Capabilities, ControlCommand, Identity,
     InstrumentDevice, InstrumentKind, MeasureFunction, Reading, ResourceInfo, Sample,
     ScopeMeasType, WaveformTrace,
 };
 use wiparse_core::probe::ProbeSession;
-use wiparse_core::usb::{is_usb_session_address, parse_usb_resource, UsbIface};
+use wiparse_core::usb::{parse_usb_resource, UsbIface};
 use wiparse_core::wave_display::{build_overview_envelope, envelope_bounds, ScopeEnvelopeColumn};
 use wiparse_core::waveform_file::{
     host_waveform_metrics, join_tek_isf_channels, load_waveform_bytes, load_waveform_bytes_all,
@@ -37,6 +43,8 @@ use wiparse_core::waveform_file::{
 };
 
 enum Job {
+    Group(Vec<Job>),
+    Batch{id:u64,commands:Vec<ControlCommand>,job_id:u64},
     Scan {
         library: String,
         timeout_ms: u32,
@@ -146,6 +154,7 @@ enum Event {
         channel_files: Vec<(u8, Vec<u8>, String)>,
         parse_error: Option<String>,
     },
+    ManualSaveFailed { pending: PendingWaveformSave, error: String },
     WaveformSaved {
         id: u64,
         job_id: Option<u64>,
@@ -164,6 +173,7 @@ enum Event {
         message: String,
     },
     Error {
+        op: Op,
         id: Option<u64>,
         job_id: Option<u64>,
         message: String,
@@ -320,10 +330,10 @@ struct ControlState {
     source_currents: [f64; MAX_SOURCE_CHANNELS],
     source_ovps: [f64; MAX_SOURCE_CHANNELS],
     source_ocps: [f64; MAX_SOURCE_CHANNELS],
-    source_outputs: [bool; MAX_SOURCE_CHANNELS],
+    output_request:[dispatch::Expectation; MAX_SOURCE_CHANNELS],
     load_mode: String,
     load_level: f64,
-    load_input: bool,
+    input_request:dispatch::Expectation,
     dmm_function: MeasureFunction,
     dmm_autorange: bool,
     dmm_range: f64,
@@ -386,10 +396,10 @@ impl Default for ControlState {
             source_currents: [1.0; MAX_SOURCE_CHANNELS],
             source_ovps: [6.0; MAX_SOURCE_CHANNELS],
             source_ocps: [1.2; MAX_SOURCE_CHANNELS],
-            source_outputs: [false; MAX_SOURCE_CHANNELS],
+            output_request:Default::default(),
             load_mode: "CC".into(),
             load_level: 1.0,
-            load_input: false,
+            input_request:Default::default(),
             dmm_function: MeasureFunction::DcVoltage,
             dmm_autorange: true,
             dmm_range: 10.0,
@@ -457,9 +467,13 @@ pub struct InstrumentControlPanel {
     published_inventory: Option<(String,std::sync::Arc<serde_json::Value>)>,
     ai_summary_dirty: bool,
     tx: Sender<Job>,
+    worker:thread::JoinHandle<()>,
+    pipeline_worker:thread::JoinHandle<()>,
+    admission:dispatch::Admission,
+    export:acquisition::Export,
     rx: Receiver<Event>,
     resources: Vec<ResourceInfo>,
-    resource_inputs: [String; 7],
+    resource_inputs: [String; 8],
     devices: Vec<DeviceUi>,
     selected_kind: InstrumentKind,
     selected_id: Option<u64>,
@@ -472,7 +486,7 @@ pub struct InstrumentControlPanel {
     save_dir: PathBuf,
     last_sample: Instant,
     measurement_pending: HashSet<u64>,
-    samples: AcquisitionBuffer,
+    samples: acquisition::History,
     latest: HashMap<(u64, String), Reading>,
     waveforms: HashMap<u64, WaveformTrace>,
     waveform_pipeline: Sender<PipelineJob>,
@@ -499,6 +513,7 @@ pub struct InstrumentControlPanel {
     busy_label: String,
     /// Waveform source Save As, opened after a short UI settle delay.
     pending_waveform_save: Option<PendingWaveformSave>,
+    save_recovery: Option<wave_dialog::Recovery>,
     pending_save_delay_frames: u8,
     job_session: String,
     next_job_id: u64,
@@ -518,19 +533,17 @@ fn kind_wire(kind: InstrumentKind) -> String {
 
 impl InstrumentControlPanel {
     pub fn new(cfg: &AppConfig) -> Self {
-        let (tx, jobs) = unbounded();
-        let (events, rx) = unbounded();
+        let (tx, jobs) = crossbeam_channel::bounded(dispatch::JOB_CAP);
+        let (events, rx) = crossbeam_channel::bounded(dispatch::EVENT_CAP);
         let (waveform_pipeline, pipeline_jobs) = crossbeam_channel::bounded(2);
         let pipeline_events = events.clone();
-        thread::spawn(move || waveform_pipeline::worker(pipeline_jobs, pipeline_events));
+        let pipeline_worker=thread::spawn(move || waveform_pipeline::worker(pipeline_jobs, pipeline_events));
         let worker_pipeline = waveform_pipeline.clone();
-        thread::spawn(move || worker_loop(jobs, events, worker_pipeline));
+        let admission=dispatch::Admission::default();
+        let stop=admission.shutdown.clone();
+        let worker=thread::spawn(move || worker_main(jobs, events, worker_pipeline,stop));
         let instrument_cfg = &cfg.apps.instruments;
-        let mut resource_inputs: [String; 7] = std::array::from_fn(|_| String::new());
-        if let Some(first) = instrument_cfg.known_tcpip_resources.first() {
-            // Seed only until a scan classifies and redistributes devices.
-            resource_inputs[0] = first.clone();
-        }
+        let resource_inputs = std::array::from_fn(|_| String::new());
         let mut panel = Self {
             source_lease: Default::default(),
             published_ai_summary: serde_json::Value::Null,
@@ -538,7 +551,7 @@ impl InstrumentControlPanel {
             published_receipts: VecDeque::new(),
             published_inventory: None,
             ai_summary_dirty: false,
-            tx,
+            tx,worker,pipeline_worker,admission,export:Default::default(),
             rx,
             resources: instrument_cfg
                 .known_tcpip_resources
@@ -564,7 +577,7 @@ impl InstrumentControlPanel {
             save_dir: wiparse_core::paths::project_path(&instrument_cfg.save_dir),
             last_sample: Instant::now(),
             measurement_pending: HashSet::new(),
-            samples: AcquisitionBuffer::new(instrument_cfg.max_points),
+            samples: acquisition::History::new(instrument_cfg.max_points),
             latest: HashMap::new(),
             waveforms: HashMap::new(),
             wave_plots: HashMap::new(),
@@ -583,6 +596,7 @@ impl InstrumentControlPanel {
             busy_started: None,
             busy_label: String::new(),
             pending_waveform_save: None,
+            save_recovery: None,
             pending_save_delay_frames: 0,
             job_session:uuid::Uuid::new_v4().to_string(),
             next_job_id: 1,
@@ -660,15 +674,7 @@ impl InstrumentControlPanel {
     }
 
     fn ensure_demo_devices(&mut self, lang: Lang) {
-        for kind in [
-            InstrumentKind::Oscilloscope,
-            InstrumentKind::DcSource,
-            InstrumentKind::ElectronicLoad,
-            InstrumentKind::Multimeter,
-            InstrumentKind::DebugProbe,
-            InstrumentKind::UsbBridge,
-            InstrumentKind::WiparseDongle,
-        ] {
+        for &(kind,_,_) in &KINDS[..7] {
             let has_live = self.devices.iter().any(|device| device.kind == kind);
             if has_live {
                 continue;
@@ -681,29 +687,21 @@ impl InstrumentControlPanel {
         let demo_ids: Vec<u64> = self
             .devices
             .iter()
-            .filter(|device| device.resource.starts_with("DEMO::"))
+            .filter(|device| dispatch::is_demo(&device.resource))
             .map(|device| device.id)
             .collect();
         for id in demo_ids {
-            let _ = self.tx.send(Job::Disconnect(id));
+            let _ = self.try_job(Job::Disconnect(id));
         }
     }
 
     fn visible_instrument_kinds(&self) -> Vec<InstrumentKind> {
-        const ALL: [InstrumentKind; 7] = [
-            InstrumentKind::Oscilloscope,
-            InstrumentKind::DcSource,
-            InstrumentKind::ElectronicLoad,
-            InstrumentKind::Multimeter,
-            InstrumentKind::DebugProbe,
-            InstrumentKind::UsbBridge,
-            InstrumentKind::WiparseDongle,
-        ];
+        let all=KINDS.map(|k|k.0);
         if self.debug_mode {
-            return ALL.to_vec();
+            return all.to_vec();
         }
         let mut kinds = Vec::new();
-        for kind in ALL {
+        for kind in all {
             let connected = self.devices.iter().any(|device| device.kind == kind);
             let matched = self.resources.iter().any(|item| item.kind == Some(kind));
             if connected || matched {
@@ -712,7 +710,7 @@ impl InstrumentControlPanel {
         }
         // No classified devices yet: keep every card so the user can connect manually.
         if kinds.is_empty() {
-            return ALL.to_vec();
+            return all.to_vec();
         }
         if !kinds.contains(&self.selected_kind) {
             kinds.push(self.selected_kind);
@@ -730,7 +728,7 @@ impl InstrumentControlPanel {
             !self.busy_label.is_empty() && self.status!=format!("{}… {}s",self.busy_label,started.elapsed().as_secs()));
         let active_rtt=self.devices.iter().any(|device|matches!(device.kind,InstrumentKind::DebugProbe|InstrumentKind::WiparseDongle)
             && (device.controls.probe_rtt_on || (device.kind==InstrumentKind::WiparseDongle && device.controls.dongle_uart_listen)));
-        let may_change=!self.rx.is_empty() || self.pending_waveform_save.is_some() || busy_status_changes
+        let may_change=(!self.admission.offline&&self.worker.is_finished())||(!self.admission.pipeline_down&&self.pipeline_worker.is_finished())||self.export.busy()||!self.rx.is_empty() || self.pending_waveform_save.is_some() || busy_status_changes
             || (self.live_active() && self.last_sample.elapsed() >= Duration::from_millis(self.sample_interval_ms))
             || (active_rtt && self.last_rtt.elapsed() >= Duration::from_millis(150));
         let update=may_change.then(||self.source_lease.begin_update());
@@ -740,17 +738,36 @@ impl InstrumentControlPanel {
     }
     fn pump_with_bus_inner(&mut self, ctx: &egui::Context, bus: Option<&crate::backend::EventBus>) {
         self.agent_commands.show_review(ctx);
+        if let Some(recovery) = &mut self.save_recovery {
+            if let Some(path) = recovery.show(ctx) {
+                let recovery = self.save_recovery.take().unwrap();
+                self.queue_waveform_save(recovery.pending, waveform_pipeline::SaveSelection::Manual(path));
+            }
+        }
+        if let Some(note)=self.export.poll(ctx){ self.status=note.clone();self.log(note); }
         let results_before = self.job_results.len();
         let frame_budget = Instant::now();
         while frame_budget.elapsed() < Duration::from_millis(4) {
             let Ok(event) = self.rx.try_recv() else { break; };
+            let _frame_update=self.source_lease.begin_update();
+            if !self.current_event(&event){self.publish_ai_summary();continue}
             if let Some(bus) = bus {
                 publish_instrument_event(bus, &event, &self.job_session);
             }
-            self.handle_event(ctx, event);
+            self.handle_event_inner(ctx,event);
+            self.publish_ai_summary();
         }
+        // Drain already produced completions before resolving lost jobs.
+        if !self.admission.offline && self.worker.is_finished() && self.rx.is_empty(){self.lost(ctx,false);}
+        if !self.admission.pipeline_down && self.pipeline_worker.is_finished() && self.rx.is_empty(){self.lost(ctx,true);}
         if !self.rx.is_empty() { ctx.request_repaint(); }
-        if self.waveform_source_job.is_some() {
+        if self.admission.offline || self.admission.pipeline_down{
+            if self.ai_summary_dirty{self.publish_ai_summary();}
+        }
+        if !self.admission.pending.is_empty() || !self.admission.connecting.is_empty() || !self.admission.closing.is_empty() || !self.measurement_pending.is_empty() || !self.admission.previews.is_empty(){
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.waveform_source_job.is_some() || self.live_active() {
             // A different instrument's command may clear the generic busy label.
             // Keep draining this operation independently until save/cancel/error.
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -789,13 +806,12 @@ impl InstrumentControlPanel {
             && self.last_sample.elapsed() >= Duration::from_millis(self.sample_interval_ms)
         {
             self.last_sample = Instant::now();
-            for device in self
-                .devices
-                .iter()
-                .filter(|device| device.acquiring && !device.paused)
-            {
-                if self.measurement_pending.insert(device.id) {
-                    let _ = self.tx.send(Job::Measure(device.id));
+            let ids:Vec<_>=self.devices.iter().filter(|d|d.acquiring&&!d.paused).map(|d|d.id).collect();
+            for id in ids{
+                if !self.measurement_pending.contains(&id)&&!self.admission.closing.contains(&id){
+                    if let Err(e)=self.try_job(Job::Measure(id)){
+                        if let Some(d)=self.devices.iter_mut().find(|d|d.id==id){d.paused=true;d.last_error=Some(e);}
+                    }
                 }
             }
         }
@@ -818,8 +834,10 @@ impl InstrumentControlPanel {
                 .map(|device| device.id)
                 .collect();
             for id in rtt_ids {
-                if self.rtt_pending.insert(id) {
-                    let _ = self.tx.send(Job::PollRtt(id));
+                if !self.rtt_pending.contains(&id)&&!self.admission.closing.contains(&id){
+                    if let Err(e)=self.try_job(Job::PollRtt(id)){
+                        if let Some(d)=self.devices.iter_mut().find(|d|d.id==id){d.controls.probe_rtt_on=false;d.controls.dongle_uart_listen=false;d.last_error=Some(e);}
+                    }
                 }
             }
             if !self.rtt_pending.is_empty() {
@@ -842,6 +860,8 @@ impl InstrumentControlPanel {
         self.busy_label = label.into();
     }
 
+    pub(crate) fn capture_in_progress(&self) -> bool { self.export.busy() || !self.admission.pending.is_empty() || self.waveform_source_job.is_some() || self.pending_waveform_save.is_some() || self.save_recovery.is_some() }
+
     fn run_pending_waveform_save(&mut self) {
         let Some(pending) = self.pending_waveform_save.take() else { return; };
         self.queue_waveform_save(pending, waveform_pipeline::SaveSelection::Dialog { dir: self.save_dir.clone() });
@@ -856,8 +876,19 @@ impl InstrumentControlPanel {
     fn queue_waveform_save(&mut self, pending: PendingWaveformSave, selection: waveform_pipeline::SaveSelection) {
         let id = pending.id;
         let job_id = pending.job_id;
+        tracing::info!(device_id = id, channels = pending.source_channels.len(),
+            source_format = %pending.effective_ext, source_bytes = pending.bytes.len(),
+            "waveform save requested");
+        self.admission.processing=job_id;
         self.begin_busy(id, "Saving waveform source / 正在保存波形源文件");
-        if self.waveform_pipeline.try_send(PipelineJob::Save { pending, selection }).is_err() {
+        if let Err(e)=self.waveform_pipeline.try_send(PipelineJob::Save { pending, selection }) {
+            if let PipelineJob::Save{pending,selection:waveform_pipeline::SaveSelection::Manual(_)}=e.into_inner(){
+                self.clear_busy();
+                self.status="Waveform save unavailable · 保存未受理".into();
+                self.save_recovery=Some(wave_dialog::Recovery::new(pending,&self.save_dir,self.status.clone()));
+                return;
+            }
+            tracing::warn!(device_id = id, "waveform save queue unavailable");
             self.clear_busy();
             self.status = "Waveform save queue is busy".into();
             self.complete_job(job_id, false, "waveform_source", Some(id), serde_json::json!({ "error": self.status }));
@@ -882,7 +913,11 @@ impl InstrumentControlPanel {
             return;
         };
         self.invalidate_agent_inventory();
+        if self.completed_jobs.lookup(job_id).is_some(){return;}
+        self.admission.pending.remove(&job_id);
+        if let Some(d)=self.devices.iter_mut().find(|d|Some(d.id)==device_id){d.controls.settle(Some(job_id),ok);}
         if self.waveform_source_job == Some(job_id) {
+            self.admission.processing=None;
             self.waveform_source_job = None;
             if self.busy_device == device_id {
                 self.clear_busy();
@@ -912,6 +947,10 @@ impl InstrumentControlPanel {
         std::mem::take(&mut self.job_results)
     }
 
+    pub(crate) fn plan_scopes(&self)->(String,Vec<u64>){
+        (self.job_session.clone(),self.devices.iter().filter(|d|d.kind==InstrumentKind::Oscilloscope && d.capabilities.screenshot && !self.admission.closing.contains(&d.id)).map(|d|d.id).collect())
+    }
+
     pub fn first_oscilloscope_id(&self) -> Option<u64> {
         if let Some(id) = self.selected_id {
             if self
@@ -922,10 +961,9 @@ impl InstrumentControlPanel {
                 return Some(id);
             }
         }
-        self.devices
-            .iter()
-            .find(|d| d.kind == InstrumentKind::Oscilloscope)
-            .map(|d| d.id)
+        let mut scopes=self.devices.iter().filter(|d|d.kind==InstrumentKind::Oscilloscope);
+        let id=scopes.next()?.id;
+        scopes.next().is_none().then_some(id)
     }
 
     pub fn device_count(&self) -> usize {
@@ -1069,7 +1107,8 @@ impl InstrumentControlPanel {
                     "kind": r.kind,
                     "identity": r.identity,
                     "probe_error": r.probe_error,
-                    "connected": self.devices.iter().any(|d| d.resource == r.address),
+                    "connected":self.target_state(&r.address)==Some("connected"),
+                    "connection_state":self.target_state(&r.address).unwrap_or(if r.probe_error.is_some(){"probe_failed"}else if self.candidate(r){"available"}else{"unknown"}),
                 })
             })
             .collect();
@@ -1086,6 +1125,8 @@ impl InstrumentControlPanel {
             "selected_id": self.selected_id,
             "sessions": self.devices.len(),
             "live": live,
+            "connecting":self.admission.connecting,
+            "worker_online":!self.admission.offline,
             "busy_device": self.busy_device,
             "busy_label": self.busy_label,
         })
@@ -1109,17 +1150,29 @@ impl InstrumentControlPanel {
             .collect();
         let mut obj = serde_json::json!({
             "device_id": d.id,
+            "session":self.job_session,
+            "demo":dispatch::is_demo(&d.resource),
+            "closing":self.admission.closing.contains(&d.id),
+            "reading_pending":self.measurement_pending.contains(&d.id),
+            "last_sample":self.samples.last(d.id).map(|s|s.timestamp.to_rfc3339()),
+            "retained_rows":self.samples.count(d.id),
+            "last_error":d.last_error,
+            "output_requests":d.controls.output_request.iter().take(panel_channels(d) as usize).map(|v|v.json()).collect::<Vec<_>>(),
+            "input_request":d.controls.input_request.json(),
             "resource": d.resource,
+            "selected_resource":self.display_address(d),
             "kind": d.kind,
             "profile": d.profile,
             "identity": d.identity,
             "capabilities": d.capabilities,
             "acquiring": d.acquiring,
             "paused": d.paused,
-            "live": d.acquiring && !d.paused,
+            "live": d.acquiring && !d.paused&&!self.admission.closing.contains(&d.id),
             "last_activity": d.last_activity,
             "status": status,
             "status_key": overview_status_key(d, self.busy_device),
+            "panel_channels":panel_channels(d),
+            "setpoints_are_observations":false,
             "status_color": format!(
                 "#{:02X}{:02X}{:02X}",
                 status_color.r(),
@@ -1149,8 +1202,7 @@ impl InstrumentControlPanel {
     fn api_scan_inner(&mut self, _params: &serde_json::Value) -> crate::backend::InvokeReply {
         self.invalidate_agent_inventory();
         use crate::backend::{invoke_err as err, invoke_ok as ok};
-        self.scanning = true;
-        match self.tx.send(Job::Scan {
+        match self.try_job(Job::Scan {
             library: self.visa_library.clone(),
             timeout_ms: self.timeout_ms,
         }) {
@@ -1170,15 +1222,16 @@ impl InstrumentControlPanel {
         self.invalidate_agent_inventory();
         use crate::backend::{invoke_err as err, invoke_ok as ok};
         let resource = match params.get("resource").and_then(|v| v.as_str()) {
-            Some(r) if !r.is_empty() => r.to_string(),
+            Some(r) if !r.trim().is_empty() => r.trim().to_string(),
             _ => return err("instrument.connect", "missing resource"),
         };
         let kind = params
             .get("kind")
             .and_then(|v| serde_json::from_value::<InstrumentKind>(v.clone()).ok());
+        if params.get("kind").is_some_and(|v|!v.is_null())&&kind.is_none(){return err("instrument.connect","invalid kind")}
+        let kind=kind.or_else(||self.resources.iter().find(|r|dispatch::key(&r.address)==dispatch::key(&resource)&&r.probe_error.is_none()).and_then(|r|r.kind));
         let id = self.next_id;
-        self.next_id += 1;
-        match self.tx.send(Job::Connect {
+        match self.try_job(Job::Connect {
             id,
             resource: resource.clone(),
             kind,
@@ -1186,6 +1239,7 @@ impl InstrumentControlPanel {
             library: self.visa_library.clone(),
         }) {
             Ok(()) => {
+                self.next_id+=1;
                 self.status = text(lang, "正在连接…", "Connecting…").into();
                 ok(
                     "instrument.connect",
@@ -1206,7 +1260,7 @@ impl InstrumentControlPanel {
         if queued.is_empty() {
             return err(
                 "instrument.connect_all",
-                "no new discovered resources to connect",
+                &self.status,
             );
         }
         ok(
@@ -1225,7 +1279,7 @@ impl InstrumentControlPanel {
             Some(id) => id,
             None => return err("instrument.disconnect", "missing device_id"),
         };
-        match self.tx.send(Job::Disconnect(id)) {
+        match self.try_job(Job::Disconnect(id)) {
             Ok(()) => ok(
                 "instrument.disconnect",
                 serde_json::json!({ "accepted": true, "device_id": id }),
@@ -1274,7 +1328,7 @@ impl InstrumentControlPanel {
             None => return err("instrument.command", "missing command"),
         };
         let job_id = Some(self.alloc_job_id());
-        match self.tx.send(Job::Command {
+        match self.try_job(Job::Command {
             id,
             command,
             job_id,
@@ -1297,8 +1351,7 @@ impl InstrumentControlPanel {
             Some(id) => id,
             None => return err("instrument.measure", "missing device_id"),
         };
-        self.measurement_pending.insert(id);
-        match self.tx.send(Job::Measure(id)) {
+        match self.try_job(Job::Measure(id)) {
             Ok(()) => ok(
                 "instrument.measure",
                 serde_json::json!({ "accepted": true, "device_id": id }),
@@ -1323,23 +1376,16 @@ impl InstrumentControlPanel {
         if !self.devices.iter().any(|d| d.id == id) {
             return err("instrument.capture", "device not connected");
         }
+        if params.get("job_session").is_some_and(|v| v.as_str()!=Some(self.job_session.as_str())) || !self.plan_scopes().1.contains(&id) {
+            return err("instrument.capture","scope unavailable or session changed");
+        }
         let save_path = params
             .get("path")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let wait = save_path.is_some()
-            || params
-                .get("wait")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let job_id = if wait {
-            Some(self.alloc_job_id())
-        } else {
-            None
-        };
-        self.begin_busy(id, "Capturing screen");
-        match self.tx.send(Job::Capture {
+        let job_id = Some(self.alloc_job_id());
+        match self.try_job(Job::Capture {
             id,
             job_id,
             save_path,
@@ -1409,9 +1455,7 @@ impl InstrumentControlPanel {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let job_id = Some(self.alloc_job_id());
-        self.waveform_source_job = job_id;
-        self.begin_busy(id, "Reading waveform source");
-        match self.tx.send(Job::WaveformSource {
+        match self.try_job(Job::WaveformSource {
             id,
             job_id,
             auto_dir: dir,
@@ -1430,8 +1474,6 @@ impl InstrumentControlPanel {
                 }),
             ),
             Err(e) => {
-                self.waveform_source_job = None;
-                self.clear_busy();
                 err("instrument.waveform_source", &e.to_string())
             }
         }
@@ -1446,12 +1488,12 @@ impl InstrumentControlPanel {
             Some(id) => id,
             None => return err("instrument.waveform", "missing device_id"),
         };
-        let channel = params.get("channel").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+        let Some(channel)=params.get("channel").map_or(Some(1),|v|v.as_u64().and_then(|c|u8::try_from(c).ok())) else{return err("instrument.waveform","Invalid channel")};
         let points = params
             .get("points")
             .and_then(|v| v.as_u64())
             .unwrap_or(1000) as usize;
-        match self.tx.send(Job::Waveform {
+        match self.try_job(Job::Waveform {
             id,
             channel,
             points,
@@ -1464,9 +1506,48 @@ impl InstrumentControlPanel {
         }
     }
 
+    // Called once before publishing and applying an event; consumes clear barriers.
+    fn current_event(&mut self,event:&Event)->bool{
+        match event {
+            Event::CommandDone{id,job_id:Some(job),..}|Event::Screenshot{id,job_id:Some(job),..}|Event::Error{id:Some(id),job_id:Some(job),..}|Event::WaveformSaved{id,job_id:Some(job),..}=>{
+                if self.completed_jobs.lookup(*job).is_some(){return false}
+                if let Some((owner,kind))=self.admission.pending.get(job){
+                    if owner!=id{return false}
+                    match event{
+                        Event::CommandDone{..}=>*kind=="command",
+                        Event::Screenshot{..}=>*kind=="capture",
+                        Event::WaveformSaved{..}=>*kind=="waveform_source",
+                        _=>true
+                    }
+                }else{self.waveform_source_job==Some(*job)}
+            }
+            Event::Measurements{id,resource,..}=>{
+                if !self.devices.iter().any(|d|d.id==*id && d.resource==*resource){return false}
+                self.measurement_pending.remove(id);
+                self.invalidate_agent_inventory();
+                !self.admission.discard.remove(id)
+            }
+            Event::Error{op:Op::Measure,id:Some(id),..}=>{
+                self.invalidate_agent_inventory();
+                self.measurement_pending.remove(id);
+                !self.admission.discard.remove(id)&&self.devices.iter().any(|d|d.id==*id)
+            }
+            Event::Waveform{id,..}=>self.devices.iter().any(|d|d.id==*id)&&self.admission.previews.contains(id),
+            Event::SessionOutput{id,..}=>self.devices.iter().any(|d|d.id==*id),
+            Event::Progress{id,..}=>*id==self.busy_device,
+            Event::WaveformSource{id,job_id,..}=>{
+                if self.waveform_source_job!=*job_id||job_id.and_then(|j|self.admission.pending.get(&j)).is_some_and(|(owner,_)|*owner!=*id){return false}
+                if !self.devices.iter().any(|d|d.id==*id) {
+                    self.complete_job(*job_id,false,"waveform_source",Some(*id),serde_json::json!({"error":"session closed"}));
+                    false
+                }else{*job_id==self.waveform_source_job}
+            }
+            _=>true,
+        }
+    }
     fn handle_event(&mut self, ctx: &egui::Context, event: Event) {
         let _update=self.source_lease.begin_update();
-        self.handle_event_inner(ctx,event);
+        if self.current_event(&event){self.handle_event_inner(ctx,event);}
         self.publish_ai_summary();
     }
     fn handle_event_inner(&mut self, ctx: &egui::Context, event: Event) {
@@ -1484,6 +1565,11 @@ impl InstrumentControlPanel {
                 profile,
                 capabilities,
             } => {
+                if let Some(addr)=self.admission.connecting.remove(&id){self.admission.aliases.insert(id,addr);}
+                self.next_id=self.next_id.max(id.saturating_add(1));
+                if self.selected_kind==kind && self.admission.focus.is_none() && self.selected_id.is_none() && !self.overview_open && !self.debug_mode{
+                    self.admission.editing=true;
+                }
                 self.status = format!("Connected: {}", identity.raw);
                 self.log(format!("CONNECT {resource} — {}", identity.raw));
                 self.devices.push(DeviceUi {
@@ -1510,16 +1596,21 @@ impl InstrumentControlPanel {
                     last_activity: "LINK UP".into(),
                     last_error: None,
                 });
-                if self.overview_open {
-                    self.selected_id = Some(id);
-                } else {
-                    self.select_kind(kind);
-                    self.selected_id = Some(id);
+                if self.admission.focus.as_ref().is_some_and(|(target,_,_)|*target==id){
+                    let (_,requested,addr)=self.admission.focus.take().unwrap();
+                    if !self.overview_open && self.selected_kind==requested && self.resource_inputs[instrument_kind_slot(requested)].trim()==addr {
+                        self.select_kind(kind);
+                        self.selected_id=Some(id);
+                    }
                 }
             }
             Event::Disconnected(id) => {
                 self.agent_commands.disconnected(id);
-                if self.busy_device == Some(id) {
+                self.admission.aliases.remove(&id);
+                self.admission.closing.remove(&id);
+                self.admission.previews.remove(&id);
+                self.admission.discard.remove(&id);
+                if self.busy_device == Some(id)&&self.waveform_source_job.is_none(){
                     self.clear_busy();
                 }
                 self.devices.retain(|device| device.id != id);
@@ -1532,16 +1623,8 @@ impl InstrumentControlPanel {
                 self.screenshots.remove(&id);
                 self.screenshot_png.remove(&id);
                 self.rtt_pending.remove(&id);
-                self.selected_id =
-                    self.selected_id
-                        .filter(|selected| *selected != id)
-                        .or_else(|| {
-                            self.devices
-                                .iter()
-                                .find(|device| device.kind == self.selected_kind)
-                                .map(|device| device.id)
-                        });
-                self.status = "Disconnected".into();
+                if self.selected_id==Some(id){self.selected_id=None;self.admission.editing=true;}
+                self.status = format!("Disconnected · #{id}");
                 self.log(format!("DISCONNECT #{id}"));
             }
             Event::CommandDone {
@@ -1549,7 +1632,6 @@ impl InstrumentControlPanel {
                 job_id,
                 response,
             } => {
-                self.rtt_pending.remove(&id);
                 if let Some(response) = response.clone() {
                     if let Some(device) = self.devices.iter_mut().find(|device| device.id == id) {
                         store_scope_measure_result(&mut device.controls, &response);
@@ -1592,9 +1674,10 @@ impl InstrumentControlPanel {
                 readings,
             } => {
                 self.measurement_pending.remove(&id);
+                let target=self.admission.aliases.get(&id).unwrap_or(&resource);
                 for reading in readings {
-                    self.samples.push(Sample::value(
-                        &resource,
+                    self.samples.push(id,Sample::value(
+                        target,
                         &reading.channel,
                         reading.value,
                         &reading.unit,
@@ -1615,7 +1698,7 @@ impl InstrumentControlPanel {
                 rgba,
                 png,
             } => {
-                self.clear_busy();
+                if self.busy_device==Some(id)&&self.waveform_source_job.is_none(){self.clear_busy();}
                 let color = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                 ctx.copy_image(color.clone());
                 self.screenshots.insert(
@@ -1674,7 +1757,7 @@ impl InstrumentControlPanel {
                 }
             }
             Event::Waveform { id, trace, plot } => {
-                self.clear_busy();
+                self.admission.previews.remove(&id);
                 self.status = format!("{}: {} points", trace.channel, trace.x.len());
                 self.wave_plots.insert(id, plot);
                 self.waveforms.insert(id, trace);
@@ -1696,6 +1779,7 @@ impl InstrumentControlPanel {
                 channel_files,
                 parse_error,
             } => {
+                self.admission.processing=job_id;
                 self.clear_busy();
                 if !self.devices.iter().any(|device| device.id == id) {
                     self.complete_job(job_id, false, "waveform_source", Some(id), serde_json::json!({ "error": "device disconnected during waveform processing" }));
@@ -1814,6 +1898,12 @@ impl InstrumentControlPanel {
                     self.busy_started = Some(Instant::now());
                 }
             }
+            Event::ManualSaveFailed { pending, error } => {
+                self.clear_busy();
+                self.status = error.clone();
+                self.save_recovery = Some(wave_dialog::Recovery::new(pending, &self.save_dir, error));
+                ctx.request_repaint();
+            }
             Event::WaveformSaved { id, job_id, result, bytes, metrics, update_save_dir, project_relative, source_parse_error, source_representation, source_channels } => {
                 match result {
                     Ok(Some(saved)) => {
@@ -1844,42 +1934,24 @@ impl InstrumentControlPanel {
                     }
                 }
             }
-            Event::Error {
-                id,
-                job_id,
-                message,
-            } => {
-                self.clear_busy();
-                if id.is_none() {
-                    self.scanning = false;
-                }
-                if let Some(id) = id {
-                    if let Some(device) = self.devices.iter_mut().find(|device| device.id == id) {
-                        device.last_error = Some(message.clone());
+            Event::Error {op,id,job_id,message}=>{
+                let pending=job_id.and_then(|j|self.admission.pending.get(&j).copied());
+                if pending.is_some_and(|(owner,_)|Some(owner)!=id){return}
+                if pending.is_some_and(|(_,kind)|kind=="capture")&&self.busy_device==id{self.clear_busy();}
+                if op==Op::Scan{self.scanning=false;}
+                if let Some(id)=id{
+                    match op{
+                        Op::Connect=>{self.admission.connecting.remove(&id);if self.admission.focus.as_ref().is_some_and(|f|f.0==id){self.admission.focus=None;}}
+                        Op::Poll=>{self.rtt_pending.remove(&id);}
+                        Op::Preview=>{self.admission.previews.remove(&id);}
+                        _=>{}
                     }
-                    self.measurement_pending.remove(&id);
-                    self.rtt_pending.remove(&id);
-                    if self
-                        .devices
-                        .iter()
-                        .any(|device| device.id == id && device.acquiring)
-                    {
-                        let resource = self
-                            .devices
-                            .iter()
-                            .find(|device| device.id == id)
-                            .map(|device| device.resource.clone())
-                            .unwrap_or_default();
-                        self.samples.push(Sample::error(resource, &message));
+                    if let Some(d)=self.devices.iter_mut().find(|d|d.id==id){
+                        d.last_error=Some(message.clone());
+                        if op==Op::Measure{self.samples.push(id,Sample::error(self.admission.aliases.get(&id).unwrap_or(&d.resource),&message));}
                     }
                 }
-                self.complete_job(
-                    job_id,
-                    false,
-                    "error",
-                    id,
-                    serde_json::json!({ "error": message }),
-                );
+                self.complete_job(job_id,false,"error",id,serde_json::json!({"error":message,"operation":pending.map(|p|p.1),"physical_verified":false,"outcome":"unknown","retry":false}));
                 self.status = message.clone();
                 self.log(if let Some(id) = id {
                     format!("#{id} ERROR {message}")
@@ -1896,6 +1968,26 @@ impl InstrumentControlPanel {
             .any(|device| device.acquiring && !device.paused)
     }
 
+    fn display_address<'a>(&'a self,d:&'a DeviceUi)->&'a str{
+        self.admission.aliases.get(&d.id).map(String::as_str).unwrap_or(&d.resource)
+    }
+    fn reading_caption(&self,id:u64,lang:Lang)->&'static str{
+        if self.devices.iter().any(|d|d.id==id&&dispatch::is_demo(&d.resource)){text(lang,"模拟读数","Simulated readings")}
+        else{text(lang,"实测读数","Measured readings")}
+    }
+    fn display_status(&self,lang:Lang)->String{
+        if lang==Lang::Zh{
+            for (en,zh) in [("Updated ","已更新 "),("Connected: ","已连接 · "),("Command completed","指令已返回"),("Disconnected","已断开")]{
+                if let Some(rest)=self.status.strip_prefix(en){return format!("{zh}{rest}")}
+            }
+            if self.status.contains(" resource(s)"){
+                let failed=self.resources.iter().filter(|r|r.probe_error.is_some()).count();
+                let known=self.resources.iter().filter(|r|r.probe_error.is_none()&&r.kind.is_some_and(|k|k!=InstrumentKind::Generic)).count();
+                return format!("发现 {} 台 · 已识别 {known} 台 · 探测失败 {failed} 台",self.resources.len())
+            }
+        }
+        self.status.clone()
+    }
     pub fn status_text(&self) -> &str {
         &self.status
     }
@@ -1909,7 +2001,7 @@ impl InstrumentControlPanel {
             .take(8)
             .map(|device| {
                 serde_json::json!({
-                    "kind": kind_wire(device.kind),
+                    "device_id":device.id,"demo":dispatch::is_demo(&device.resource),"kind": kind_wire(device.kind),
                     "manufacturer": clip(&device.identity.manufacturer, 80),
                     "model": clip(&device.identity.model, 80),
                     "resource": clip(&device.resource, 80),
@@ -1982,6 +2074,7 @@ impl InstrumentControlPanel {
     }
 
     fn select_kind(&mut self, kind: InstrumentKind) {
+        self.admission.editing=false;self.admission.focus=None;
         self.invalidate_agent_inventory();
         self.overview_open = false;
         let kind_changed = self.selected_kind != kind;
@@ -2010,6 +2103,7 @@ impl InstrumentControlPanel {
     }
 
     fn select_overview(&mut self) {
+        self.admission.editing=false;self.admission.focus=None;
         self.invalidate_agent_inventory();
         self.overview_open = true;
         self.selected_id = None;
@@ -2017,52 +2111,27 @@ impl InstrumentControlPanel {
 
     fn apply_discovered_resources(&mut self, resources: Vec<ResourceInfo>) {
         self.invalidate_agent_inventory();
-        for resource in resources {
-            if let Some(existing) = self
-                .resources
-                .iter_mut()
-                .find(|item| item.address == resource.address)
-            {
-                *existing = resource;
-            } else {
-                self.resources.push(resource);
-            }
+        // A scan replaces the discovery list, never the user's address drafts.
+        let mut unique=HashMap::<String,ResourceInfo>::new();
+        for r in resources.into_iter().filter(|r|!r.address.trim().is_empty()){
+            let k=dispatch::key(&r.address);
+            if let Some(old)=unique.get_mut(&k){
+                if old.kind!=r.kind || old.identity.as_ref().map(|x|&x.serial)!=r.identity.as_ref().map(|x|&x.serial){
+                    old.kind=None;old.identity=None;old.probe_error=Some("身份冲突 / Conflicting identities".into());
+                }
+            }else{unique.insert(k,r);}
         }
+        self.resources=unique.into_values().collect();
         self.resources.sort_by(|a, b| {
             kind_sort_key(a.kind)
                 .cmp(&kind_sort_key(b.kind))
                 .then_with(|| a.address.cmp(&b.address))
         });
 
-        let mut assigned = [false; 7];
-        for resource in &self.resources {
-            let Some(kind) = resource.kind else {
-                continue;
-            };
-            if matches!(kind, InstrumentKind::Generic) {
-                continue;
-            }
-            let slot = instrument_kind_slot(kind);
-            if assigned[slot] {
-                continue;
-            }
-            self.resource_inputs[slot] = resource.address.clone();
-            assigned[slot] = true;
-        }
-
-        // Fallback: first unidentified resource fills the selected card so Connect
-        // remains usable when *IDN? probe fails.
-        let selected_slot = instrument_kind_slot(self.selected_kind);
-        if !assigned[selected_slot] && self.resource_inputs[selected_slot].trim().is_empty() {
-            if let Some(resource) = self.resources.iter().find(|item| item.kind.is_none()) {
-                self.resource_inputs[selected_slot] = resource.address.clone();
-            }
-        }
-
         let identified = self
             .resources
             .iter()
-            .filter(|item| item.kind.is_some())
+            .filter(|item| item.probe_error.is_none()&&item.kind.is_some_and(|k|k!=InstrumentKind::Generic))
             .count();
         let failed = self
             .resources
@@ -2083,7 +2152,7 @@ impl InstrumentControlPanel {
             )
         };
         self.log(format!(
-            "SCAN {} resource(s); auto-assigned by *IDN? / USB VID-PID",
+            "SCAN {} resource(s); select an explicit resource",
             self.resources.len()
         ));
     }
@@ -2094,11 +2163,7 @@ impl InstrumentControlPanel {
         if !typed.is_empty() {
             return Some(typed.to_owned());
         }
-        self.resources
-            .iter()
-            .find(|item| item.kind == Some(kind))
-            .or_else(|| self.resources.first())
-            .map(|item| item.address.clone())
+        None
     }
 
     fn begin_connect(&mut self, kind: InstrumentKind, lang: Lang) {
@@ -2122,87 +2187,46 @@ impl InstrumentControlPanel {
         lang: Lang,
         select: bool,
     ) -> Option<u64> {
-        if let Some(device) = self.devices.iter().find(|d| d.resource == resource) {
-            if device.last_error.is_none() {
-                self.status = text(lang, "该地址已连接", "Already connected").into();
-                return None;
-            }
-            // Explicit reconnect after an error must close the old handle first.
-            // FIFO ordering prevents overlap between old and replacement sessions.
-            let _ = self.tx.send(Job::Disconnect(device.id));
+        let resource=resource.trim().to_owned();
+        let id=self.next_id;
+        if kind!=InstrumentKind::Generic&&self.resources.iter().any(|r|dispatch::key(&r.address)==dispatch::key(&resource)&&r.kind.is_some_and(|k|k!=kind&&k!=InstrumentKind::Generic)) {
+            self.reject("设备类型不符 / Resource type mismatch");return None
         }
-        let slot = instrument_kind_slot(kind);
-        if slot < self.resource_inputs.len() {
-            self.resource_inputs[slot] = resource.clone();
+        let job=self.connect_job(id,resource.clone(),Some(kind));
+        self.try_job(job).ok()?;
+        self.next_id+=1;
+        if select&&!self.overview_open{
+            self.resource_inputs[instrument_kind_slot(kind)]=resource.clone();
+            self.admission.editing=true;self.admission.focus=Some((id,kind,resource));
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        if select && !self.overview_open {
-            self.select_kind(kind);
-        }
-        self.status = text(lang, "正在连接…", "Connecting…").into();
-        let connect_kind = if is_usb_session_address(&resource) {
-            parse_usb_resource(&resource).map(|spec| spec.iface.kind())
-        } else if matches!(
-            kind,
-            InstrumentKind::DebugProbe | InstrumentKind::UsbBridge | InstrumentKind::WiparseDongle
-        ) {
-            Some(kind)
-        } else {
-            None
-        };
-        let _ = self.tx.send(Job::Connect {
-            id,
-            resource,
-            kind: connect_kind,
-            timeout_ms: self.timeout_ms,
-            library: self.visa_library.clone(),
-        });
-        Some(id)
+        self.status=text(lang,"正在连接…","Connecting…").into();Some(id)
     }
 
-    fn queue_connect_all(&mut self, lang: Lang) -> Vec<serde_json::Value> {
-        self.invalidate_agent_inventory();
-        let pending: Vec<(InstrumentKind, String)> = self
-            .resources
-            .iter()
-            .filter(|r| {
-                !r.address.trim().is_empty()
-                    && !self.devices.iter().any(|d| d.resource == r.address)
-            })
-            .map(|r| (r.kind.unwrap_or(InstrumentKind::Generic), r.address.clone()))
-            .collect();
-        let mut queued = Vec::new();
-        for (kind, address) in pending {
-            if let Some(id) = self.begin_connect_address(kind, address.clone(), lang, false) {
-                queued.push(serde_json::json!({
-                    "device_id": id,
-                    "resource": address,
-                    "kind": kind,
-                }));
-            }
+    fn queue_connect_all(&mut self,lang:Lang)->Vec<serde_json::Value>{
+        let mut queued=Vec::new();
+        let mut jobs=Vec::new();
+        for r in self.resources.iter().filter(|r|self.candidate(r)){
+            let id=self.next_id+jobs.len() as u64;
+            let kind=r.kind;
+            jobs.push(self.connect_job(id,r.address.trim().into(),kind));
+            queued.push(serde_json::json!({"device_id":id,"resource":r.address,"kind":r.kind}));
         }
-        if queued.is_empty() {
-            self.status = text(lang, "没有可连接的新设备", "Nothing new to connect").into();
-        } else {
-            self.status = format!(
-                "{} {}",
-                text(lang, "正在连接全部", "Connecting all"),
-                queued.len()
-            );
-        }
+        if jobs.is_empty(){self.status=text(lang,"没有已识别的新设备","No identified new devices").into();return vec![]}
+        if self.try_job(Job::Group(jobs)).is_err(){return vec![]}
+        self.next_id+=queued.len() as u64;
+        self.status=format!("{} {}",text(lang,"正在连接","Connecting"),queued.len());
         queued
     }
-
-    fn begin_connect_demo(&mut self, kind: InstrumentKind, lang: Lang) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.select_kind(kind);
-        self.status = text(lang, "正在打开模拟连接…", "Opening demo connection…").into();
-        let _ = self.tx.send(Job::ConnectDemo { id, kind });
+    fn begin_connect_demo(&mut self,kind:InstrumentKind,lang:Lang){
+        let id=self.next_id;
+        if self.try_job(Job::ConnectDemo{id,kind}).is_ok(){
+            self.next_id+=1;
+            self.status=text(lang,"正在打开模拟连接…","Opening demo connection…").into();
+        }
     }
 
     fn active_device_index(&self) -> Option<usize> {
+        if self.admission.editing&&self.selected_id.is_none(){return None;}
         if let Some(id) = self.selected_id {
             if let Some(index) = self
                 .devices
@@ -2353,6 +2377,11 @@ impl InstrumentControlPanel {
         };
         self.selected_id = Some(self.devices[index].id);
         self.detail_header(ui, lang, tokens, index);
+        let d=&self.devices[index];
+        if matches!(d.kind,InstrumentKind::Oscilloscope|InstrumentKind::DcSource) {
+            if d.capabilities.channels==0{ui.label(text(lang,"设备未声明通道，请核对型号","No channels advertised. Check model."));}
+            if d.capabilities.channels>panel_channels(d){ui.label(format!("{} 1–{} / {}",text(lang,"面板通道","Panel channels"),panel_channels(d),d.capabilities.channels));}
+        }
         self.industrial_workspace(ui, lang, tokens, index);
     }
 
@@ -2581,13 +2610,13 @@ impl InstrumentControlPanel {
     }
 
     fn dispatch_scope_commands(&mut self, id: u64, commands: Vec<ControlCommand>) {
-        for command in commands {
-            self.log_command(id, &command);
-            let _ = self.tx.send(Job::Command {
-                id,
-                command,
-                job_id: None,
-            });
+        if commands.is_empty(){return}
+        let job_id=self.alloc_job_id();
+        let job=if commands.len()==1{Job::Command{id,command:commands[0].clone(),job_id:Some(job_id)}}
+            else{Job::Batch{id,commands:commands.clone(),job_id}};
+        match self.try_job(job){
+            Ok(())=>{for c in &commands{self.log_command(id,c);}self.status=format!("#{id} · 排队中 / Queued · {job_id}");}
+            Err(e)=>if let Some(d)=self.devices.iter_mut().find(|d|d.id==id){d.last_error=Some(e);}
         }
     }
 
@@ -2603,8 +2632,10 @@ impl InstrumentControlPanel {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let can_shot = self.devices[index].capabilities.screenshot;
+            if !can_shot{ui.label(text(lang,"不支持截图","Screenshot unavailable"));}
+            if !self.devices[index].capabilities.waveform{ui.label(text(lang,"不支持波形","Waveform unavailable"));}
             let has_png = self.screenshot_png.contains_key(&id);
-            let busy = self.busy_device == Some(id);
+            let busy = self.busy_device.is_some() || self.waveform_source_job.is_some();
             if ui
                 .add_enabled(
                     can_shot && !busy,
@@ -2614,21 +2645,10 @@ impl InstrumentControlPanel {
                 )
                 .clicked()
             {
-                self.begin_busy(
-                    id,
-                    text(lang, "正在截取屏幕", "Capturing screen").to_string(),
-                );
-                self.status = text(lang, "正在截取屏幕…", "Capturing screen…").into();
-                let _ = self.tx.send(Job::Capture {
-                    id,
-                    job_id: None,
-                    save_path: None,
-                });
+                let job_id=Some(self.alloc_job_id());
+                let _=self.try_job(Job::Capture{id,job_id,save_path:None});
             }
-            // Oscilloscope workbench always exposes VISA waveform-source read
-            // (capability flag can be false on generic/demo profiles).
-            let can_wave_src = self.devices[index].kind == InstrumentKind::Oscilloscope
-                || self.devices[index].capabilities.waveform;
+            let can_wave_src=self.devices[index].capabilities.waveform && !self.admission.pipeline_down;
             let vendor = self.devices[index].identity.manufacturer.as_str();
             let wave_tip = scope_waveform_source_tip(lang, vendor);
             if ui
@@ -2641,18 +2661,7 @@ impl InstrumentControlPanel {
                 .clicked()
             {
                 let job_id = Some(self.alloc_job_id());
-                self.waveform_source_job = job_id;
-                self.begin_busy(
-                    id,
-                    text(lang, "正在读取波形源文件", "Reading waveform source").to_string(),
-                );
-                self.status = text(
-                    lang,
-                    "正在读取示波器上已打开的全部通道（不受下方通道选择影响）…",
-                    "Reading all channels displayed on the scope (ignores the channel selector below)…",
-                )
-                .into();
-                if let Err(error) = self.tx.send(Job::WaveformSource {
+                if let Err(error) = self.try_job(Job::WaveformSource {
                     id,
                     job_id,
                     auto_dir: None,
@@ -2763,7 +2772,7 @@ impl InstrumentControlPanel {
             {
                 let channel = self.devices[index].controls.scope_channel;
                 self.status = text(lang, "正在读取屏幕波形…", "Reading on-screen waveform…").into();
-                let _ = self.tx.send(Job::Waveform {
+                let _ = self.try_job(Job::Waveform {
                     id,
                     channel,
                     points: 0,
@@ -2789,7 +2798,7 @@ impl InstrumentControlPanel {
                         trace.channel.replace(['/', '\\', ':'], "_"),
                         Local::now().format("%Y%m%d_%H%M%S"),
                     ));
-                    let dialog = scope_waveform_save_dialog(
+                    let choice = wave_dialog::choose(
                         vendor,
                         &self.save_dir,
                         default
@@ -2799,7 +2808,7 @@ impl InstrumentControlPanel {
                             .as_ref(),
                         default_ext,
                     );
-                    if let Some(path) = dialog.save_file() {
+                    if let Ok(Some(path)) = choice {
                         match save_waveform_file(&path, None, None, Some(trace)) {
                             Ok(()) => {
                                 self.status = format!(
@@ -2810,6 +2819,8 @@ impl InstrumentControlPanel {
                             }
                             Err(error) => self.status = error.to_string(),
                         }
+                    } else if let Err(error) = choice {
+                        self.status = error;
                     }
                 }
             }
@@ -2926,12 +2937,7 @@ impl InstrumentControlPanel {
             }
         });
         if let Some(scpi) = to_send {
-            self.log_command(id, &scpi);
-            let _ = self.tx.send(Job::Command {
-                id,
-                command: scpi,
-                job_id: None,
-            });
+            self.dispatch_scope_commands(id,vec![scpi]);
         }
         ui.add_space(6.0);
 
@@ -3042,10 +3048,10 @@ impl InstrumentControlPanel {
         &mut self, ui: &mut egui::Ui, lang: Lang, _tokens: &Tokens,
         id: u64, index: usize, show_readings: bool, fill_height: bool,
     ) {
-        let resource = self.devices[index].resource.clone();
+        let resource = self.display_address(&self.devices[index]).to_owned();
         fn command_button(ui: &mut egui::Ui, t: &Tokens, label: &str, primary: bool, enabled: bool) -> egui::Response {
             let button = egui::Button::new(RichText::new(label).color(if primary { t.accent_text } else { t.text_primary }))
-                .fill(if primary { t.accent } else { t.button_bg }).stroke(Stroke::NONE)
+                .fill(if primary { t.accent_fill } else { t.button_bg }).stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(theme::RADIUS_CTRL)).wrap();
             ui.add_enabled(enabled, |ui: &mut egui::Ui| ui.add_sized([104.0, 32.0], button))
         }
@@ -3073,26 +3079,21 @@ impl InstrumentControlPanel {
                     self.devices[index].paused = false;
                 }
             }
-            if command_button(ui, _tokens, text(lang, "单次读取", "Read once"), false, true).clicked() {
-                self.measurement_pending.insert(id);
-                let _ = self.tx.send(Job::Measure(id));
+            let waiting=self.measurement_pending.contains(&id);
+            if command_button(ui,_tokens,if waiting{text(lang,"读取中…","Reading…")}else{text(lang,"单次读取","Read once")},false,!waiting).clicked(){
+                let _=self.try_job(Job::Measure(id));
             }
             if command_button(ui, _tokens, text(lang, "清空", "Clear"), false, true).clicked() {
                 self.clear_device_samples(id, &resource);
             }
-            let has_samples = self.samples.iter().any(|s| s.resource == resource);
-            if command_button(ui, _tokens, text(lang, "导出 CSV", "Export CSV"), false, has_samples).clicked() {
-                let default_name = format!("instrument_{}.csv", Local::now().format("%Y%m%d_%H%M%S"));
-                if let Some(path) = rfd::FileDialog::new().set_directory(&self.save_dir).set_file_name(&default_name).add_filter("CSV", &["csv"]).save_file() {
-                    let rows: Vec<_> = self.samples.iter().filter(|s| s.resource == resource).cloned().collect();
-                    match export_csv(path, rows) {
-                        Ok(()) => self.status = text(lang, "CSV 已导出", "CSV exported").into(),
-                        Err(error) => self.status = error.to_string(),
-                    }
-                }
+            let rows=self.samples.count(id);
+            if command_button(ui,_tokens,text(lang,"导出 CSV","Export CSV"),false,rows>0&&!self.export.busy()).clicked(){
+                self.export.start(&self.samples,id,self.save_dir.clone());
             }
         });
-        ui.add_space(12.0);
+        ui.add(egui::Label::new(format!("#{id} · {resource} · {} {}",self.samples.count(id),text(lang,"行","rows"))).truncate()).on_hover_text(&resource);
+        if !self.export.note.is_empty(){ui.add(egui::Label::new(&self.export.note).truncate()).on_hover_text(&self.export.note);}
+        ui.add_space(4.);
         if show_readings {
         let mut readings: Vec<_> = self.latest.iter().filter(|((device_id,_),_)| *device_id == id).collect();
         readings.sort_by_key(|((_, channel),_)| {
@@ -3115,32 +3116,13 @@ impl InstrumentControlPanel {
         }
         }
         ui.add_space(12.0);
-        let mut series: HashMap<String, Vec<[f64; 2]>> = HashMap::new();
-        let first = self
-            .samples
-            .iter()
-            .find(|sample| sample.resource == resource && sample.value.is_some())
-            .map(|sample| sample.timestamp.timestamp_millis())
-            .unwrap_or(0);
-        for sample in self
-            .samples
-            .iter()
-            .filter(|sample| sample.resource == resource)
-        {
-            if let Some(value) = sample.value {
-                let x = (sample.timestamp.timestamp_millis() - first) as f64 / 1000.0;
-                series
-                    .entry(sample.channel.clone())
-                    .or_default()
-                    .push([x, value]);
-            }
-        }
+        let series=self.samples.series(id,ui.available_width() as usize);
         Plot::new(format!("acquisition-{id}"))
             .height(if fill_height { ui.available_height().max(80.0) } else { 260.0 })
             .legend(Legend::default())
             .show(ui, |plot_ui| {
                 for (name, points) in series {
-                    let mut line = Line::new(PlotPoints::from(points)).name(name.clone());
+                    let mut line = Line::new(PlotPoints::from(points.clone())).name(name.clone());
                     if let Some(color) = crate::waveform_analysis::tek_channel_color(&name) {
                         line = line.color(color);
                     }
@@ -3149,10 +3131,9 @@ impl InstrumentControlPanel {
             });
     }
 
-    fn clear_device_samples(&mut self, id: u64, resource: &str) {
-        let keep: Vec<_> = self.samples.iter().filter(|sample| sample.resource != resource).cloned().collect();
-        self.samples.clear();
-        for sample in keep { self.samples.push(sample); }
+    fn clear_device_samples(&mut self,id:u64,_resource:&str){
+        self.samples.clear(id);
+        if self.measurement_pending.contains(&id){self.admission.discard.insert(id);}
         self.latest.retain(|(device_id, _), _| *device_id != id);
     }
 
@@ -3173,15 +3154,38 @@ impl InstrumentControlPanel {
         for device in &mut self.devices {
             device.acquiring = false;
         }
-        let _ = self.tx.send(Job::Shutdown);
+        self.admission.shutdown.store(true,std::sync::atomic::Ordering::Release);
+        // Wake an idle receiver. A full queue is already awake and checks the flag before executing.
+        if let Err(e)=self.tx.try_send(Job::Shutdown){tracing::warn!(%e,"shutdown signalled out of band");}
+        if !self.admission.pending.is_empty()||self.export.busy(){tracing::warn!(pending=?self.admission.pending,export=self.export.busy(),"shutdown: outstanding results unknown, verify before repeating");}
     }
 }
 
+#[cfg(test)]
 fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<PipelineJob>) {
+    worker_main(jobs,events,pipeline,Default::default())
+}
+impl Drop for InstrumentControlPanel{
+    fn drop(&mut self){self.admission.shutdown.store(true,std::sync::atomic::Ordering::Release);}
+}
+fn worker_main(jobs:Receiver<Job>,events:Sender<Event>,pipeline:Sender<PipelineJob>,stop:Arc<std::sync::atomic::AtomicBool>){
     let mut devices = HashMap::<u64, LiveSession>::new();
-    while let Ok(job) = jobs.recv() {
+    let mut group=VecDeque::new();
+    while let Some(job) = group.pop_front().or_else(||jobs.recv().ok()) {
+        if stop.load(std::sync::atomic::Ordering::Acquire){break}
         retire_lost_sessions(&mut devices, &events);
         match job {
+            Job::Group(batch)=>group.extend(batch),
+            Job::Batch{id,commands,job_id}=>{
+                let result=dispatch::batch(commands,|cmd|{
+                    if stop.load(std::sync::atomic::Ordering::Acquire){return Err("Closing".into())}
+                    devices.get_mut(&id).ok_or("device not connected")?.execute(cmd).map_err(|e|e.to_string())
+                });
+                match result {
+                    Ok(response)=>{let _=events.send(Event::CommandDone{id,job_id:Some(job_id),response});}
+                    Err(e)=>send_error_job(&events,Some(id),Some(job_id),e),
+                }
+            }
             Job::Scan {
                 library,
                 timeout_ms,
@@ -3197,7 +3201,7 @@ fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<Pipe
                     }
                     Err(error) => {
                         let _ = events.send(Event::Error {
-                            id: None,
+                            op:Op::Scan,id: None,
                             job_id: None,
                             message: error.to_string(),
                         });
@@ -3213,7 +3217,7 @@ fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<Pipe
             } => {
                 if devices.values().any(|session| matches!(session,
                     LiveSession::Scpi(device) if device.resource == resource)) {
-                    send_error(&events, Some(id), "Resource already connected; disconnect the existing session before reconnecting");
+                    operation_error(&events, Op::Connect, Some(id), None, "Resource already connected; disconnect the existing session before reconnecting");
                     continue;
                 }
                 match open_live_session(
@@ -3223,11 +3227,14 @@ fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<Pipe
                     (!library.trim().is_empty()).then_some(library.as_str()),
                 ) {
                     Ok(session) => {
-                        let event = connected_event(id, &session);
+                        let event = connected_event(id,&session);
+                        if !dispatch::identity_matches(kind,&event){
+                            operation_error(&events,Op::Connect,Some(id),None,"Instrument type mismatch · 设备类型不符");continue;
+                        }
                         devices.insert(id, session);
                         let _ = events.send(event);
                     }
-                    Err(error) => send_error(&events, Some(id), error),
+                    Err(error) => operation_error(&events, Op::Connect, Some(id), None, error),
                 }
             }
             Job::ConnectDemo { id, kind } => match open_demo_session(kind) {
@@ -3236,7 +3243,7 @@ fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<Pipe
                     devices.insert(id, session);
                     let _ = events.send(event);
                 }
-                Err(error) => send_error(&events, Some(id), error),
+                Err(error) => operation_error(&events, Op::Connect, Some(id), None, error),
             },
             Job::Disconnect(id) => {
                 devices.remove(&id);
@@ -3268,7 +3275,7 @@ fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<Pipe
                         Ok(text) => {
                             let _ = events.send(Event::SessionOutput { id, text });
                         }
-                        Err(error) => send_error(&events, Some(id), error),
+                        Err(error) => operation_error(&events, Op::Poll, Some(id), None, error),
                     }
                 }
                 Some(LiveSession::Dongle(dongle)) => {
@@ -3281,7 +3288,7 @@ fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<Pipe
                     match dongle.execute(ControlCommand::DongleUartRead) {
                         Ok(Some(text)) => chunks.push(text),
                         Ok(None) => {}
-                        Err(error) => send_error(&events, Some(id), error),
+                        Err(error) => {operation_error(&events, Op::Poll, Some(id), None, error);continue},
                     }
                     let text = if chunks.is_empty() {
                         None
@@ -3303,16 +3310,10 @@ fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<Pipe
                             readings,
                         });
                     }
-                    Err(error) => send_error(&events, Some(id), error),
+                    Err(error) => operation_error(&events, Op::Measure, Some(id), None, error),
                 },
-                Some(_) => {
-                    let _ = events.send(Event::Measurements {
-                        id,
-                        resource: String::new(),
-                        readings: Vec::new(),
-                    });
-                }
-                None => send_error(&events, Some(id), "device not connected"),
+                Some(_) => operation_error(&events, Op::Measure, Some(id), None, "Measurement unsupported"),
+                None => operation_error(&events, Op::Measure, Some(id), None, "device not connected"),
             },
             Job::Capture {
                 id,
@@ -3401,13 +3402,13 @@ fn worker_loop(jobs: Receiver<Job>, events: Sender<Event>, pipeline: Sender<Pipe
                     match device.read_scope_source_waveform(channel) {
                         Ok(trace) => {
                             if pipeline.try_send(PipelineJob::Preview { id, trace }).is_err() {
-                                send_error(&events, Some(id), "Waveform processing queue is busy");
+                                operation_error(&events, Op::Preview, Some(id), None, "Waveform processing queue is busy");
                             }
                         }
-                        Err(error) => send_error(&events, Some(id), error),
+                        Err(error) => operation_error(&events, Op::Preview, Some(id), None, error),
                     }
                 } else {
-                    send_error(&events, Some(id), "device not connected");
+                    operation_error(&events, Op::Preview, Some(id), None, "device not connected");
                 }
             }
             Job::Shutdown => break,
@@ -3506,7 +3507,9 @@ fn open_live_session(
     library: Option<&str>,
 ) -> Result<LiveSession, wiparse_core::instrument::InstrumentError> {
     if resource.starts_with("DEMO::") {
-        return open_demo_session(kind.unwrap_or(InstrumentKind::Generic));
+        let mut session=open_demo_session(kind.unwrap_or(InstrumentKind::Generic))?;
+        if let LiveSession::Scpi(d)=&mut session{d.resource=resource;}
+        return Ok(session);
     }
     if let Some(spec) = parse_usb_resource(&resource) {
         return match spec.iface {
@@ -3524,7 +3527,8 @@ fn open_live_session(
             DongleSession::open(&resource).map(LiveSession::Dongle)
         }
         requested => {
-            InstrumentDevice::connect_with_library(resource, timeout_ms, requested, library)
+            // Classify the fresh IDN independently of the requested/cached kind.
+            InstrumentDevice::connect_with_library(resource, timeout_ms, requested.filter(|k|*k==InstrumentKind::Generic), library)
                 .map(LiveSession::Scpi)
         }
     }
@@ -3577,8 +3581,11 @@ fn send_error_job(
     job_id: Option<u64>,
     error: impl std::fmt::Display,
 ) {
+    operation_error(events,Op::Other,id,job_id,error);
+}
+fn operation_error(events:&Sender<Event>,op:Op,id:Option<u64>,job_id:Option<u64>,error:impl std::fmt::Display){
     let _ = events.send(Event::Error {
-        id,
+        op,id,
         job_id,
         message: error.to_string(),
     });
@@ -3592,20 +3599,52 @@ fn save_pending_waveform_source(
     path: &std::path::Path,
     pending: &PendingWaveformSave,
 ) -> Result<Vec<PathBuf>, String> {
+    save_pending_waveform_source_with_policy(path, pending, true)
+}
+
+fn save_pending_waveform_source_with_policy(
+    path: &std::path::Path,
+    pending: &PendingWaveformSave,
+    replace: bool,
+) -> Result<Vec<PathBuf>, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or(&pending.effective_ext)
         .to_ascii_lowercase();
 
-    let first_trace = pending.traces.first();
-
-    if ext == pending.effective_ext && !pending.bytes.is_empty() {
-        std::fs::write(path, &pending.bytes).map_err(|e| e.to_string())?;
-        return Ok(vec![path.to_path_buf()]);
+    let multi = pending.traces.len() > 1 || pending.channel_files.len() > 1;
+    let native = ext == pending.effective_ext && !pending.bytes.is_empty();
+    let output = if !multi || native || matches!(ext.as_str(), "csv" | "txt") {
+        path.to_path_buf()
+    } else if matches!(ext.as_str(), "isf" | "wfm") {
+        path.with_extension("isf")
+    } else {
+        path.with_extension("csv")
+    };
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let temp = tempfile::Builder::new().suffix(&format!(".{ext}")).tempfile_in(parent).map_err(|e| e.to_string())?;
+    // Stage in the same directory; a failed conversion/write must leave the previous capture intact.
+    if native {
+        use std::io::Write;
+        temp.as_file().write_all(&pending.bytes).map_err(|e| e.to_string())?;
+    } else {
+        write_converted_source(temp.path(), pending, &ext, multi)?;
     }
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    // The user only confirmed the selected pathname. A format fallback can
+    // choose another extension; do not replace an unconfirmed target.
+    if replace && output == path {
+        temp.persist(&output)
+    } else {
+        temp.persist_noclobber(&output)
+    }.map_err(|e| e.error.to_string())?;
+    Ok(vec![output])
+}
 
-    if pending.traces.len() <= 1 && pending.channel_files.len() <= 1 {
+fn write_converted_source(path: &std::path::Path, pending: &PendingWaveformSave, ext: &str, multi: bool) -> Result<(), String> {
+    let first_trace = pending.traces.first();
+    if !multi {
         save_waveform_file(
             path,
             Some(&pending.bytes),
@@ -3613,43 +3652,33 @@ fn save_pending_waveform_source(
             first_trace,
         )
         .map_err(|e| e.to_string())?;
-        return Ok(vec![path.to_path_buf()]);
-    }
-
-    if ext == "csv" || ext == "txt" {
-        let csv = if pending.traces.len() > 1 {
-            waveforms_to_spreadsheet_csv(&pending.traces)
-        } else {
-            pending.bytes.clone()
-        };
-        std::fs::write(path, csv).map_err(|e| e.to_string())?;
-        return Ok(vec![path.to_path_buf()]);
+        return Ok(());
     }
 
     if ext == "isf" || ext == "wfm" {
         // A multi-curve WFM container is unsupported. Preserve the existing
         // fallback to one multi-curve ISF, and never discard channels or relabel CSV.
-        let out = path.with_extension("isf");
         if pending.effective_ext == "isf" && !pending.bytes.is_empty() {
-            std::fs::write(&out, &pending.bytes).map_err(|e| e.to_string())?;
-            return Ok(vec![out]);
+            return std::fs::write(path, &pending.bytes).map_err(|e| e.to_string());
         }
         if pending.traces.is_empty() {
             return Err("no parsed multi-channel waveform data to convert".into());
         }
-        let encoded = pending.traces.iter()
-            .map(wiparse_core::waveform_file::waveform_isf_bytes)
-            .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-        let parts: Vec<_> = encoded.iter().enumerate().map(|(index, bytes)| ((index + 1) as u8, bytes.as_slice())).collect();
-        std::fs::write(&out, join_tek_isf_channels(&parts)).map_err(|e| e.to_string())?;
-        return Ok(vec![out]);
+        use std::io::Write;
+        let mut out = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        for (i, trace) in pending.traces.iter().enumerate() {
+            if i > 0 { out.write_all(b"\n").map_err(|e| e.to_string())?; }
+            let bytes = wiparse_core::waveform_file::waveform_isf_bytes(trace).map_err(|e| e.to_string())?;
+            out.write_all(&bytes).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
 
     // Other native formats: one multi-column CSV at the chosen stem.
-    let out = path.with_extension("csv");
-    let csv = waveforms_to_spreadsheet_csv(&pending.traces);
-    std::fs::write(&out, csv).map_err(|e| e.to_string())?;
-    Ok(vec![out])
+    use std::io::Write;
+    let mut writer = std::io::BufWriter::with_capacity(128 * 1024, std::fs::File::create(path).map_err(|e| e.to_string())?);
+    wiparse_core::waveform_file::write_spreadsheet_csv(&mut writer, &pending.traces)
+        .and_then(|()| writer.flush()).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy)]
@@ -4438,45 +4467,17 @@ fn scope_waveform_save_dialog(
 }
 
 fn kind_sort_key(kind: Option<InstrumentKind>) -> u8 {
-    match kind {
-        Some(InstrumentKind::Oscilloscope) => 0,
-        Some(InstrumentKind::DcSource) => 1,
-        Some(InstrumentKind::ElectronicLoad) => 2,
-        Some(InstrumentKind::Multimeter) => 3,
-        Some(InstrumentKind::DebugProbe) => 4,
-        Some(InstrumentKind::UsbBridge) => 5,
-        Some(InstrumentKind::WiparseDongle) => 6,
-        Some(InstrumentKind::Generic) => 7,
-        None => 8,
-    }
+    kind.map_or(KINDS.len(),instrument_kind_slot) as u8
+}
+fn instrument_kind_slot(kind:InstrumentKind)->usize{KINDS.iter().position(|entry|entry.0==kind).expect("instrument catalogue")}
+fn instrument_name(lang:Lang,kind:InstrumentKind)->&'static str{
+    let (_,zh,en)=KINDS[instrument_kind_slot(kind)];
+    text(lang,zh,en)
 }
 
-fn instrument_kind_slot(kind: InstrumentKind) -> usize {
-    match kind {
-        InstrumentKind::Oscilloscope => 0,
-        InstrumentKind::DcSource => 1,
-        InstrumentKind::ElectronicLoad => 2,
-        InstrumentKind::Multimeter => 3,
-        InstrumentKind::DebugProbe => 4,
-        InstrumentKind::UsbBridge => 5,
-        InstrumentKind::WiparseDongle => 6,
-        InstrumentKind::Generic => 0,
-    }
+fn panel_channels(d:&DeviceUi)->u8{
+    if matches!(d.kind,InstrumentKind::Oscilloscope|InstrumentKind::DcSource){d.capabilities.channels.min(4)}else{d.capabilities.channels}
 }
-
-fn instrument_name(lang: Lang, kind: InstrumentKind) -> &'static str {
-    match kind {
-        InstrumentKind::Oscilloscope => text(lang, "示波器", "Oscilloscope"),
-        InstrumentKind::DcSource => text(lang, "直流电源", "DC Source"),
-        InstrumentKind::ElectronicLoad => text(lang, "电子负载", "Electronic Load"),
-        InstrumentKind::Multimeter => text(lang, "数字万用表", "Digital Multimeter"),
-        InstrumentKind::DebugProbe => text(lang, "调试探针", "Debug Probe"),
-        InstrumentKind::UsbBridge => text(lang, "USB 桥", "USB Bridge"),
-        InstrumentKind::WiparseDongle => text(lang, "WiParse-dongle", "WiParse-dongle"),
-        InstrumentKind::Generic => text(lang, "通用 SCPI", "Generic SCPI"),
-    }
-}
-
 fn instrument_control_hint(lang: Lang, kind: InstrumentKind) -> &'static str {
     match kind {
         InstrumentKind::Oscilloscope => text(
@@ -5025,7 +5026,7 @@ fn twin_face_of(
             for i in 0..n as usize {
                 let ch = i + 1;
                 rows.push(TwinSourceCh {
-                    on: device.controls.source_outputs[i],
+                    on: false, // no physical readback
                     set_v: device.controls.source_voltages[i],
                     set_i: device.controls.source_currents[i],
                     meas_v: latest_pair(latest, id, &format!("CH{ch} Voltage")),
@@ -5038,7 +5039,7 @@ fn twin_face_of(
         InstrumentKind::ElectronicLoad => TwinFace::Load {
             mode: device.controls.load_mode.clone(),
             level: device.controls.load_level,
-            input: device.controls.load_input,
+            input: false, // no physical readback
             voltage: latest_pair(latest, id, "Voltage"),
             current: latest_pair(latest, id, "Current"),
             power: latest_pair(latest, id, "Power"),
@@ -5047,14 +5048,7 @@ fn twin_face_of(
             function: device.controls.dmm_function.label().to_owned(),
             unit: device.controls.dmm_function.unit().to_owned(),
             autorange: device.controls.dmm_autorange,
-            reading: latest_pair(latest, id, device.controls.dmm_function.scpi())
-                .or_else(|| latest_pair(latest, id, "Reading"))
-                .or_else(|| {
-                    latest
-                        .iter()
-                        .find(|((did, _), _)| *did == id)
-                        .map(|(_, r)| (r.value, r.unit.clone()))
-                }),
+            reading: latest_pair(latest, id, device.controls.dmm_function.scpi()),
         },
         InstrumentKind::DebugProbe => TwinFace::Probe {
             chip: if device.controls.probe_chip.trim().is_empty() {
@@ -5139,7 +5133,7 @@ fn twin_face_json(face: &TwinFace) -> serde_json::Value {
             "channels": channels,
             "rows": rows.iter().enumerate().map(|(i, r)| serde_json::json!({
                 "channel": i + 1,
-                "output": r.on,
+                "output": null, "physical_verified":false,
                 "set_v": r.set_v,
                 "set_i": r.set_i,
                 "meas_v": meas(&r.meas_v),
@@ -5150,7 +5144,7 @@ fn twin_face_json(face: &TwinFace) -> serde_json::Value {
         TwinFace::Load {
             mode,
             level,
-            input,
+            input:_,
             voltage,
             current,
             power,
@@ -5158,7 +5152,7 @@ fn twin_face_json(face: &TwinFace) -> serde_json::Value {
             "type": "electronic_load",
             "mode": mode,
             "level": level,
-            "input": input,
+            "input": null,"physical_verified":false,
             "voltage": meas(voltage),
             "current": meas(current),
             "power": meas(power),
@@ -5826,11 +5820,7 @@ fn paint_face_dc_source(
         painter.text(
             egui::pos2(lcd.right() - 6.0, y + 2.0),
             egui::Align2::RIGHT_TOP,
-            if row.on {
-                format!("ON {tag}")
-            } else {
-                format!("OFF")
-            },
+            format!("? {tag}"),
             egui::FontId::monospace(10.0),
             if row.on {
                 hud.ok
@@ -6028,7 +6018,7 @@ fn paint_face_load(
             "{}  LVL {:.4}  {}",
             mode,
             level,
-            if input { "SINK" } else { "OPEN" }
+            "INPUT ?"
         ),
         egui::FontId::monospace(10.0),
         color,
@@ -6627,6 +6617,7 @@ fn overview_runtime_status(
         };
         return (label, Color32::from_rgb(0xFF, 0xD6, 0x0A));
     }
+    if device.last_error.is_some(){return (text(lang,"需核对","Check").into(),Color32::from_rgb(220,128,52));}
     if device.acquiring && device.paused {
         return (
             text(lang, "保持", "HOLD").into(),
@@ -6642,20 +6633,8 @@ fn overview_runtime_status(
     if device.controls.probe_rtt_on {
         return ("RTT".into(), Color32::from_rgb(0x4A, 0xE3, 0xFF));
     }
-    if device.controls.source_outputs.iter().any(|on| *on) {
-        return (
-            text(lang, "输出开", "OUTPUT").into(),
-            Color32::from_rgb(0x30, 0xD1, 0x58),
-        );
-    }
-    if device.controls.load_input {
-        return (
-            text(lang, "带载", "SINK").into(),
-            Color32::from_rgb(0x30, 0xD1, 0x58),
-        );
-    }
     (
-        text(lang, "待机", "STANDBY").into(),
+        text(lang, "已连接", "Connected").into(),
         Color32::from_rgb(0x7A, 0xC8, 0xE0),
     )
 }
@@ -6663,16 +6642,14 @@ fn overview_runtime_status(
 fn overview_status_key(device: &DeviceUi, busy_device: Option<u64>) -> &'static str {
     if busy_device == Some(device.id) {
         "busy"
+    } else if device.last_error.is_some(){
+        "error"
     } else if device.acquiring && device.paused {
         "hold"
     } else if device.acquiring {
         "live"
     } else if device.controls.probe_rtt_on {
         "rtt"
-    } else if device.controls.source_outputs.iter().any(|on| *on) {
-        "output"
-    } else if device.controls.load_input {
-        "sink"
     } else {
         "standby"
     }
@@ -6717,18 +6694,9 @@ fn overview_param_lines(
         InstrumentKind::DcSource => {
             for i in 0..device.capabilities.channels.max(1).min(4) as usize {
                 let ch = i + 1;
-                let on = if device.controls.source_outputs[i] {
-                    "ON"
-                } else {
-                    "OFF"
-                };
-                let v = latest_pair(latest, id, &format!("CH{ch} Voltage"))
-                    .map(|(v, _)| v)
-                    .unwrap_or(device.controls.source_voltages[i]);
-                let a = latest_pair(latest, id, &format!("CH{ch} Current"))
-                    .map(|(a, _)| a)
-                    .unwrap_or(device.controls.source_currents[i]);
-                out.push((format!("CH{ch}"), format!("{v:.3} V  {a:.3} A  {on}")));
+                let v=latest_pair(latest,id,&format!("CH{ch} Voltage")).map(|(v,_)|format!("{v:.3} V")).unwrap_or("—".into());
+                let a=latest_pair(latest,id,&format!("CH{ch} Current")).map(|(a,_)|format!("{a:.3} A")).unwrap_or("—".into());
+                out.push((format!("CH{ch}"),format!("{v}  {a}  {}",device.controls.output_request[i].label(lang))));
             }
         }
         InstrumentKind::ElectronicLoad => {
@@ -6742,11 +6710,7 @@ fn overview_param_lines(
             ));
             out.push((
                 text(lang, "输入", "INP").into(),
-                if device.controls.load_input {
-                    "ON".into()
-                } else {
-                    "OFF".into()
-                },
+                device.controls.input_request.label(lang),
             ));
         }
         InstrumentKind::Multimeter => {
@@ -6754,7 +6718,7 @@ fn overview_param_lines(
                 text(lang, "功能", "FUNC").into(),
                 device.controls.dmm_function.label().into(),
             ));
-            if let Some((_, r)) = latest.iter().find(|((did, _), _)| *did == id) {
+            if let Some(r)=latest.get(&(id,device.controls.dmm_function.scpi().to_owned())) {
                 out.push((text(lang, "读数", "READ").into(), fmt(r)));
             }
         }
@@ -7234,15 +7198,15 @@ fn publish_instrument_event(bus: &crate::backend::EventBus, event: &Event, job_s
                 None,
             );
         }
-        Event::WaveformSaved { .. } => {} // Published through instrument.job_done after UI bookkeeping.
+        Event::WaveformSaved { .. } | Event::ManualSaveFailed { .. } => {} // Final result published through instrument.job_done.
         Event::Error {
-            id,
+            op,id,
             job_id,
             message,
         } => {
             bus.publish(
                 "instrument.error",
-                serde_json::json!({ "device_id": id, "job_session": job_session, "job_id": job_id, "message": message }),
+                serde_json::json!({ "device_id": id, "operation":format!("{op:?}"), "job_session": job_session, "job_id": job_id, "message": message }),
                 None,
             );
         }
@@ -7591,7 +7555,7 @@ mod layout_audit {
         assert!(
             matches!(commands[1], ControlCommand::SourceCurrent {channel: 1, value} if value == 2.0)
         );
-        assert!(!panel.devices[0].controls.source_outputs[0]);
+        assert_eq!(panel.devices[0].controls.output_request[0].json()["desired"],serde_json::Value::Null);
         panel.on_exit();
     }
 }
@@ -7723,4 +7687,19 @@ impl InstrumentControlPanel {
   let result=loop{p.pump(&ctx);let r=p.api_job_get(&json!({"job_id":job}));if r.data["state"]=="completed"{break r;}assert!(Instant::now()<end,"screenshot did not complete");std::thread::sleep(Duration::from_millis(5));};
   assert_eq!(result.data["ok"],true);assert_eq!(result.data["device_id"],id);
  }
+}
+
+#[cfg(test)]
+impl InstrumentControlPanel{
+    pub(crate) fn global_pair()->(Self,impl Fn()->Option<(u64,u64,Option<PathBuf>)>){
+        let mut p=Self::new(&AppConfig::default());
+        let(tx,rx)=crossbeam_channel::bounded(1);p.tx=tx;
+        for id in [1,2]{
+            let event=connected_event(id,&open_demo_session(InstrumentKind::Oscilloscope).unwrap());
+            p.handle_event(&Default::default(),event);
+        }
+        p.selected_id=Some(1);
+        (p,move||match rx.try_recv().ok()?{Job::Capture{id,job_id,save_path}=>Some((id,job_id.unwrap(),save_path)),_=>panic!("unexpected operation")})
+    }
+    pub(crate) fn global_remove_scope(&mut self){self.handle_event(&Default::default(),Event::Disconnected(2));}
 }

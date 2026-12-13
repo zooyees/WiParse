@@ -200,7 +200,7 @@ pub fn spawn_pull_install(
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        match cmd.output() {
+        match limited_output(&mut cmd) {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout).to_string();
                 let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -208,7 +208,7 @@ pub fn spawn_pull_install(
                     let _ = tx.send(MarketJobEvent::Log(format!("[marketplace] {stderr}")));
                 }
                 match serde_json::from_str::<PullResult>(stdout.trim()) {
-                    Ok(r) if r.ok => {
+                    Ok(r) if r.ok && out.status.success() => {
                         let _ = tx.send(MarketJobEvent::InstallOk {
                             id: r.id.unwrap_or(plugin_id),
                             version: r.version.unwrap_or(version),
@@ -229,22 +229,9 @@ pub fn spawn_pull_install(
                         });
                     }
                     Err(_) => {
-                        if out.status.success() {
-                            let _ = tx.send(MarketJobEvent::InstallOk {
-                                id: plugin_id,
-                                version,
-                                dir: String::new(),
-                            });
-                        } else {
-                            let _ = tx.send(MarketJobEvent::InstallErr {
-                                id: plugin_id,
-                                message: if stdout.trim().is_empty() {
-                                    stderr
-                                } else {
-                                    stdout
-                                },
-                            });
-                        }
+                        let _ = tx.send(MarketJobEvent::InstallErr {
+                            id: plugin_id, message: format!("Invalid marketplace receipt ({}) {stderr}", out.status),
+                        });
                     }
                 }
             }
@@ -288,7 +275,7 @@ pub fn spawn_uninstall(
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        match cmd.output() {
+        match limited_output(&mut cmd) {
             Ok(out) if out.status.success() => {
                 let _ = tx.send(MarketJobEvent::UninstallOk {
                     id: plugin_id,
@@ -348,4 +335,75 @@ pub fn fetch_meta(
     version: &str,
 ) -> Result<MarketplacePackageMeta, String> {
     fetch_version_meta(base_url, id, version).map_err(|e| e.to_string())
+}
+
+fn limited_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    use std::io::{Error, Read};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    const LIMIT: usize = 1024 * 1024;
+    fn drain(mut pipe: impl Read, overflow: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = pipe.read(&mut buf)?;
+            if n == 0 { return Ok(data); }
+            if data.len() + n > LIMIT {
+                overflow.store(true, std::sync::atomic::Ordering::Release);
+                return Err(Error::other("Marketplace output limit exceeded"));
+            }
+            data.extend_from_slice(&buf[..n]);
+        }
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    #[cfg(windows)]
+    let _tree = crate::test_tool::PluginTree::attach(&child).map_err(|e| { let _ = child.kill(); let _ = child.wait(); e })?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let out_flag = overflow.clone();
+    let err_flag = overflow.clone();
+    let a = std::thread::spawn(move || drain(stdout, out_flag));
+    let b = std::thread::spawn(move || drain(stderr, err_flag));
+    let start = Instant::now();
+    let mut exit_seen = None;
+    loop {
+        let status = child.try_wait()?;
+        if let Some(status) = status {
+            if a.is_finished() && b.is_finished() {
+                return Ok(std::process::Output {status,
+                    stdout: a.join().map_err(|_| Error::other("Marketplace reader stopped"))??,
+                    stderr: b.join().map_err(|_| Error::other("Marketplace reader stopped"))??});
+            }
+            if exit_seen.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2) {
+                return Err(Error::other("Marketplace pipes still open after exit"));
+            }
+        }
+        if overflow.load(std::sync::atomic::Ordering::Acquire) {
+            if status.is_none() { child.kill()?; child.wait()?; }
+            return Err(Error::other("Marketplace output limit exceeded; check installation status"));
+        }
+        if start.elapsed() > Duration::from_secs(300) {
+            child.kill()?;
+            child.wait()?;
+            return Err(Error::other("Marketplace timed out; check installation status"));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn marketplace_bounded_child_receives_both_streams_and_stops_overflow() {
+    let mut ok = Command::new("node");
+    ok.args(["-e", "process.stdout.write('receipt');process.stderr.write('diagnostic')"]);
+    let out = limited_output(&mut ok).unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"receipt");
+    assert_eq!(out.stderr, b"diagnostic");
+    let mut flood = Command::new("node");
+    flood.args(["-e", "process.stdout.on('error',()=>{});process.stdout.write(Buffer.alloc(2*1024*1024));setInterval(()=>{},1000)"]);
+    let start = std::time::Instant::now();
+    assert!(limited_output(&mut flood).unwrap_err().to_string().contains("limit"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
 }

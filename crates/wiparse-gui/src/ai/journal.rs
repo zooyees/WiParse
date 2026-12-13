@@ -568,14 +568,15 @@ impl Journal {
     }
 }
 
-pub(crate) fn show_progress(ui: &mut egui::Ui, w: &Workflow) {
+pub(crate) fn show_progress(ui: &mut egui::Ui, w: &Workflow, lang:wiparse_core::i18n::Lang) {
+    let en=lang==wiparse_core::i18n::Lang::En;
     use wiparse_core::ai::workflow::State;
     let rows = w.progress();
     if rows.is_empty() {
         return;
     }
     let done = rows.iter().filter(|(_, s)| s == &State::Done).count();
-    egui::CollapsingHeader::new(format!("任务进度 {done}/{}", rows.len()))
+    egui::CollapsingHeader::new(format!("{} {done}/{}", if en{"Progress"}else{"任务进度"},rows.len()))
         .id_salt("agent-goals")
         .show(ui, |ui| {
             for (title, state) in &rows {
@@ -585,6 +586,8 @@ pub(crate) fn show_progress(ui: &mut egui::Ui, w: &Workflow) {
                     State::Done => "已验证",
                     State::Blocked => "阻塞",
                 };
+                let label=if en{match state{State::Pending=>"Pending",State::Running=>"Running",State::Done=>"Verified",State::Blocked=>"Blocked"}}else{label};
+                let title=if en{wiparse_core::ai::skills::BUILTINS.iter().find(|s|s.title==title).map_or(title.as_str(),|s|wiparse_core::ai::skills::english_title(s.id))}else{title.as_str()};
                 ui.label(format!("{label} · {title}"));
             }
             for step in &w.steps {

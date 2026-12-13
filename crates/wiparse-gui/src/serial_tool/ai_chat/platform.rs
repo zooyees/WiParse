@@ -539,8 +539,7 @@ impl SerialToolPanel {
                 chat.run.as_ref().and_then(|r|r.journal.as_ref()).map(|j|j.needs_readback(&method,&fingerprint_params)).transpose()?.unwrap_or(false)
             }
         } else {false};
-        if controls && (previous_unknown || chat.run.as_ref().is_some_and(|r|r.uncertain.contains(&fingerprint)))
-            && !wiparse_core::platform_api::interrupt_call(&wiparse_core::engineering_agent::Call{method:method.clone(),params:params.clone()}) {
+        if controls && (previous_unknown || chat.run.as_ref().is_some_and(|r|r.uncertain.contains(&fingerprint))) {
             if let Some(run)=chat.run.as_mut(){
                 run.pending_readback=Some((fingerprint.clone(),format!("{method} · {}",fingerprint_params)));
             }

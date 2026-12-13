@@ -699,6 +699,8 @@ fn format_frequency(hz: f64) -> String {
 }
 
 struct LcState {
+    computed: Option<(String,InductanceUnit,String,ResistanceUnit,String,CapacitanceUnit,String,ResistanceUnit)>,
+    stale:bool,
     inductance: String,
     inductance_unit: InductanceUnit,
     inductor_esr: String,
@@ -719,6 +721,7 @@ struct LcResult {
 impl Default for LcState {
     fn default() -> Self {
         Self {
+            computed:None,stale:false,
             inductance: "10".into(),
             inductance_unit: InductanceUnit::Microhenry,
             inductor_esr: "50".into(),
@@ -734,7 +737,10 @@ impl Default for LcState {
 }
 
 impl LcState {
+    fn sync(&mut self){if self.computed.as_ref().is_some_and(|key|key.0!=self.inductance || key.1!=self.inductance_unit || key.2!=self.inductor_esr || key.3!=self.inductor_esr_unit || key.4!=self.capacitance || key.5!=self.capacitance_unit || key.6!=self.capacitor_esr || key.7!=self.capacitor_esr_unit){self.computed=None;self.result=None;self.error=None;self.stale=true}}
+
     fn calculate(&mut self) {
+        self.computed=Some((self.inductance.clone(),self.inductance_unit.clone(),self.inductor_esr.clone(),self.inductor_esr_unit.clone(),self.capacitance.clone(),self.capacitance_unit.clone(),self.capacitor_esr.clone(),self.capacitor_esr_unit.clone()));self.stale=false;
         let result = (|| {
             let l = inductance_h(
                 parse_number(&self.inductance, CalcError::InvalidInductance)?,
@@ -774,6 +780,8 @@ impl LcState {
 }
 
 struct BandpassState {
+    computed: Option<(String,ResistanceUnit,String,CapacitanceUnit,String,ResistanceUnit,String,CapacitanceUnit)>,
+    stale:bool,
     r_hp: String,
     r_hp_unit: ResistanceUnit,
     c_hp: String,
@@ -789,6 +797,7 @@ struct BandpassState {
 impl Default for BandpassState {
     fn default() -> Self {
         Self {
+            computed:None,stale:false,
             r_hp: "10".into(),
             r_hp_unit: ResistanceUnit::Kiloohm,
             c_hp: "100".into(),
@@ -804,7 +813,10 @@ impl Default for BandpassState {
 }
 
 impl BandpassState {
+    fn sync(&mut self){if self.computed.as_ref().is_some_and(|key|key.0!=self.r_hp || key.1!=self.r_hp_unit || key.2!=self.c_hp || key.3!=self.c_hp_unit || key.4!=self.r_lp || key.5!=self.r_lp_unit || key.6!=self.c_lp || key.7!=self.c_lp_unit){self.computed=None;self.result=None;self.error=None;self.stale=true}}
+
     fn calculate(&mut self) {
+        self.computed=Some((self.r_hp.clone(),self.r_hp_unit.clone(),self.c_hp.clone(),self.c_hp_unit.clone(),self.r_lp.clone(),self.r_lp_unit.clone(),self.c_lp.clone(),self.c_lp_unit.clone()));self.stale=false;
         let result = (|| {
             let r_hp = positive_scaled(
                 parse_number(&self.r_hp, CalcError::InvalidHighPass)?,
@@ -842,6 +854,8 @@ impl BandpassState {
 }
 
 struct QState {
+    computed: Option<(String,String,String,String)>,
+    stale:bool,
     v1: String,
     v2: String,
     bias: String,
@@ -853,6 +867,7 @@ struct QState {
 impl Default for QState {
     fn default() -> Self {
         Self {
+            computed:None,stale:false,
             v1: "10".into(),
             v2: "8".into(),
             bias: "0".into(),
@@ -864,7 +879,10 @@ impl Default for QState {
 }
 
 impl QState {
+    fn sync(&mut self){if self.computed.as_ref().is_some_and(|key|key.0!=self.v1 || key.1!=self.v2 || key.2!=self.bias || key.3!=self.intervals){self.computed=None;self.result=None;self.error=None;self.stale=true}}
+
     fn calculate(&mut self) {
+        self.computed=Some((self.v1.clone(),self.v2.clone(),self.bias.clone(),self.intervals.clone()));self.stale=false;
         let result = (|| {
             let v1 = parse_number(&self.v1, CalcError::InvalidPeaks)?;
             let v2 = parse_number(&self.v2, CalcError::InvalidPeaks)?;
@@ -886,6 +904,8 @@ impl QState {
 }
 
 struct RcState {
+    computed: Option<(String,ResistanceUnit,String,CapacitanceUnit,String,String,String,TimeUnit)>,
+    stale:bool,
     resistance: String,
     resistance_unit: ResistanceUnit,
     capacitance: String,
@@ -901,6 +921,7 @@ struct RcState {
 impl Default for RcState {
     fn default() -> Self {
         Self {
+            computed:None,stale:false,
             resistance: "10".into(),
             resistance_unit: ResistanceUnit::Kiloohm,
             capacitance: "100".into(),
@@ -916,7 +937,10 @@ impl Default for RcState {
 }
 
 impl RcState {
+    fn sync(&mut self){if self.computed.as_ref().is_some_and(|key|key.0!=self.resistance || key.1!=self.resistance_unit || key.2!=self.capacitance || key.3!=self.capacitance_unit || key.4!=self.initial_voltage || key.5!=self.final_voltage || key.6!=self.time || key.7!=self.time_unit){self.computed=None;self.result=None;self.error=None;self.stale=true}}
+
     fn calculate(&mut self) {
+        self.computed=Some((self.resistance.clone(),self.resistance_unit.clone(),self.capacitance.clone(),self.capacitance_unit.clone(),self.initial_voltage.clone(),self.final_voltage.clone(),self.time.clone(),self.time_unit.clone()));self.stale=false;
         let result = (|| {
             let resistance = positive_scaled(
                 parse_number(&self.resistance, CalcError::InvalidResistance)
@@ -962,6 +986,8 @@ impl RcState {
 }
 
 struct CrcState {
+    computed: Option<(String,CrcInputMode,CrcPreset,u8,String,String,String,bool,bool)>,
+    stale:bool,
     data: String,
     input_mode: CrcInputMode,
     preset: CrcPreset,
@@ -978,6 +1004,7 @@ struct CrcState {
 impl Default for CrcState {
     fn default() -> Self {
         Self {
+            computed:None,stale:false,
             data: "123456789".into(),
             input_mode: CrcInputMode::Text,
             preset: CrcPreset::Crc32IsoHdlc,
@@ -994,6 +1021,8 @@ impl Default for CrcState {
 }
 
 impl CrcState {
+    fn sync(&mut self){if self.computed.as_ref().is_some_and(|key|key.0!=self.data || key.1!=self.input_mode || key.2!=self.preset || key.3!=self.custom_width || key.4!=self.custom_poly || key.5!=self.custom_init || key.6!=self.custom_xorout || key.7!=self.custom_refin || key.8!=self.custom_refout){self.computed=None;self.result=None;self.error=None;self.stale=true}}
+
     fn active_params(&self) -> Result<CrcParams, CrcError> {
         if let Some(params) = self.preset.params() {
             return Ok(params);
@@ -1013,6 +1042,7 @@ impl CrcState {
     }
 
     fn calculate(&mut self) {
+        self.computed=Some((self.data.clone(),self.input_mode.clone(),self.preset.clone(),self.custom_width.clone(),self.custom_poly.clone(),self.custom_init.clone(),self.custom_xorout.clone(),self.custom_refin.clone(),self.custom_refout.clone()));self.stale=false;
         let result = (|| {
             let data = match self.input_mode {
                 CrcInputMode::Hex => parse_hex_data(&self.data)?,
@@ -1035,6 +1065,7 @@ impl CrcState {
 }
 
 pub struct CalculatorPanel {
+    category: usize,
     source_lease: wiparse_core::ai::source_lease::SourceLease,
     published_summary: Value,
     published_api: Value,
@@ -1049,6 +1080,7 @@ pub struct CalculatorPanel {
 impl CalculatorPanel {
     pub fn new() -> Self {
         let mut panel=Self {
+            category: 0,
             source_lease: Default::default(),
             published_summary: Value::Null,
             published_api: Value::Null,
@@ -1073,6 +1105,11 @@ impl CalculatorPanel {
     // GUI/API edits operate on the panel's private working state. Only the
     // published summary is visible to cross-page AI snapshots.
     fn publish_ai_summary(&mut self) {
+        self.crc.sync();
+        self.rc.sync();
+        self.q.sync();
+        self.bandpass.sync();
+        self.lc.sync();
         let next=self.build_ai_summary();
         if next!=self.published_summary || self.published_api["crc"]["data"].as_str()!=Some(self.crc.data.as_str()) || !self.converter.api_snapshot_matches(&self.published_api["converter"]) {
             let api=self.build_api_get();
@@ -1088,8 +1125,8 @@ impl CalculatorPanel {
     fn build_ai_summary(&self) -> Value {
         let clip = |text: &str, limit: usize| text.chars().take(limit).collect::<String>();
         let si=|s:&str,scale:f64|s.trim().parse::<f64>().ok().filter(|v|v.is_finite()).map(|v|v*scale).filter(|v|v.is_finite());
-        json!({"input_si":{"lc":{"inductance_h":si(&self.lc.inductance,self.lc.inductance_unit.scale()),"capacitance_f":si(&self.lc.capacitance,self.lc.capacitance_unit.scale())},"bandpass":{"r_hp_ohm":si(&self.bandpass.r_hp,self.bandpass.r_hp_unit.scale()),"c_hp_f":si(&self.bandpass.c_hp,self.bandpass.c_hp_unit.scale()),"r_lp_ohm":si(&self.bandpass.r_lp,self.bandpass.r_lp_unit.scale()),"c_lp_f":si(&self.bandpass.c_lp,self.bandpass.c_lp_unit.scale())},"rc":{"resistance_ohm":si(&self.rc.resistance,self.rc.resistance_unit.scale()),"capacitance_f":si(&self.rc.capacitance,self.rc.capacitance_unit.scale()),"time_s":si(&self.rc.time,self.rc.time_unit.scale())}},"result_quality":"cached results may predate input edits; use calc.evaluate with input_si for a fresh calculation; null means unavailable; not a physical measurement",
-            "lc": {
+        json!({"input_si":{"lc":{"inductance_h":si(&self.lc.inductance,self.lc.inductance_unit.scale()),"capacitance_f":si(&self.lc.capacitance,self.lc.capacitance_unit.scale())},"bandpass":{"r_hp_ohm":si(&self.bandpass.r_hp,self.bandpass.r_hp_unit.scale()),"c_hp_f":si(&self.bandpass.c_hp,self.bandpass.c_hp_unit.scale()),"r_lp_ohm":si(&self.bandpass.r_lp,self.bandpass.r_lp_unit.scale()),"c_lp_f":si(&self.bandpass.c_lp,self.bandpass.c_lp_unit.scale())},"rc":{"resistance_ohm":si(&self.rc.resistance,self.rc.resistance_unit.scale()),"capacitance_f":si(&self.rc.capacitance,self.rc.capacitance_unit.scale()),"time_s":si(&self.rc.time,self.rc.time_unit.scale())}},"result_quality":"stale inputs require recalculation; use calc.evaluate with input_si for a fresh calculation; null means unavailable; not a physical measurement",
+            "lc": {"stale":self.lc.stale,
                 "inductance": format!("{} {}", self.lc.inductance, self.lc.inductance_unit.label()),
                 "inductor_esr": format!("{} {}", self.lc.inductor_esr, self.lc.inductor_esr_unit.label()),
                 "capacitance": format!("{} {}", self.lc.capacitance, self.lc.capacitance_unit.label()),
@@ -1097,7 +1134,7 @@ impl CalculatorPanel {
                 "frequency_hz": self.lc.result.as_ref().map(|result| result.frequency_hz),
                 "error": self.lc.error.map(|error| format!("{error:?}")),
             },
-            "bandpass": {
+            "bandpass": {"stale":self.bandpass.stale,
                 "high_pass": format!("{} {} / {} {}", self.bandpass.r_hp, self.bandpass.r_hp_unit.label(), self.bandpass.c_hp, self.bandpass.c_hp_unit.label()),
                 "low_pass": format!("{} {} / {} {}", self.bandpass.r_lp, self.bandpass.r_lp_unit.label(), self.bandpass.c_lp, self.bandpass.c_lp_unit.label()),
                 "low_hz": self.bandpass.result.as_ref().map(|result| result.f_low_hz),
@@ -1106,7 +1143,7 @@ impl CalculatorPanel {
                 "q": self.bandpass.result.as_ref().map(|result| result.q),
                 "error": self.bandpass.error.map(|error| format!("{error:?}")),
             },
-            "q_factor": {
+            "q_factor": {"stale":self.q.stale,
                 "voltage_unit":"V",
                 "v1": self.q.v1.as_str(),
                 "v2": self.q.v2.as_str(),
@@ -1116,7 +1153,7 @@ impl CalculatorPanel {
                 "approx_q": self.q.result.as_ref().map(|result| result.approx_q),
                 "error": self.q.error.map(|error| format!("{error:?}")),
             },
-            "rc": {
+            "rc": {"stale":self.rc.stale,
                 "resistance": format!("{} {}", self.rc.resistance, self.rc.resistance_unit.label()),
                 "capacitance": format!("{} {}", self.rc.capacitance, self.rc.capacitance_unit.label()),
                 "initial_voltage": self.rc.initial_voltage.as_str(),
@@ -1126,7 +1163,7 @@ impl CalculatorPanel {
                 "capacitor_voltage_v": self.rc.result.as_ref().map(|result| result.capacitor_voltage_v),
                 "error": self.rc.error,
             },
-            "crc": {
+            "crc": {"stale":self.crc.stale,"input_mode":format!("{:?}",self.crc.input_mode),"parameters":self.crc.active_params().ok().map(|v|format!("{v:?}")),"selection":format!("{:?}",self.crc.preset),
                 "preset": format!("{:?}", self.crc.preset),
                 "data": clip(&self.crc.data, 120),
                 "result": self.crc.result,
@@ -1143,6 +1180,13 @@ impl CalculatorPanel {
         self.publish_ai_summary();
     }
     fn ui_inner(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
+        let labels = if lang == Lang::Zh { ["全部", "电路计算", "校验与转换"] } else { ["All", "Circuits", "CRC and conversion"] };
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in labels.iter().enumerate() {
+                ui.selectable_value(&mut self.category, index, *label);
+            }
+        });
+        let cards = match self.category { 1 => 0..4, 2 => 4..6, _ => 0..6 };
         let viewport_height = ui.available_height();
         egui::ScrollArea::vertical()
             .id_salt("calculator-dashboard")
@@ -1150,17 +1194,18 @@ impl CalculatorPanel {
             .show(ui, |ui| {
                 let available = ui.available_rect_before_wrap();
                 let gap = 4.0;
-                let (columns, rows) = calculator_grid_shape(available.width());
+                let columns = calculator_grid_shape(available.width()).0.min(cards.len());
+                let rows = cards.len().div_ceil(columns);
                 let cell_width = ((available.width() - gap * (columns.saturating_sub(1) as f32))
                     / columns as f32)
                     .max(1.0);
                 let cell_height = ((viewport_height - gap * (rows.saturating_sub(1) as f32))
                     / rows as f32)
-                    .max(340.0);
+                    .max(12.0 * ui.spacing().interact_size.y + 56.0);
 
-                for index in 0..6 {
-                    let row = index / columns;
-                    let column = index % columns;
+                for (position, index) in cards.clone().enumerate() {
+                    let row = position / columns;
+                    let column = position % columns;
                     let min = Pos2::new(
                         available.left() + column as f32 * (cell_width + gap),
                         available.top() + row as f32 * (cell_height + gap),
@@ -1184,7 +1229,7 @@ impl CalculatorPanel {
                                         .id_salt(("calculator_tool", index))
                                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                                         .auto_shrink([false, false])
-                                        .show(ui, |ui| match index {
+                                        .show(ui, |ui| ui.push_id(("calculator-card", index), |ui| match index {
                                             0 => self.lc_ui(ui, lang, t),
                                             1 => self.bandpass_ui(ui, lang, t),
                                             2 => self.q_ui(ui, lang, t),
@@ -1192,7 +1237,7 @@ impl CalculatorPanel {
                                             4 => self.crc_ui(ui, lang, t),
                                             5 => self.converter.ui(ui, lang, t),
                                             _ => placeholder_ui(ui, lang, t, index + 1),
-                                        });
+                                        }));
                                 });
                         },
                     );
@@ -1215,7 +1260,7 @@ impl CalculatorPanel {
     }
     fn build_api_get(&self) -> serde_json::Value {
         serde_json::json!({
-            "lc": {
+            "lc": {"stale":self.lc.stale,
                 "inductance": self.lc.inductance,
                 "inductance_unit": self.lc.inductance_unit.label(),
                 "capacitance": self.lc.capacitance,
@@ -1223,7 +1268,7 @@ impl CalculatorPanel {
                 "frequency_hz": self.lc.result.as_ref().map(|r| r.frequency_hz),
                 "error": self.lc.error.map(|e| format!("{e:?}")),
             },
-            "bandpass": {
+            "bandpass": {"stale":self.bandpass.stale,
                 "r_hp": self.bandpass.r_hp,
                 "c_hp": self.bandpass.c_hp,
                 "r_lp": self.bandpass.r_lp,
@@ -1232,14 +1277,14 @@ impl CalculatorPanel {
                 "f_high_hz": self.bandpass.result.as_ref().map(|r| r.f_high_hz),
                 "error": self.bandpass.error.map(|e| format!("{e:?}")),
             },
-            "q": {
+            "q": {"stale":self.q.stale,
                 "v1": self.q.v1, "v2": self.q.v2, "bias": self.q.bias, "intervals": self.q.intervals,
             },
-            "rc": {
+            "rc": {"stale":self.rc.stale,
                 "resistance": self.rc.resistance,
                 "capacitance": self.rc.capacitance,
             },
-            "crc": { "data": self.crc.data, "result": self.crc.result },
+            "crc": {"stale":self.crc.stale,"input_mode":format!("{:?}",self.crc.input_mode),"parameters":self.crc.active_params().ok().map(|v|format!("{v:?}")),"selection":format!("{:?}",self.crc.preset), "data": self.crc.data, "result": self.crc.result },
             "converter": self.converter.api_get(),
         })
     }
@@ -1369,41 +1414,14 @@ impl CalculatorPanel {
                 "Series LC resonance and tank current",
             ),
         );
-        let frequency = self
-            .lc
-            .result
-            .as_ref()
-            .map(|result| format_frequency(result.frequency_hz))
-            .unwrap_or_else(|| "—".into());
         ui.columns(2, |columns| {
-            section_heading(
-                &mut columns[0],
-                t,
-                text(lang, "公式与说明", "Formula & notes"),
-            );
-            formula_box(
-                &mut columns[0],
-                t,
-                &[
-                    "f₀ = 1 / (2π√LC)",
-                    "I(f) = 1 / √((R_L+R_C)² + (2πfL−1/(2πfC))²)",
-                    text(
-                        lang,
-                        "曲线采用 1 Vrms 激励，并以 f₀±200 kHz 线性取样。",
-                        "The 1 Vrms curve uses a linear f₀ ± 200 kHz span.",
-                    ),
-                ],
-            );
-            section_heading(&mut columns[0], t, text(lang, "结果", "Result"));
-            result_table(&mut columns[0], t, &[("f₀", frequency)]);
-
-            section_heading(&mut columns[1], t, text(lang, "参数", "Parameters"));
-            let metrics = input_grid_metrics(columns[1].available_width());
+            section_heading(&mut columns[0], t, text(lang, "参数", "Parameters"));
+            let metrics = input_grid_metrics(columns[0].available_width());
             egui::Grid::new("lc_parameter_grid")
                 .num_columns(3)
                 .spacing([metrics.gap, 5.0])
                 .min_row_height(26.0)
-                .show(&mut columns[1], |ui| {
+                .show(&mut columns[0], |ui| {
                     compact_grid_row(
                         ui,
                         metrics,
@@ -1446,17 +1464,28 @@ impl CalculatorPanel {
                     );
                 });
             if compact_calculate_button(
-                &mut columns[1],
+                &mut columns[0],
                 t,
                 text(lang, "计算", "Calculate"),
                 metrics,
             ) {
                 self.lc.calculate();
             }
+            self.lc.sync();
+            let frequency = self
+            .lc
+            .result
+            .as_ref()
+            .map(|result| format_frequency(result.frequency_hz))
+            .unwrap_or_else(|| "—".into());
+        section_heading(&mut columns[1], t, text(lang, "结果", "Result"));
+            result_table(&mut columns[1], t, &[("f₀", frequency)]);
+
             error_slot(
-                &mut columns[1],
+                &mut columns[0],
                 self.lc.error.map(|error| error_text(lang, error)),
             );
+            if self.lc.stale {columns[0].small(text(lang,"输入已修改，待计算","Changed · recalculate"));}
         });
 
         if let Some(result) = &self.lc.result {
@@ -1471,6 +1500,21 @@ impl CalculatorPanel {
             );
             current_plot(ui, t, &result.curve);
         }
+        ui.collapsing(text(lang, "公式与说明", "Formula & notes"), |ui| {
+            formula_box(
+                ui,
+                t,
+                &[
+                    "f₀ = 1 / (2π√LC)",
+                    "I(f) = 1 / √((R_L+R_C)² + (2πfL−1/(2πfC))²)",
+                    text(
+                        lang,
+                        "曲线采用 1 Vrms 激励，并以 f₀±200 kHz 线性取样。",
+                        "The 1 Vrms curve uses a linear f₀ ± 200 kHz span.",
+                    ),
+                ],
+            );
+        });
     }
 
     fn bandpass_ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
@@ -1485,23 +1529,6 @@ impl CalculatorPanel {
                 "Independent 1st-order RC high/low-pass stages",
             ),
         );
-        let rows = if let Some(result) = self.bandpass.result {
-            vec![
-                ("f_L", format_frequency(result.f_low_hz)),
-                ("f_H", format_frequency(result.f_high_hz)),
-                ("BW", format_frequency(result.bandwidth_hz)),
-                ("f₀", format_frequency(result.center_hz)),
-                ("Q", format!("{:.5}", result.q)),
-            ]
-        } else {
-            vec![
-                ("f_L", "—".into()),
-                ("f_H", "—".into()),
-                ("BW", "—".into()),
-                ("f₀", "—".into()),
-                ("Q", "—".into()),
-            ]
-        };
         ui.columns(2, |columns| {
             section_heading(&mut columns[0], t, text(lang, "参数", "Parameters"));
             let metrics = input_grid_metrics(columns[0].available_width());
@@ -1559,16 +1586,35 @@ impl CalculatorPanel {
             ) {
                 self.bandpass.calculate();
             }
-            error_slot(
+            self.bandpass.sync();
+            let rows = if let Some(result) = self.bandpass.result {
+            vec![
+                ("f_L", format_frequency(result.f_low_hz)),
+                ("f_H", format_frequency(result.f_high_hz)),
+                ("BW", format_frequency(result.bandwidth_hz)),
+                ("f₀", format_frequency(result.center_hz)),
+                ("Q", format!("{:.5}", result.q)),
+            ]
+        } else {
+            vec![
+                ("f_L", "—".into()),
+                ("f_H", "—".into()),
+                ("BW", "—".into()),
+                ("f₀", "—".into()),
+                ("Q", "—".into()),
+            ]
+        };
+        error_slot(
                 &mut columns[0],
                 self.bandpass.error.map(|error| error_text(lang, error)),
             );
+            if self.bandpass.stale {columns[0].small(text(lang,"输入已修改，待计算","Changed · recalculate"));}
 
             section_heading(&mut columns[1], t, text(lang, "结果", "Results"));
             result_table(&mut columns[1], t, &rows);
         });
 
-        section_heading(ui, t, text(lang, "公式与说明", "Formula & notes"));
+        ui.collapsing(text(lang, "公式与说明", "Formula & notes"), |ui| {
         formula_box(
             ui,
             t,
@@ -1582,8 +1628,8 @@ impl CalculatorPanel {
                 ),
             ],
         );
-        section_heading(ui, t, text(lang, "电路结构", "Circuit"));
-        bandpass_schematic(ui, t, lang);
+        });
+        ui.collapsing(text(lang, "电路结构", "Circuit"), |ui| bandpass_schematic(ui, t, lang));
     }
 
     fn q_ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
@@ -1598,27 +1644,6 @@ impl CalculatorPanel {
                 "Log decrement across N complete oscillation cycles",
             ),
         );
-        let rows = if let Some(result) = self.q.result {
-            vec![
-                ("δ", format!("{:.6}", result.decrement)),
-                ("ζ", format!("{:.6}", result.damping_ratio)),
-                (
-                    text(lang, "精确 Q", "Exact Q"),
-                    format!("{:.5}", result.exact_q),
-                ),
-                (
-                    text(lang, "近似 Q", "Approx Q"),
-                    format!("{:.5}", result.approx_q),
-                ),
-            ]
-        } else {
-            vec![
-                ("δ", "—".into()),
-                ("ζ", "—".into()),
-                (text(lang, "精确 Q", "Exact Q"), "—".into()),
-                (text(lang, "近似 Q", "Approx Q"), "—".into()),
-            ]
-        };
         ui.columns(2, |columns| {
             section_heading(&mut columns[0], t, text(lang, "参数", "Parameters"));
             let metrics = input_grid_metrics(columns[0].available_width());
@@ -1664,16 +1689,39 @@ impl CalculatorPanel {
             ) {
                 self.q.calculate();
             }
-            error_slot(
+            self.q.sync();
+            let rows = if let Some(result) = self.q.result {
+            vec![
+                ("δ", format!("{:.6}", result.decrement)),
+                ("ζ", format!("{:.6}", result.damping_ratio)),
+                (
+                    text(lang, "精确 Q", "Exact Q"),
+                    format!("{:.5}", result.exact_q),
+                ),
+                (
+                    text(lang, "近似 Q", "Approx Q"),
+                    format!("{:.5}", result.approx_q),
+                ),
+            ]
+        } else {
+            vec![
+                ("δ", "—".into()),
+                ("ζ", "—".into()),
+                (text(lang, "精确 Q", "Exact Q"), "—".into()),
+                (text(lang, "近似 Q", "Approx Q"), "—".into()),
+            ]
+        };
+        error_slot(
                 &mut columns[0],
                 self.q.error.map(|error| error_text(lang, error)),
             );
+            if self.q.stale {columns[0].small(text(lang,"输入已修改，待计算","Changed · recalculate"));}
 
             section_heading(&mut columns[1], t, text(lang, "结果", "Results"));
             result_table(&mut columns[1], t, &rows);
         });
 
-        section_heading(ui, t, text(lang, "公式与说明", "Formula & notes"));
+        ui.collapsing(text(lang, "公式与说明", "Formula & notes"), |ui| {
         formula_box(
             ui,
             t,
@@ -1689,6 +1737,7 @@ impl CalculatorPanel {
                 ),
             ],
         );
+        });
     }
 
     fn rc_ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
@@ -1703,14 +1752,6 @@ impl CalculatorPanel {
                 "Single-pole step response using R_th and C",
             ),
         );
-        let rows = if let Some(result) = self.rc.result {
-            vec![
-                ("τ", format_time(result.tau_s)),
-                ("Vc(t)", format!("{:.6} V", result.capacitor_voltage_v)),
-            ]
-        } else {
-            vec![("τ", "—".into()), ("Vc(t)", "—".into())]
-        };
         ui.columns(2, |columns| {
             section_heading(&mut columns[0], t, text(lang, "参数", "Parameters"));
             let metrics = input_grid_metrics(columns[0].available_width());
@@ -1766,16 +1807,26 @@ impl CalculatorPanel {
             ) {
                 self.rc.calculate();
             }
-            error_slot(
+            self.rc.sync();
+            let rows = if let Some(result) = self.rc.result {
+            vec![
+                ("τ", format_time(result.tau_s)),
+                ("Vc(t)", format!("{:.6} V", result.capacitor_voltage_v)),
+            ]
+        } else {
+            vec![("τ", "—".into()), ("Vc(t)", "—".into())]
+        };
+        error_slot(
                 &mut columns[0],
                 self.rc.error.map(|error| rc_error_text(lang, error)),
             );
+            if self.rc.stale {columns[0].small(text(lang,"输入已修改，待计算","Changed · recalculate"));}
 
             section_heading(&mut columns[1], t, text(lang, "结果", "Results"));
             result_table(&mut columns[1], t, &rows);
         });
 
-        section_heading(ui, t, text(lang, "公式与说明", "Formula & notes"));
+        ui.collapsing(text(lang, "公式与说明", "Formula & notes"), |ui| {
         let (complete_1, remaining_1) = rc_settling_percentages(1.0);
         let (complete_3, remaining_3) = rc_settling_percentages(3.0);
         let (complete_5, remaining_5) = rc_settling_percentages(5.0);
@@ -1806,6 +1857,7 @@ impl CalculatorPanel {
                 ),
             ],
         );
+        });
     }
 
     fn crc_ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
@@ -1820,7 +1872,6 @@ impl CalculatorPanel {
                 "Common presets and custom polynomials",
             ),
         );
-        section_heading(ui, t, text(lang, "输入", "Input"));
         ui.horizontal(|ui| {
             ui.add_sized(
                 [82.0, 24.0],
@@ -1841,7 +1892,6 @@ impl CalculatorPanel {
             }),
         );
 
-        section_heading(ui, t, text(lang, "参数", "Parameters"));
         ui.horizontal(|ui| {
             ui.add_sized(
                 [82.0, 24.0],
@@ -1881,6 +1931,30 @@ impl CalculatorPanel {
                 ui.checkbox(&mut self.crc.custom_refout, "refout");
             });
         }
+        if ui_theme::accent_button(ui, t, text(lang, "计算", "Calculate")).clicked() {
+            self.crc.calculate();
+        }
+        self.crc.sync();
+        if self.crc.stale {ui.small(text(lang,"输入已修改，待计算","Changed · recalculate"));}
+        error_slot(ui, self.crc.error.map(|error| crc_error_text(lang, error)));
+
+        let result = self
+            .crc
+            .result
+            .and_then(|value| {
+                self.crc
+                    .active_params()
+                    .ok()
+                    .map(|params| format_crc_hex(value, params.width))
+            })
+            .unwrap_or_else(|| "—".into());
+        let copy=self.crc.result.is_some();
+        if copy && ui.small_button(text(lang,"复制结果与参数","Copy result and parameters")).clicked(){
+            ui.ctx().copy_text(format!("{} · {:?} · {:?} · {result}",format!("{:?}",self.crc.preset),self.crc.input_mode,self.crc.active_params().unwrap()));
+        }
+        result_table(ui, t, &[("CRC", result)]);
+
+        ui.collapsing(text(lang, "预设参数", "Preset details"), |ui| {
         if let Ok(params) = self.crc.active_params() {
             result_table(
                 ui,
@@ -1897,25 +1971,8 @@ impl CalculatorPanel {
                 ],
             );
         }
-        if ui_theme::accent_button(ui, t, text(lang, "计算", "Calculate")).clicked() {
-            self.crc.calculate();
-        }
-        error_slot(ui, self.crc.error.map(|error| crc_error_text(lang, error)));
-
-        section_heading(ui, t, text(lang, "结果", "Results"));
-        let result = self
-            .crc
-            .result
-            .and_then(|value| {
-                self.crc
-                    .active_params()
-                    .ok()
-                    .map(|params| format_crc_hex(value, params.width))
-            })
-            .unwrap_or_else(|| "—".into());
-        result_table(ui, t, &[("CRC", result)]);
-
-        section_heading(ui, t, text(lang, "公式与说明", "Formula & notes"));
+        });
+        ui.collapsing(text(lang, "公式与说明", "Formula & notes"), |ui| {
         formula_box(
             ui,
             t,
@@ -1932,6 +1989,7 @@ impl CalculatorPanel {
                 ),
             ],
         );
+        });
     }
 }
 
@@ -2094,7 +2152,7 @@ fn compact_grid_row<U: Copy + PartialEq>(
     ui.add_sized(
         [metrics.label_width, 26.0],
         egui::Label::new(label).truncate(),
-    );
+    ).on_hover_text(label);
     ui.add_sized(
         [metrics.value_width, 26.0],
         egui::TextEdit::singleline(value),
@@ -2120,7 +2178,7 @@ fn compact_plain_grid_row(
     ui.add_sized(
         [metrics.label_width, 26.0],
         egui::Label::new(label).truncate(),
-    );
+    ).on_hover_text(label);
     ui.add_sized(
         [metrics.value_width, 26.0],
         egui::TextEdit::singleline(value),
@@ -2176,19 +2234,9 @@ fn result_table(ui: &mut egui::Ui, t: &Tokens, rows: &[(&str, String)]) {
 }
 
 fn error_slot(ui: &mut egui::Ui, error: Option<&str>) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), 34.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            if let Some(error) = error {
-                ui.label(
-                    egui::RichText::new(error)
-                        .small()
-                        .color(crate::theme::error_color(ui)),
-                );
-            }
-        },
-    );
+    if let Some(error) = error {
+        ui.label(egui::RichText::new(error).color(crate::theme::error_color(ui)));
+    }
 }
 
 fn formula_box(ui: &mut egui::Ui, t: &Tokens, lines: &[&str]) {
@@ -2946,4 +2994,25 @@ impl CalculatorPanel{
   c.publish_ai_summary();assert_eq!(c.ai_summary(),summary);assert!(c.api_get()["crc"]["data"].as_str().unwrap().ends_with('B'));assert!(permit.commit_prepared(||()).is_none());
  }
  #[test]fn agent_uses_the_existing_numeric_engines(){let mut c=CalculatorPanel::new();let lc=c.agent_calculate(&json!({"card":"lc","fields":{"inductance_h":1e-5,"capacitance_f":1e-7}}));assert_eq!(lc["ok"],true);assert!((lc["data"]["result"]["frequency_hz"].as_f64().unwrap()-159154.943091895).abs()<0.001);let rc=c.agent_calculate(&json!({"card":"rc","fields":{"resistance_ohm":1000,"capacitance_f":1e-6,"initial_voltage_v":0,"final_voltage_v":5,"time_s":0.001}}));assert_eq!(rc["ok"],true);assert!((rc["data"]["result"]["time_constant_s"].as_f64().unwrap()-0.001).abs()<1e-12);let crc=c.agent_calculate(&json!({"card":"crc","fields":{"data":"123456789","preset":"CRC-32/ISO-HDLC","input_mode":"utf8"}}));assert_eq!(crc["data"]["result"]["result_decimal"],0xCBF43926u64);let result=c.agent_calculate(&json!({"card":"converter","fields":{"tab":"scientific","expression":"sin(90)","angle_mode":"degrees"}}));assert_eq!(result["data"]["result"],"1");}
+}
+
+#[test]
+fn global_calculation_revision(){
+    let mut p=CalculatorPanel::new();
+    p.crc.data="123456789".into();p.crc.input_mode=CrcInputMode::Text;
+    for change in 0..3 {
+        p.crc.preset=CrcPreset::Crc32IsoHdlc;p.crc.data="123456789".into();p.crc.input_mode=CrcInputMode::Text;
+        p.crc.calculate();assert_eq!(p.crc.result,Some(0xcbf43926));
+        match change{0=>p.crc.data.push('0'),1=>p.crc.input_mode=CrcInputMode::Hex,_=>p.crc.preset=CrcPreset::Crc8}
+        p.publish_ai_summary();
+        for v in [p.api_get(),p.ai_summary()]{assert_eq!(v["crc"]["stale"],true);assert!(v["crc"]["result"].is_null());}
+    }
+    p.lc.calculate();p.bandpass.calculate();p.q.calculate();p.rc.calculate();
+    p.lc.inductor_esr.push('1');p.bandpass.r_hp.push('0');p.q.bias.push('1');p.rc.time.push('0');p.publish_ai_summary();
+    for k in ["lc","bandpass","q","rc"]{assert_eq!(p.ai_summary()[if k=="q"{"q_factor"}else{k}]["stale"],true);assert_eq!(p.api_get()[k]["stale"],true);}
+}
+
+#[cfg(test)]
+impl CalculatorPanel{
+    pub(crate) fn global_dirty(&mut self){self.category=2;self.crc.input_mode=CrcInputMode::Text;self.crc.data="123456789".into();self.crc.calculate();self.crc.data.push('0');self.publish_ai_summary();}
 }

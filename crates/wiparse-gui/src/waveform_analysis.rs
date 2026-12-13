@@ -4,6 +4,7 @@ use crate::plot::{
     bus_lane_from_screen_y, bus_stack_packet_screen_y, PlotTextLabel, ScopeEnvelopePlotItem,
     ScopeVectorPlotItem, LANE_BIT, LANE_BYTE, LANE_CHIP, LANE_PACKET,
 };
+use crate::sidebar_file_tree;
 use crate::theme::{self as ui_theme, Tokens};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2b};
 use egui_plot::{
@@ -23,6 +24,7 @@ use wiparse_core::bus_decode::{
     UartParity,
 };
 mod protocol_view;
+mod workspace;
 #[cfg(test)]
 use crate::waveform_protocol_html::{
     ProtocolReportField, ProtocolReportFrame,
@@ -30,7 +32,7 @@ use crate::waveform_protocol_html::{
 };
 use wiparse_core::protocol::describe_ask_bytes;
 use wiparse_core::config::{load_config, save_config, AppConfig};
-use wiparse_core::i18n::{tr, Lang};
+use wiparse_core::i18n::Lang;
 use wiparse_core::instrument::WaveformTrace;
 use wiparse_core::paths::project_path;
 use wiparse_core::wave_display::{
@@ -38,19 +40,18 @@ use wiparse_core::wave_display::{
     viewport_column_count, WaveViewportSeries,
 };
 use wiparse_core::waveform_file::{
-    load_waveform_file_all, measure_waveform, measure_waveform_range, save_waveform_file,
+    load_waveform_file_with_budget, measure_waveform, measure_waveform_range, save_waveform_file,
     WaveformMeasurements,
 };
 
 const PANEL_GAP: f32 = 4.0;
 const SIDE_W: f32 = ui_theme::SIDEBAR_W;
 /// Compact Y-axis strip width (scope-style, right of plot).
-const CHANNEL_AXIS_COL_W: f32 = 28.0;
+const AXIS_READOUT_PT: f32 = 11.0;
 const AXIS_HANDLE_RADIUS: f32 = 5.5;
 const AXIS_TICK_LEN: f32 = 4.0;
 const BTN: egui::Vec2 = egui::vec2(108.0, 28.0);
 const BTN_SM: egui::Vec2 = egui::vec2(72.0, 28.0);
-const CARD_MARGIN_X: i8 = 6;
 /// Cursor grab distance as a fraction of visible axis span.
 const CURSOR_GRAB_FRAC: f64 = 0.012;
 /// Max zoom-out: view may extend this factor beyond full data extent (X axis).
@@ -77,12 +78,6 @@ enum CursorAxis {
     Y,
 }
 
-/// One first-level subfolder under the browser root that contains waveform sources.
-struct WaveBrowserFolder {
-    name: String,
-    files: Vec<(String, PathBuf)>,
-}
-
 #[derive(serde::Serialize,serde::Deserialize)]
 struct TraceWindow {
     trace_sha256: String,
@@ -91,6 +86,7 @@ struct TraceWindow {
     last_sample: usize,
 }
 struct LoadedWave {
+    hidden: bool,
     load_instance: uuid::Uuid,
     trace_sha256: String,
     path: PathBuf,
@@ -259,6 +255,7 @@ enum WaveLoadEvent {
 }
 
 struct PendingViewportBuild {
+    width:f32,
     view_key: u64,
     x0: f64,
     x1: f64,
@@ -298,6 +295,7 @@ struct DeferredViewportCache {
 const VIEWPORT_SETTLE_SECS: f64 = 0.08;
 
 pub struct WaveformAnalysisPanel {
+    workspace: workspace::Workspace,
     waves: Vec<LoadedWave>,
     source_lease: wiparse_core::ai::source_lease::SourceLease,
     sample_review_lease: wiparse_core::ai::source_lease::SourceLease,
@@ -317,7 +315,8 @@ pub struct WaveformAnalysisPanel {
     /// Configurable root for the sidebar folder browser.
     browser_dir: String,
     browser_scanned_dir: String,
-    browser_folders: Vec<WaveBrowserFolder>,
+    export_job: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    browser_folders: sidebar_file_tree::Browser,
     mode: InteractMode,
     /// Which cursor is being dragged (`1` or `2` on the active axis).
     dragging_cursor: Option<u8>,
@@ -342,6 +341,7 @@ pub struct WaveformAnalysisPanel {
     /// Background viewport LOD rebuild.
     pending_viewport: Option<PendingViewportBuild>,
     /// Latest pan/zoom request while a viewport job is already running.
+    viewport_retry:Option<u64>,viewport_failed:Option<u64>,
     queued_viewport: Option<(u64, f64, f64, f32)>,
     /// Completed LOD pending settle (do not paint-swap mid-wheel).
     deferred_viewport: Option<DeferredViewportCache>,
@@ -390,6 +390,7 @@ impl WaveformAnalysisPanel {
             cfg.apps.instruments.waveform_browser_dir.clone()
         };
         let mut panel = Self {
+            workspace: Default::default(),
             waves: Vec::new(),
             source_lease: Default::default(),
             sample_review_lease: Default::default(),
@@ -407,7 +408,8 @@ impl WaveformAnalysisPanel {
             browser_scanned_dir: String::new(),
             view_line_cache: None,
             gated_measure_cache: None,
-            browser_folders: Vec::new(),
+            export_job: None,
+            browser_folders: sidebar_file_tree::Browser::new(sidebar_file_tree::view::Kind::Waveform),
             mode: InteractMode::Pan,
             dragging_cursor: None,
             fit_request: false,
@@ -419,7 +421,7 @@ impl WaveformAnalysisPanel {
             pending_load: None,
             report_window: None,
             pending_viewport: None,
-            queued_viewport: None,
+            viewport_retry:None,viewport_failed:None,queued_viewport: None,
             deferred_viewport: None,
             last_viewport_request_at: 0.0,
             last_viewport_request_key: None,
@@ -458,12 +460,30 @@ impl WaveformAnalysisPanel {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
+        if let Some(rx) = &self.export_job {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.status = match result {
+                        Ok(Some(path)) => format!("{} {}", t(lang, "已导出", "Exported"), path.display()),
+                        Ok(None) => t(lang, "已取消导出", "Export cancelled").into(),
+                        Err(error) => error,
+                    };
+                    self.export_job = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.export_job = None;
+                    self.status = t(lang, "导出任务意外退出", "Export worker stopped").into();
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
         self.poll_pending_loads(lang);
         self.poll_pending_viewport();
         self.poll_pending_bus_decode();
         if self.bus_decode_dirty && self.schedule_bus_decode() {
             self.bus_decode_dirty = false;
         }
+        if self.pending_load.is_some() || self.pending_bus_decode.is_some() {ui.ctx().request_repaint_after(std::time::Duration::from_millis(70));}
         let typing = ui.ctx().wants_keyboard_input();
         if !typing && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.bus_frame_popup.take().is_none() && self.selected.is_some() {
@@ -476,70 +496,7 @@ impl WaveformAnalysisPanel {
             return;
         }
 
-        let body_top = full.min.y;
-        let body_h = full.height().max(1.0);
-        let right_w = protocol_column_width(full.width());
-        let right_rect = egui::Rect::from_min_max(
-            egui::pos2(full.max.x - right_w, full.min.y),
-            full.max,
-        );
-        let center = egui::Rect::from_min_max(
-            full.min,
-            egui::pos2(right_rect.min.x - PANEL_GAP, full.max.y),
-        );
-        let side_w = ui_theme::resizable_sidebar_width(ui, "waveform_analysis", center,
-            SIDE_W, ui_theme::SIDEBAR_MIN_W, 180.0, PANEL_GAP, tokens);
-        let mid_left = center.min.x + side_w + PANEL_GAP;
-        let mid_right = center.max.x;
-        let plot_w = (mid_right - mid_left).max(1.0);
-        let side_rect = egui::Rect::from_min_size(center.min, egui::vec2(side_w, body_h));
-        // Measure the wrapped toolbar this frame: no reserved blank rows.
-        let toolbar_rect=egui::Rect::from_min_size(egui::pos2(mid_left,body_top),egui::vec2(plot_w,body_h));
-        let mut toolbar_h=0.0;
-        panel_in_rect(ui,toolbar_rect,|ui|{toolbar_h=self.toolbar(ui,lang,tokens);});
-        let plot_top=(body_top+toolbar_h+PANEL_GAP).min(full.bottom());
-        let available_plot_h=full.bottom()-plot_top;
-        let results_h=if self.protocol_results_open && self.bus_settings.kind!=BusKind::Off && self.bus_result.is_some(){(available_plot_h*0.30).clamp(100.0,240.0).min((available_plot_h-100.0).max(0.0))}else{0.0};
-        let plot_bottom=if results_h>0.0{full.bottom()-results_h-PANEL_GAP}else{full.bottom()};
-        let plot_rect=egui::Rect::from_min_max(egui::pos2(mid_left,plot_top),egui::pos2(mid_right,plot_bottom));
-        if results_h>0.0{let results_rect=egui::Rect::from_min_max(egui::pos2(mid_left,plot_bottom+PANEL_GAP),egui::pos2(mid_right,full.bottom()));panel_in_rect(ui,results_rect,|ui|self.protocol_results_panel(ui,lang,tokens));}
-
-        let body_inner = (body_h - PANEL_GAP).max(1.0);
-        let browser_h = body_inner * 0.58;
-        let meas_h = (body_inner - browser_h).max(1.0);
-        let browser_rect =
-            egui::Rect::from_min_size(side_rect.min, egui::vec2(side_w, browser_h));
-        let meas_rect = egui::Rect::from_min_size(
-            egui::pos2(side_rect.min.x, side_rect.min.y + browser_h + PANEL_GAP),
-            egui::vec2(side_w, meas_h),
-        );
-
-        panel_in_rect(ui, browser_rect, |ui| {
-            self.browser_panel(ui, lang, tokens);
-        });
-        card_in_rect(
-            ui,
-            meas_rect,
-            tokens,
-            &t(lang, "测量", "Measurements"),
-            |ui| self.measures_panel(ui, lang, tokens),
-        );
-        panel_in_rect(ui,plot_rect,|ui|self.plot_area(ui,lang,tokens));
-        card_in_rect(
-            ui,
-            right_rect,
-            tokens,
-            &t(lang, "协议分析", "Bus Decode"),
-            |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("waveform-bus-settings")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width());
-                        self.bus_decode_panel(ui, lang, tokens);
-                    });
-            },
-        );
+        self.workspace_ui(ui, full, lang, tokens);
     }
 
     /// Plot + toolbar + measurements for the Test Report right pane (no file browser).
@@ -563,7 +520,7 @@ impl WaveformAnalysisPanel {
         let plot_bottom=(full.bottom()-meas_h-PANEL_GAP).max(plot_top);
         let plot_rect=egui::Rect::from_min_max(egui::pos2(full.left(),plot_top),egui::pos2(full.right(),plot_bottom));
         let meas_rect=egui::Rect::from_min_max(egui::pos2(full.left(),(plot_bottom+PANEL_GAP).min(full.bottom())),full.max);
-        panel_in_rect(ui,plot_rect,|ui|self.plot_area(ui,lang,tokens));
+        panel_in_rect(ui,plot_rect,|ui|self.plot_area(ui,lang,tokens,true));
         card_in_rect(
             ui,
             meas_rect,
@@ -604,35 +561,18 @@ impl WaveformAnalysisPanel {
                     )
                     .clicked()
                     {
-                        if let Some(i) = self.selected {
-                            let path = self.waves.get(i).map(|w| w.path.clone());
-                            // Canonicalization can touch the filesystem; compute the
-                            // removal set before taking the source commit lock.
-                            let remove_mask: Vec<bool> = self.waves.iter().enumerate().map(|(idx, wave)|
-                                path.as_ref().map_or(idx == i, |path| same_wave_path(&wave.path, path))).collect();
-                            self.remove_wave_mask(&remove_mask);
-                            if self.waves.is_empty() {
-                                self.last_x_range = None;
-                                self.last_y_range = None;
-                                self.pending_bounds = None;
-                                self.fit_request = false;
-                            } else {
-                                self.activate_wave(0);
-                            }
-                            self.status = t(lang, "已关闭波形", "Waveform closed").into();
-                            self.mark_extent_dirty();
-                        }
+                        self.close_selected_document(lang);
                     }
                     if ui_theme::secondary_btn_sized_enabled(
                         ui,
                         tokens,
                         t(lang, "导出…", "Export…"),
                         BTN_SM,
-                        has,
+                        has && self.export_job.is_none(),
                     )
                     .clicked()
                     {
-                        self.export_selected(lang);
+                        self.export_selected(ui.ctx(), lang);
                     }
 
                     ui.separator();
@@ -654,27 +594,6 @@ impl WaveformAnalysisPanel {
                         }
                     }
 
-                    let axis_label = match self.cursor_axis {
-                        CursorAxis::X => t(lang, "光标:X", "Cursors:X"),
-                        CursorAxis::Y => t(lang, "光标:Y", "Cursors:Y"),
-                    };
-                    if ui_theme::ghost_btn_sized(
-                        ui,
-                        tokens,
-                        axis_label,
-                        egui::vec2(72.0, ui_theme::CTRL_H),
-                        false,
-                    )
-                    .on_hover_text(t(
-                        lang,
-                        "空格键切换 X1/X2 与 Y1/Y2 测量",
-                        "Space toggles X1/X2 vs Y1/Y2 measure",
-                    ))
-                    .clicked()
-                    {
-                        self.toggle_cursor_axis();
-                    }
-
                     ui.separator();
 
                     if ui_theme::secondary_btn_sized(
@@ -686,29 +605,8 @@ impl WaveformAnalysisPanel {
                     .on_hover_text(t(lang, "显示全部波形", "Show full waveform"))
                     .clicked()
                     {
-                        self.fit_request = true;
-                        self.pending_bounds =
-                            self.document_extent().or_else(|| self.selected_extent());
-                        if let Some(ext) = self.pending_bounds.as_ref() {
-                            self.last_x_range = Some((ext.min()[0], ext.max()[0]));
-                            self.last_y_range = Some((ext.min()[1], ext.max()[1]));
-                        }
+                        self.fit_document();
                     }
-                    let has_pair = match self.cursor_axis {
-                        CursorAxis::X => self.x1.is_some() && self.x2.is_some(),
-                        CursorAxis::Y => self.y1.is_some() && self.y2.is_some(),
-                    };
-                    let zoom_cursors = ui_theme::secondary_btn_sized_enabled(
-                        ui,
-                        tokens,
-                        t(lang, "缩放到光标", "Zoom Cursors"),
-                        egui::vec2(96.0, ui_theme::CTRL_H),
-                        has_pair,
-                    );
-                    if zoom_cursors.clicked() {
-                        self.request_zoom_to_cursors();
-                    }
-
                     // Each zoom button participates in the toolbar's wrapping layout.
                     {
                         let z = egui::vec2(32.0, ui_theme::CTRL_H);
@@ -738,10 +636,60 @@ impl WaveformAnalysisPanel {
                         }
                     }
 
+                    ui.menu_button(t(lang, "测量", "Measure"), |ui| {
+                    let axis_label = match self.cursor_axis {
+                        CursorAxis::X => t(lang, "光标:X", "Cursors:X"),
+                        CursorAxis::Y => t(lang, "光标:Y", "Cursors:Y"),
+                    };
+                    if ui_theme::ghost_btn_sized(
+                        ui,
+                        tokens,
+                        axis_label,
+                        egui::vec2(72.0, ui_theme::CTRL_H),
+                        false,
+                    )
+                    .on_hover_text(t(
+                        lang,
+                        "空格键切换 X1/X2 与 Y1/Y2 测量",
+                        "Space toggles X1/X2 vs Y1/Y2 measure",
+                    ))
+                    .clicked()
+                    {
+                        self.toggle_cursor_axis();
+                    }
+
+                    let has_pair = match self.cursor_axis {
+                        CursorAxis::X => self.x1.is_some() && self.x2.is_some(),
+                        CursorAxis::Y => self.y1.is_some() && self.y2.is_some(),
+                    };
+                    let zoom_cursors = ui_theme::secondary_btn_sized_enabled(
+                        ui,
+                        tokens,
+                        t(lang, "缩放到光标", "Zoom Cursors"),
+                        egui::vec2(96.0, ui_theme::CTRL_H),
+                        has_pair,
+                    );
+                    if zoom_cursors.clicked() {
+                        self.request_zoom_to_cursors();
+                    }
+
+                    if ui_theme::ghost_btn_sized(
+                        ui,
+                        tokens,
+                        t(lang, "清除光标", "Clear"),
+                        egui::vec2(72.0, ui_theme::CTRL_H),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.clear_active_cursors();
+                    }
+                    });
+                    ui.menu_button(t(lang, "复位", "Reset"), |ui| {
                     if ui_theme::ghost_btn_sized_enabled(
                         ui,
                         tokens,
-                        t(lang, "复位通道", "Reset CH"),
+                        t(lang, "当前通道", "Selected CH"),
                         egui::vec2(72.0, ui_theme::CTRL_H),
                         self.selected.is_some(),
                     )
@@ -754,7 +702,7 @@ impl WaveformAnalysisPanel {
                     if ui_theme::ghost_btn_sized_enabled(
                         ui,
                         tokens,
-                        t(lang, "复位全部", "Reset All"),
+                        t(lang, "全部通道", "All channels"),
                         egui::vec2(72.0, ui_theme::CTRL_H),
                         !self.waves.is_empty(),
                     )
@@ -762,17 +710,8 @@ impl WaveformAnalysisPanel {
                     {
                         self.reset_all_channel_display();
                     }
-                    if ui_theme::ghost_btn_sized(
-                        ui,
-                        tokens,
-                        t(lang, "清除光标", "Clear"),
-                        egui::vec2(72.0, ui_theme::CTRL_H),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.clear_active_cursors();
-                    }
+                    });
+
 
 
                 });
@@ -967,8 +906,8 @@ impl WaveformAnalysisPanel {
     /// Channel used for Y-cursor / hover readout (selected, else first).
     fn y_measure_wave_index(&self) -> Option<usize> {
         self.selected
-            .filter(|&i| i < self.waves.len())
-            .or_else(|| (!self.waves.is_empty()).then_some(0))
+            .filter(|&i| self.waves.get(i).is_some_and(|w|!w.hidden))
+            .or_else(|| self.waves.iter().position(|w|!w.hidden))
     }
 
     /// Extent of every channel that belongs to the selected file (multi-channel WFM).
@@ -1073,126 +1012,23 @@ impl WaveformAnalysisPanel {
     }
 
     fn browser_panel(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
-        let card_w = ui.available_width();
-        let inner_w = (card_w - f32::from(CARD_MARGIN_X) * 2.0).max(80.0);
-        Frame::NONE
-            .fill(tokens.surface_bg)
-            .inner_margin(Margin::symmetric(CARD_MARGIN_X, 6))
-            .corner_radius(CornerRadius::same(ui_theme::RADIUS_CARD))
-            .stroke(Stroke::NONE)
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.set_min_height(ui.available_height());
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 6.0);
-                let ctrl_w = inner_w;
+        use sidebar_file_tree::view;
+        view::panel(ui, ui.max_rect(), tokens, |ui| {
+            let actions = view::header(ui, tokens, lang, view::Kind::Waveform, &mut self.browser_dir);
+            if actions.commit {
+                self.refresh_wave_browser();
+                self.persist_browser_dir();
+            }
+            if actions.browse { self.browse_wave_browser_dir(); }
+            if actions.refresh && !actions.commit { self.refresh_wave_browser(); }
 
-                ui.label(
-                    RichText::new(tr(lang, "wave.browser_dir"))
-                        .size(ui_theme::FONT_SECTION)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                let browser_edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.browser_dir)
-                        .desired_width(ctrl_w)
-                        .hint_text(tr(lang, "wave.browser_hint"))
-                        .margin(egui::vec2(6.0, 4.0)),
-                );
-                if browser_edit.lost_focus() {
-                    self.refresh_wave_browser();
-                    self.persist_browser_dir();
-                }
-
-                let gap = 6.0;
-                let btn_w = ((ctrl_w - gap) * 0.5).max(48.0);
-                ui.horizontal(|ui| {
-                    ui.set_max_width(ctrl_w);
-                    ui.spacing_mut().item_spacing.x = gap;
-                    if ui
-                        .add_sized(
-                            egui::vec2(btn_w, 26.0),
-                            egui::Button::new(tr(lang, "btn.browse_dir")),
-                        )
-                        .clicked()
-                    {
-                        self.browse_wave_browser_dir();
-                    }
-                    if ui
-                        .add_sized(
-                            egui::vec2(btn_w, 26.0),
-                            egui::Button::new(tr(lang, "btn.refresh_browser")),
-                        )
-                        .clicked()
-                    {
-                        self.refresh_wave_browser();
-                    }
-                });
-
-                self.ensure_wave_browser_fresh();
-
-                if self.browser_dir.trim().is_empty() {
-                    ui.label(
-                        RichText::new(tr(lang, "wave.browser_hint"))
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                    );
-                } else if self.browser_folders.is_empty() {
-                    ui.label(
-                        RichText::new(tr(lang, "wave.browser_empty"))
-                            .size(11.0)
-                            .color(tokens.text_muted),
-                    );
-                } else {
-                    let list_h = ui.available_height().max(72.0);
-                    let selected_path = self
-                        .selected
-                        .and_then(|i| self.waves.get(i))
-                        .map(|w| w.path.clone());
-                    let mut open_path: Option<PathBuf> = None;
-                    egui::ScrollArea::vertical()
-                        .id_salt("wave_browser_tree")
-                        .max_height(list_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_max_width(ctrl_w);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            for folder in &self.browser_folders {
-                                let header =
-                                    format!("{}  ({})", folder.name, folder.files.len());
-                                egui::CollapsingHeader::new(
-                                    RichText::new(header)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(tokens.text_primary),
-                                )
-                                .id_salt(("wave-browser-folder", folder.name.as_str()))
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    ui.set_max_width(ctrl_w);
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    for (name, path) in &folder.files {
-                                        let selected = selected_path
-                                            .as_ref()
-                                            .is_some_and(|p| same_wave_path(p, path));
-                                        let resp = ui.selectable_label(
-                                            selected,
-                                            RichText::new(name)
-                                                .size(12.0)
-                                                .color(tokens.text_primary),
-                                        );
-                                        if resp.clicked() {
-                                            open_path = Some(path.clone());
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    if let Some(path) = open_path {
-                        self.open_browser_file(&path, lang);
-                    }
-                }
-            });
+            self.ensure_wave_browser_fresh();
+            let selected = self.selected.and_then(|i| self.waves.get(i))
+                .map(|w| w.path.to_string_lossy());
+            if let Some(path) = self.browser_folders.show(ui, tokens, lang, selected.as_deref()) {
+                self.open_browser_file(&path, lang);
+            }
+        });
     }
 
     fn browse_wave_browser_dir(&mut self) {
@@ -1214,62 +1050,10 @@ impl WaveformAnalysisPanel {
         }
     }
 
-    fn resolve_browser_root(&self) -> Option<PathBuf> {
-        let raw = self.browser_dir.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        let root = project_path(raw);
-        root.is_dir().then_some(root)
-    }
-
-    /// Scan `browser_dir` for immediate subfolders that contain waveform sources.
     fn refresh_wave_browser(&mut self) {
-        let scanned_key = self.browser_dir.trim().to_owned();
-        self.browser_scanned_dir = scanned_key;
-        self.browser_folders.clear();
-        let Some(root) = self.resolve_browser_root() else {
-            return;
-        };
-        let Ok(entries) = fs::read_dir(&root) else {
-            return;
-        };
-        let mut folders = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Ok(files) = fs::read_dir(&path) else {
-                continue;
-            };
-            let mut waves = Vec::new();
-            for file in files.flatten() {
-                let file_path = file.path();
-                if !file_path.is_file() {
-                    continue;
-                }
-                if !is_waveform_source_ext(&file_path) {
-                    continue;
-                }
-                let name = file_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| file_path.display().to_string());
-                waves.push((name, file_path));
-            }
-            if waves.is_empty() {
-                continue;
-            }
-            waves.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            folders.push(WaveBrowserFolder { name, files: waves });
-        }
-        folders.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-        self.browser_folders = folders;
+        let raw = self.browser_dir.trim();
+        self.browser_scanned_dir = raw.to_owned();
+        self.browser_folders.reset((!raw.is_empty()).then(|| project_path(raw)));
     }
 
     fn ensure_wave_browser_fresh(&mut self) {
@@ -1286,12 +1070,8 @@ impl WaveformAnalysisPanel {
                     tracing::warn!("failed to save waveform browser config: {error}");
                 }
             }
-            Err(_) => {
-                let mut cfg = AppConfig::default();
-                cfg.apps.instruments.waveform_browser_dir = self.browser_dir.clone();
-                if let Err(error) = save_config(&cfg) {
-                    tracing::warn!("failed to save waveform browser config: {error}");
-                }
+            Err(error) => {
+                tracing::warn!(%error, "Configuration unreadable; preserving existing file");
             }
         }
     }
@@ -1341,6 +1121,8 @@ impl WaveformAnalysisPanel {
             let (keep, removed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waves)
                 .into_iter().enumerate().partition(|(idx, _)| !remove_mask.get(*idx).copied().unwrap_or(false));
             self.waves = keep.into_iter().map(|(_, wave)| wave).collect();
+            self.dragging_channel_offset = None;
+            self.dragging_channel_scale = None;
             remap_bus_channels(&mut self.bus_settings.channels, &remap);
             let mut results=Vec::new();
             if let Some(result)=self.bus_result.take(){results.push(result);}
@@ -1351,6 +1133,19 @@ impl WaveformAnalysisPanel {
             (removed.into_iter().map(|(_,wave)|wave).collect::<Vec<_>>(), results, pending)
         });
         drop((removed,old_results,old_pending));
+    }
+
+    fn remaining_axis_bytes(&self) -> usize {
+        let mut axes = std::collections::HashSet::new();
+        let mut remaining = wiparse_core::waveform_file::DEFAULT_AXIS_BYTES;
+        for wave in &self.waves {
+            for axis in [&wave.trace.x, &wave.trace.y] {
+                if axes.insert((axis.as_ptr(), axis.len())) {
+                    remaining = remaining.saturating_sub(axis.len().saturating_mul(8));
+                }
+            }
+        }
+        remaining
     }
 
     fn start_load_path(&mut self, path: PathBuf, lang: Lang) {
@@ -1372,8 +1167,9 @@ impl WaveformAnalysisPanel {
             path.display()
         );
         tracing::info!(path = %path.display(), "waveform load started");
+        let remaining = self.remaining_axis_bytes();
         thread::spawn(move || {
-            load_waveform_file_worker(&path, tx);
+            load_waveform_file_worker(&path, tx, remaining);
         });
     }
 
@@ -1395,6 +1191,7 @@ impl WaveformAnalysisPanel {
                 c
             });
             self.waves.push(LoadedWave {
+                hidden: false,
                 load_instance: uuid::Uuid::new_v4(),
                 trace_sha256: draft.trace_sha256,
                 path: path.to_path_buf(),
@@ -1529,9 +1326,24 @@ impl WaveformAnalysisPanel {
         let Some(pending) = self.pending_viewport.as_ref() else {
             return;
         };
-        let Ok((key, per_wave)) = pending.rx.try_recv() else {
-            return;
+        let (key,per_wave)=match pending.rx.try_recv(){
+            Ok(v)=>v,
+            Err(crossbeam_channel::TryRecvError::Empty)=>return,
+            Err(crossbeam_channel::TryRecvError::Disconnected)=>{
+                let latest=self.queued_viewport.take().unwrap_or((pending.view_key,pending.x0,pending.x1,pending.width));
+                self.pending_viewport=None;
+                if self.viewport_retry==Some(latest.0){
+                    self.viewport_failed=Some(latest.0);
+                    self.status="精细视图更新失败，缩放或按 F5 重试 / Detail unavailable · zoom or F5 to retry".into();
+                }else{
+                    self.viewport_retry=Some(latest.0);
+                    self.status="精细视图已断开，重试中 / Retrying detail".into();
+                    self.schedule_viewport_build(latest.0,latest.1,latest.2,latest.3);
+                }
+                return
+            }
         };
+        if self.viewport_retry.take().is_some(){self.status="精细视图已恢复 / Detail restored".into();}
         let expected_key = pending.view_key;
         let (bx0, bx1) = (pending.x0, pending.x1);
         self.pending_viewport = None;
@@ -1561,6 +1373,7 @@ impl WaveformAnalysisPanel {
 
     /// Drop paint cache and in-flight / deferred viewport work (file switch, close).
     fn clear_viewport_lod_state(&mut self) {
+        self.viewport_retry=None;self.viewport_failed=None;
         self.view_line_cache = None;
         self.deferred_viewport = None;
         self.pending_viewport = None;
@@ -1601,6 +1414,8 @@ impl WaveformAnalysisPanel {
     }
 
     fn schedule_viewport_build(&mut self, key: u64, x0: f64, x1: f64, plot_width_px: f32) {
+        if self.viewport_failed==Some(key){return}
+        self.viewport_failed=None;
         // Caller should bump `last_viewport_request_at` when requesting a new window.
         if self
             .pending_viewport
@@ -1658,6 +1473,7 @@ impl WaveformAnalysisPanel {
         }
         let (tx, rx) = unbounded();
         self.pending_viewport = Some(PendingViewportBuild {
+            width:plot_width_px,
             view_key: key,
             x0,
             x1,
@@ -1917,8 +1733,19 @@ impl WaveformAnalysisPanel {
         let Some(pending) = self.pending_bus_decode.as_ref() else {
             return;
         };
-        let Ok((gen, results)) = pending.rx.try_recv() else {
-            return;
+        let (gen,results)=match pending.rx.try_recv(){
+            Ok(done)=>done,
+            Err(crossbeam_channel::TryRecvError::Empty)=>return,
+            Err(crossbeam_channel::TryRecvError::Disconnected)=>{
+                wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.protocol_review_lease.clone(),||{
+                    self.pending_bus_decode=None;
+                    self.bus_result=Some(BusDecodeResult{error:Some("解码任务中断 / Decode worker stopped".into()),..Default::default()});
+                    self.selected_bus_frame=None;
+                    self.bus_frame_popup=None;
+                    self.protocol_rows_cache=None;
+                });
+                return;
+            }
         };
         // Settings, source or cursor changes while a decode is running set the
         // dirty flag. Never publish those obsolete results under the new state.
@@ -2066,14 +1893,9 @@ impl WaveformAnalysisPanel {
         if unused > 0 && ui.add_sized([width, 28.0], egui::Button::new(t(lang, "其余通道同时解析", "Decode the other channels"))).clicked() {
             fill = true;
         }
-        if ui_theme::primary_btn_sized(ui, tokens, t(lang, if self.protocol_results_open{"收起报文列表"}else{"显示报文列表"}, if self.protocol_results_open{"Hide decoded frames"}else{"Show decoded frames"}), egui::vec2(width, 30.0)).clicked() {
-            open = true;
-        }
-        ui.label(RichText::new(t(
-            lang,
-            "选择协议和通道，报文与字段在波形下方查看。",
-            "Select protocol and channels; inspect frames and fields below the waveform.",
-        )).small().color(tokens.text_muted));
+        if self.has_decoded_rows() && ui.add_sized([width, 28.], egui::Button::new(
+            if self.protocol_results_open { t(lang,"收起报文列表","Hide frames") } else { t(lang,"显示报文列表","Show frames") }
+        )).clicked() { open = true; }
         if let Some(index) = switch {
             self.show_protocol_lane(index);
         }
@@ -2119,8 +1941,10 @@ impl WaveformAnalysisPanel {
             return;
         }
 
-        self.protocol_lane_bar(ui, lang, tokens);
-        ui.add_space(6.0);
+        if self.bus_settings.kind != BusKind::Off || self.bus_lanes.len() > 1 {
+            self.protocol_lane_bar(ui, lang, tokens);
+            ui.separator();
+        }
 
         let mut settings = self.bus_settings.clone();
         let mut baud_text = self.uart_baud_text.clone();
@@ -2475,23 +2299,27 @@ impl WaveformAnalysisPanel {
 
         if self.bus_settings.kind == BusKind::Off {
             ui.label(
-                RichText::new(t(lang, "选择协议并映射通道", "Pick a protocol and map channels"))
+                RichText::new(t(lang, "选择协议后配置通道，解码报文将显示在波形下方。", "Choose a protocol and map channels to see frames below the plot."))
                     .small()
                     .color(tokens.text_muted),
             );
+            return;
         }
 
         ui.add_space(4.0);
-        if self.pending_bus_decode.is_some() {
+        if self.pending_bus_decode.is_some() || self.bus_decode_dirty {
             ui.label(
                 RichText::new(t(lang, "解码中…", "Decoding…"))
                     .small()
                     .color(tokens.text_muted),
             );
+            return;
         }
         if let Some(result) = &self.bus_result {
             if let Some(err) = &result.error {
-                ui.label(RichText::new(err).small().color(tokens.stop_bg));
+                let no_edges = err.starts_with("No ") && err.contains("edges detected");
+                let label = if no_edges { t(lang,"未检测到边沿，请检查通道与阈值","No edges · check channels and threshold") } else { err.clone() };
+                ui.label(RichText::new(label).size(13.).color(if no_edges {tokens.warning} else {tokens.stop_bg})).on_hover_text(err);
             }
             if result.truncated {
                 ui.label(
@@ -2508,7 +2336,7 @@ impl WaveformAnalysisPanel {
                 let info=if self.bus_settings.kind==BusKind::Scp{format!("SCP · {} {} · {} PING",protocol_view::data_count(BusKind::Scp,result),t(lang,"报文","frames"),result.frames.iter().filter(|frame|!protocol_view::is_data_frame(BusKind::Scp,frame)).count())}else{result.info.clone()};
                 ui.label(RichText::new(info).small().color(tokens.text_muted));
             }
-            if result.frames.is_empty() && result.error.is_none() {
+            if !self.has_decoded_rows() && result.error.is_none() && result.chips.is_empty() && result.byte_spans.is_empty() {
                 ui.label(
                     RichText::new(t(lang, "无解码帧", "No decoded frames"))
                         .small()
@@ -2529,22 +2357,20 @@ impl WaveformAnalysisPanel {
                     (0, c) => format!(" · {c} chip errors"),
                     (n, c) => format!(" · {n} errors · {c} chip errors"),
                 };
+                // Byte/chip spans are optional annotations, not the payload length.
+                let count = protocol_view::data_count(self.bus_settings.kind, result);
+                let mut summary = t(lang, &format!("报文 {count}{err_zh}"), &format!("{count} frames{err_en}"));
+                if !result.byte_spans.is_empty() {
+                    let bytes = result.byte_spans.len();
+                    summary.push_str(&t(lang, &format!(" · 字节标注 {bytes}"), &format!(" · {bytes} byte labels")));
+                }
+                if !result.chips.is_empty() {
+                    let chips = result.chips.len();
+                    summary.push_str(&t(lang, &format!(" · 码片 {chips}"), &format!(" · {chips} chips")));
+                }
+                summary.push_str(&t(lang, "（点击标注定位）", " (click a label to zoom)"));
                 ui.label(
-                    RichText::new(t(
-                        lang,
-                        &format!(
-                            "包 {}{err_zh} · 字节 {} · chip {}（点击标注可定位）",
-                            protocol_view::data_count(self.bus_settings.kind,result),
-                            result.byte_spans.len(),
-                            result.chips.len()
-                        ),
-                        &format!(
-                            "{} packets{err_en} · {} bytes · {} chips (click a label to zoom)",
-                            protocol_view::data_count(self.bus_settings.kind,result),
-                            result.byte_spans.len(),
-                            result.chips.len()
-                        ),
-                    ))
+                    RichText::new(summary)
                     .small()
                     .color(if nerr + nchip_err == 0 {
                         tokens.text_muted
@@ -2581,13 +2407,13 @@ impl WaveformAnalysisPanel {
     }
 
     fn load_path_sync(&mut self, path: &Path) -> Result<usize, String> {
+        if self.pending_load.is_some() { return Err("正在加载上一文件 / Waveform load in progress".into()); }
         let (tx, rx) = unbounded();
-        load_waveform_file_worker(path, tx);
-        let WaveLoadEvent::Preview { channels, max_pts } = rx
-            .recv()
-            .map_err(|e| e.to_string())?
-        else {
-            return Err("unexpected load event".into());
+        load_waveform_file_worker(path, tx, self.remaining_axis_bytes());
+        let (channels, max_pts) = match rx.recv().map_err(|e| e.to_string())? {
+            WaveLoadEvent::Preview { channels, max_pts } => (channels, max_pts),
+            WaveLoadEvent::Error(error) => return Err(error),
+            _ => return Err("unexpected load event".into()),
         };
         let shared=self.source_lease.clone();let samples=self.sample_review_lease.clone();let protocol=self.protocol_review_lease.clone();
         let (first, end) = wiparse_core::ai::source_lease::SourceLease::mutate_three_always(&shared,&samples,&protocol,|| {
@@ -2600,6 +2426,7 @@ impl WaveformAnalysisPanel {
                     c
                 });
                 self.waves.push(LoadedWave {
+                hidden: false,
                     load_instance: uuid::Uuid::new_v4(),
                 trace_sha256: draft.trace_sha256,
                     path: path.to_path_buf(),
@@ -2652,6 +2479,7 @@ impl WaveformAnalysisPanel {
         let redecode=(self.x1.is_some() || self.x2.is_some()) && self.x_cursors_should_redecode();
         wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.protocol_review_lease.clone(),|| {
             self.selected = Some(index);
+            self.waves[index].hidden = false;
             self.x1 = None; self.x2 = None; self.y1 = None; self.y2 = None;
             if redecode {self.bus_decode_dirty=true;}
         });
@@ -2689,13 +2517,7 @@ impl WaveformAnalysisPanel {
                 let Some(w) = self.waves.get(i) else {
                     return;
                 };
-                ui.label(
-                    RichText::new(&w.label)
-                        .small()
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(&w.label).size(13.).strong().color(tokens.text_primary)).truncate()).on_hover_text(w.path.display().to_string());
                 let yu = w.trace.y_unit.as_str();
                 let xu = w.trace.x_unit.as_str();
                 let m = gated.as_ref().unwrap_or(&w.measures);
@@ -2720,25 +2542,21 @@ impl WaveformAnalysisPanel {
                         .color(tokens.text_muted),
                     );
                 }
-                ui.add_space(2.0);
-                measure_row(ui, tokens, "N", &m.count.to_string());
-                measure_row(ui, tokens, "min", &format_eng(m.min, yu));
-                measure_row(ui, tokens, "max", &format_eng(m.max, yu));
-                measure_row(ui, tokens, "pp", &format_eng(m.pp, yu));
-                measure_row(ui, tokens, "mean", &format_eng(m.mean, yu));
-                measure_row(ui, tokens, "rms", &format_eng(m.rms, yu));
+                ui.separator();
+                measure_row(ui, tokens, &t(lang,"峰峰值","Peak–peak"), &format_eng(m.pp, yu));
+                measure_row(ui, tokens, &t(lang,"有效值","RMS"), &format_eng(m.rms, yu));
+                measure_row(ui, tokens, &t(lang,"频率","Frequency"), &m.freq_hz.map(|f|format_eng(f,"Hz")).unwrap_or_else(||"—".into()));
+                ui.separator();
+                ui.strong(t(lang,"统计","Statistics"));
+                measure_row(ui, tokens, &t(lang,"采样点","Samples"), &m.count.to_string());
+                measure_row(ui, tokens, &t(lang,"最小值","Minimum"), &format_eng(m.min, yu));
+                measure_row(ui, tokens, &t(lang,"最大值","Maximum"), &format_eng(m.max, yu));
+                measure_row(ui, tokens, &t(lang,"平均值","Mean"), &format_eng(m.mean, yu));
+                ui.separator();
+                ui.strong(t(lang,"时间","Time"));
                 measure_row(ui, tokens, "Δt", &format_eng(m.dt, xu));
-                if let Some(f) = m.freq_hz {
-                    measure_row(ui, tokens, "freq", &format_eng(f, "Hz"));
-                } else {
-                    measure_row(ui, tokens, "freq", "—");
-                }
-                if let Some(p) = m.period {
-                    measure_row(ui, tokens, "period", &format_eng(p, xu));
-                } else {
-                    measure_row(ui, tokens, "period", "—");
-                }
-                ui.add_space(8.0);
+                measure_row(ui, tokens, &t(lang,"周期","Period"), &m.period.map(|p|format_eng(p,xu)).unwrap_or_else(||"—".into()));
+                ui.separator();
                 let title = match self.cursor_axis {
                     CursorAxis::X => t(lang, "光标 X（空格→Y）", "Cursors X (Space→Y)"),
                     CursorAxis::Y => t(lang, "光标 Y（空格→X）", "Cursors Y (Space→X)"),
@@ -2890,7 +2708,7 @@ impl WaveformAnalysisPanel {
         }
     }
 
-    /// Shared Y axis strip: all channel handles on one axis (select nearest to interact).
+    /// The shared Y rail draws and hit-tests the same disjoint channel rows.
     fn channel_offset_axes(
         &mut self,
         ui: &mut egui::Ui,
@@ -2899,8 +2717,7 @@ impl WaveformAnalysisPanel {
         y0: f64,
         y1: f64,
     ) {
-        let n = self.waves.len();
-        if n == 0 {
+        if self.waves.is_empty() {
             return;
         }
         let (y_lo, y_hi) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
@@ -2910,7 +2727,7 @@ impl WaveformAnalysisPanel {
         let ctrl = ui.input(|i| i.modifiers.ctrl);
         let shift = ui.input(|i| i.modifiers.shift);
         let y_unit = self
-            .selected
+            .y_measure_wave_index()
             .and_then(|i| self.waves.get(i))
             .map(|w| w.trace.y_unit.as_str())
             .or_else(|| self.waves.first().map(|w| w.trace.y_unit.as_str()))
@@ -2927,10 +2744,11 @@ impl WaveformAnalysisPanel {
             [rect.left_top(), rect.left_bottom()],
             Stroke::new(1.0_f32, tokens.border),
         );
+        let handles = workspace::ground_handles(&self.waves, self.selected, y_lo, y_span, rect);
         let tick_x0 = rect.left() + 1.0;
         let tick_x1 = tick_x0 + AXIS_TICK_LEN;
         let show_tick_labels = resp.hovered() || self.selected.is_some();
-        for (frac, with_unit) in [(0.0_f32, true), (0.5, false), (1.0, false)] {
+        for frac in [0.0_f32, 0.5, 1.0] {
             let y = egui::lerp(rect.top()..=rect.bottom(), frac);
             painter.line_segment(
                 [egui::pos2(tick_x0, y), egui::pos2(tick_x1, y)],
@@ -2938,100 +2756,43 @@ impl WaveformAnalysisPanel {
             );
             if show_tick_labels {
                 let y_plot = y_lo + (1.0 - f64::from(frac)) * (y_hi - y_lo);
-                let tick_ch = self
-                    .selected
-                    .filter(|&i| i < n)
-                    .or(if n > 0 { Some(0) } else { None });
+                let tick_ch = self.y_measure_wave_index();
                 let y_val = tick_ch
                     .and_then(|i| self.waves.get(i))
                     .map(|w| plot_y_to_native(y_plot, w.y_scale, w.y_offset))
                     .unwrap_or(y_plot);
+                let label_y = y.clamp(rect.top()+7., (rect.bottom()-22.).max(rect.top()+7.));
+                if handles.iter().any(|h| (h.y - label_y).abs() < 19.) { continue; }
                 painter.text(
-                    egui::pos2(rect.right() - 1.0, y),
+                    egui::pos2(rect.right() - 1.0, label_y),
                     egui::Align2::RIGHT_CENTER,
-                    format_axis_tick(y_val, y_unit, with_unit),
-                    egui::FontId::monospace(7.0),
+                    workspace::axis_label(y_val, y_unit, y_span / self.waves[tick_ch.unwrap_or(0)].y_scale.abs().max(1e-30)),
+                    egui::FontId::monospace(AXIS_READOUT_PT),
                     tokens.text_muted,
                 );
             }
         }
 
-        let axis_cx = rect.center().x;
-        // Channel marker tracks native 0 V (GND), not the amplitude midpoint.
-        let zeros: Vec<f64> = self.waves.iter().map(wave_display_y_zero).collect();
-        let handle_y = |i: usize| -> (f32, bool) {
-            channel_gnd_screen_y(zeros[i], y_lo, y_span, rect)
-        };
-        let pick_at = |pos: egui::Pos2| -> Option<usize> {
-            let mut best = None;
-            let mut best_d2 = 14.0_f32 * 14.0_f32;
-            for i in 0..n {
-                let (hy, _) = handle_y(i);
-                let d2 = pos.distance_sq(egui::pos2(axis_cx, hy));
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best = Some(i);
-                }
-            }
-            best
-        };
-        let hover_ch = resp.interact_pointer_pos().and_then(pick_at);
-
-        for i in 0..n {
-            let w = &self.waves[i];
-            let color = ui_theme::readable_on(w.color,tokens.surface_bg);
-            let (hy, on_screen) = handle_y(i);
-            let selected = self.selected == Some(i);
-            let active = self.dragging_channel_offset == Some(i)
-                || self.dragging_channel_scale == Some(i);
-            let highlighted = selected || active || hover_ch == Some(i);
-            let radius = if highlighted {
-                AXIS_HANDLE_RADIUS + 1.0
-            } else {
-                AXIS_HANDLE_RADIUS
-            };
-            paint_channel_gnd_handle(
-                &painter,
-                rect,
-                axis_cx,
-                hy,
-                on_screen,
-                radius,
-                color,
-                highlighted,
-            );
-            if highlighted {
-                let channel = short_channel_label(&w.trace.channel);
-                painter.text(
-                    egui::pos2(axis_cx, hy - radius - 1.0),
-                    egui::Align2::CENTER_BOTTOM,
-                    channel,
-                    egui::FontId::proportional(9.0),
-                    color,
-                );
-                let scale = w.y_scale;
-                if (scale - 1.0).abs() > 1e-6 {
-                    painter.text(
-                        egui::pos2(axis_cx, hy + radius + 1.0),
-                        egui::Align2::CENTER_TOP,
-                        format_scale(scale),
-                        egui::FontId::monospace(8.0),
-                        color.gamma_multiply(0.85),
-                    );
-                }
-            }
+        let pick = |p: egui::Pos2| handles.iter().find(|h| h.hit.contains(p)).map(|h| h.index);
+        let hover_ch = resp.hover_pos().and_then(pick);
+        let visible = |i: &usize| self.waves.get(*i).is_some_and(|w| !w.hidden);
+        self.dragging_channel_scale = self.dragging_channel_scale.filter(visible);
+        self.dragging_channel_offset = self.dragging_channel_offset.filter(visible);
+        for h in &handles {
+            let w = &self.waves[h.index];
+            let active = [self.selected, self.dragging_channel_offset, self.dragging_channel_scale, hover_ch]
+                .contains(&Some(h.index));
+            let color = ui_theme::readable_on(w.color, tokens.surface_bg);
+            h.paint(&painter, &short_channel_label(&w.trace.channel), color, active);
         }
 
-        if let Some(i) = self.selected {
-            if let Some(w) = self.waves.get(i) {
-                let div = format_channel_div(w, y_span);
-                painter.text(
-                    egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
-                    egui::Align2::RIGHT_BOTTOM,
-                    div,
-                    egui::FontId::monospace(8.0),
-                    tokens.text_muted,
-                );
+        if let Some(i) = self.y_measure_wave_index().filter(|_| handles.iter().all(|h| h.y < rect.bottom() - 26.)) {
+            let div = compact_div(&self.waves[i], y_span);
+            let font = egui::FontId::monospace(AXIS_READOUT_PT);
+            let text = painter.layout_no_wrap(div, font, tokens.text_muted);
+            if text.size().x + 4. <= rect.width() {
+                let pos = rect.right_bottom() - text.size() - egui::vec2(2., 2.);
+                painter.galley(pos, text, tokens.text_muted);
             }
         }
 
@@ -3039,13 +2800,12 @@ impl WaveformAnalysisPanel {
             .dragging_channel_offset
             .or(self.dragging_channel_scale)
             .or(hover_ch)
-            .or(self.selected.filter(|&i| i < n));
+            .or(self.y_measure_wave_index());
 
         if resp.hovered() {
             if let Some(scroll) = {
-                let s = ui.input(|inp| {
-                    inp.smooth_scroll_delta.y as f64 + inp.raw_scroll_delta.y as f64
-                });
+                // Use physical events only. An inertial tail can land on a different channel.
+                let s = ui.input(|inp| inp.raw_scroll_delta.y as f64);
                 if s.abs() > 0.0 { Some(s) } else { None }
             } {
                 let Some(i) = active_ch else {
@@ -3059,13 +2819,13 @@ impl WaveformAnalysisPanel {
                         (self.waves[i].y_scale * factor).clamp(1e-12, 1e12);
                 }
                 self.mark_extent_dirty();
-                self.selected = Some(i);
+                self.select_visible_channel(i);
             }
         }
 
         if resp.drag_started() {
-            if let Some(i) = hover_ch {
-                self.selected = Some(i);
+            if let Some(i) = ui.input(|input| input.pointer.press_origin()).and_then(pick) {
+                self.select_visible_channel(i);
                 if ctrl {
                     self.dragging_channel_scale = Some(i);
                 } else {
@@ -3089,19 +2849,19 @@ impl WaveformAnalysisPanel {
             }
         }
         if resp.double_clicked() {
-            if let Some(i) = hover_ch.or(self.selected) {
+            if let Some(i) = hover_ch.or(self.y_measure_wave_index()) {
                 if ctrl {
                     self.waves[i].y_scale = 1.0;
                 } else {
                     self.waves[i].y_offset = 0.0;
                 }
                 self.mark_extent_dirty();
-                self.selected = Some(i);
+                self.select_visible_channel(i);
             }
         }
         if resp.clicked() && !resp.dragged() {
             if let Some(i) = hover_ch {
-                self.selected = Some(i);
+                self.select_visible_channel(i);
             }
         }
         if resp.hovered() {
@@ -3133,11 +2893,12 @@ impl WaveformAnalysisPanel {
         }
     }
 
-    fn plot_area(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
+    fn plot_area(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens, embedded: bool) {
         let height = ui.available_height().max(80.0);
         #[cfg(test)]
         ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new("wave-layout-region"),ui.available_rect_before_wrap()));
         if self.waves.is_empty() {
+            if !embedded { self.empty_workspace(ui,lang,tokens); return; }
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), height),
                 egui::Layout::centered_and_justified(egui::Direction::TopDown),
@@ -3145,8 +2906,8 @@ impl WaveformAnalysisPanel {
                     ui.label(
                         RichText::new(t(
                             lang,
-                            "从左侧目录打开示波器源文件（CSV / ISF / WFM）",
-                            "Open a scope source from the left browser (CSV / ISF / WFM)",
+                            "从左侧目录打开示波器源文件（CSV / TXT / ISF / WFM）",
+                            "Open a scope source from the left browser (CSV / TXT / ISF / WFM)",
                         ))
                         .color(tokens.text_muted),
                     );
@@ -3207,23 +2968,33 @@ impl WaveformAnalysisPanel {
         let mut needs_clamp = false;
 
         let total_w = ui.available_width();
-        let nch = self.waves.len();
-        let strip_w = if nch > 0 { CHANNEL_AXIS_COL_W } else { 0.0 };
+        let strip_w = self.y_measure_wave_index().and_then(|i| self.waves.get(i)).map_or(0.0, |w| {
+            let (low, high) = self.last_y_range.unwrap_or((-1., 1.));
+            let span=(high-low).abs()/w.y_scale.abs().max(1e-30);
+            let width = [workspace::axis_label(plot_y_to_native(high,w.y_scale,w.y_offset), &w.trace.y_unit,span),
+                workspace::axis_label(plot_y_to_native(low,w.y_scale,w.y_offset), &w.trace.y_unit,span),
+                if embedded && total_w >= 760. { compact_div(w,(high-low).abs()) } else { String::new() }, short_channel_label(&w.trace.channel)]
+                .iter().map(|s| ui.painter().layout_no_wrap(s.to_owned(), egui::FontId::monospace(AXIS_READOUT_PT), tokens.text_muted).size().x)
+                .fold(0.0_f32,f32::max);
+            (width+10.).clamp(48., (total_w*0.14).clamp(48.,120.))
+        });
         let plot_w = (total_w - strip_w - 3.0).max(80.0);
         let plot_width_px = plot_w.max(256.0);
         let mut y_for_axes = self.last_y_range;
         let mut plot_response = None;
+        let hover_readout = std::cell::RefCell::new(None);
         let xu = self
-            .selected
+            .y_measure_wave_index()
             .and_then(|i| self.waves.get(i))
+            .or(self.waves.first())
             .map(|w| w.trace.x_unit.clone())
             .unwrap_or_else(|| "s".into());
         let y_maps: Vec<(String, f64, f64, String)> = self
             .waves
             .iter()
-            .map(|w| {
+            .enumerate().map(|(i,w)| {
                 (
-                    w.label.clone(),
+                    if embedded {w.label.clone()} else {format!("#{} {}",i+1,w.label)},
                     w.y_scale,
                     w.y_offset,
                     w.trace.y_unit.clone(),
@@ -3235,6 +3006,7 @@ impl WaveformAnalysisPanel {
             y_maps.first().cloned()
         });
 
+        let grid_layer = ui.painter().add(egui::Shape::Noop);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             plot_response = Some(
@@ -3287,6 +3059,7 @@ impl WaveformAnalysisPanel {
                 {
                     self.deferred_viewport = None;
                 }
+                if self.viewport_failed.is_some() && ui.input(|i|i.key_pressed(egui::Key::F5)){self.viewport_failed=None;self.viewport_retry=None;}
                 self.schedule_viewport_build(key, x0, x1, plot_width_px);
             }
         } else {
@@ -3403,30 +3176,45 @@ impl WaveformAnalysisPanel {
             .unwrap_or_default();
 
         ui_theme::with_plot_well_visuals(ui, tokens, |ui| {
-        Plot::new("waveform-analysis-plot")
+        let plot = Plot::new("waveform-analysis-plot")
+            .show_grid(false).show_background(false)
+            .grid_spacing(16.0..=320.0)
+            .x_grid_spacer(|input| workspace::ticks(input.bounds, input.base_step_size*6.))
+            .y_grid_spacer(|input| workspace::vertical_marks(input.bounds))
+            .x_axis_formatter({
+                let unit = xu.clone();
+                move |mark, range| format_axis_tick(mark.value,&unit,(range.end()-range.start()).abs())
+            })
             .height(height)
             .allow_zoom(Vec2b::FALSE)
             .allow_drag(mode == InteractMode::Pan)
             .allow_scroll(!ctrl)
             .allow_boxed_zoom(mode == InteractMode::Pan)
-            .legend(Legend::default())
+            ;
+        let plot = if embedded { plot.legend(Legend::default()) } else { plot };
+        plot
             .y_axis_formatter({
                 let map = y_axis_map.clone();
-                move |mark: GridMark, _range| {
+                move |mark: GridMark, range| {
                     let y = match &map {
                         Some((_, sc, off, _)) => plot_y_to_native(mark.value, *sc, *off),
                         None => mark.value,
                     };
-                    format_axis_tick(y, "", false)
+                    let (unit, scale) = map.as_ref().map_or(("", 1.), |(_, scale, _, unit)| (unit.as_str(), scale.abs().max(1e-30)));
+                    // Endpoints are already labelled on the rail. Avoid drawing half a
+                    // glyph at the clipped top edge. Round ticks only below pixel precision.
+                    if mark.value == *range.end() || mark.value == *range.start() {return String::new();}
+                    workspace::axis_label(y,unit,(range.end()-range.start()).abs()/scale)
                 }
             })
             .label_formatter({
+                let hover_readout = &hover_readout;
                 let xu = xu.clone();
                 let maps = y_maps.clone();
                 let prefer = y_prefer;
                 move |name, value| {
                     let (y, yu) = native_y_for_series(value.y, name, &maps, prefer);
-                    if name.is_empty() {
+                    let text = if name.is_empty() {
                         format!(
                             "t={}\nv={}",
                             format_eng(value.x, &xu),
@@ -3438,7 +3226,9 @@ impl WaveformAnalysisPanel {
                             format_eng(value.x, &xu),
                             format_eng(y, &yu)
                         )
-                    }
+                    };
+                    hover_readout.replace(Some((*value, text)));
+                    String::new()
                 }
             })
             .coordinates_formatter(
@@ -3511,12 +3301,18 @@ impl WaveformAnalysisPanel {
                 let x_view_hi = x_view.map(|(a, b)| a.max(b));
 
                 for (i, w) in self.waves.iter().enumerate() {
+                    if w.hidden { continue; }
                     let stroke = if self.selected == Some(i) {
                         2.0_f32
                     } else {
                         1.2_f32
                     };
                     let highlighted = self.selected == Some(i);
+                    let max_chars = 28;
+                    let legend_name = if !embedded { format!("#{} {}", i+1, w.label) } else if w.label.chars().count() > max_chars {
+                        let suffix: String = w.label.chars().rev().take(max_chars - 8).collect::<Vec<_>>().into_iter().rev().collect();
+                        format!("{} · …{}", i+1, suffix)
+                    } else { w.label.clone() };
                     let use_overview = match (x_view_lo, x_view_hi) {
                         (Some(lo), Some(hi)) => view_covers_overview(lo, hi, w.x_min, w.x_max),
                         _ => true,
@@ -3527,7 +3323,7 @@ impl WaveformAnalysisPanel {
                                 Arc::clone(&w.overview),
                                 ui_theme::readable_on(w.color,tokens.plot_bg),
                                 stroke,
-                                w.label.clone(),
+                                legend_name.clone(),
                                 highlighted,
                                 w.y_scale,
                                 w.y_offset,
@@ -3540,7 +3336,7 @@ impl WaveformAnalysisPanel {
                                     Arc::clone(cols),
                                     ui_theme::readable_on(w.color,tokens.plot_bg),
                                     stroke,
-                                    w.label.clone(),
+                                    legend_name.clone(),
                                     highlighted,
                                     w.y_scale,
                                     w.y_offset,
@@ -3551,7 +3347,7 @@ impl WaveformAnalysisPanel {
                                     Arc::clone(pts),
                                     ui_theme::readable_on(w.color,tokens.plot_bg),
                                     stroke,
-                                    w.label.clone(),
+                                    legend_name.clone(),
                                     highlighted,
                                     w.y_scale,
                                     w.y_offset,
@@ -3564,7 +3360,7 @@ impl WaveformAnalysisPanel {
                                         Arc::clone(&w.overview),
                                         ui_theme::readable_on(w.color,tokens.plot_bg),
                                         stroke,
-                                        w.label.clone(),
+                                        legend_name.clone(),
                                         highlighted,
                                         w.y_scale,
                                         w.y_offset,
@@ -3580,7 +3376,7 @@ impl WaveformAnalysisPanel {
                             Arc::clone(&w.overview),
                             ui_theme::readable_on(w.color,tokens.plot_bg),
                             stroke,
-                            w.label.clone(),
+                            legend_name.clone(),
                             highlighted,
                             w.y_scale,
                             w.y_offset,
@@ -4025,21 +3821,45 @@ impl WaveformAnalysisPanel {
                 .inner,
             );
 
-            if nch > 0 {
+            if !self.waves.is_empty() {
                 if let Some((y0, y1)) = next_y_range.or(y_for_axes) {
                     y_for_axes = Some((y0, y1));
                     ui.allocate_ui_with_layout(
                         egui::vec2(strip_w, height),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| self.channel_offset_axes(ui, tokens, lang, y0, y1),
+                        |ui| {
+                            let plot = *plot_response.as_ref().expect("wave plot allocated").transform.frame();
+                            ui.add_space((plot.top()-ui.cursor().top()).max(0.));
+                            ui.set_max_height(plot.height());
+                            self.channel_offset_axes(ui, tokens, lang, y0, y1);
+                        },
                     );
                 }
             }
         });
 
         let response = plot_response.expect("waveform plot");
+        workspace::paint_grid(ui, grid_layer, &response.transform, tokens, self.y_measure_wave_index().and_then(|i|self.waves.get(i)).map_or(0.,wave_display_y_zero));
+        // egui_plot anchors its default cursor text to the upper right of
+        // the sample. Place the same sample and formatted values inside the plot.
+        if let Some((point, text)) = hover_readout.into_inner() {
+            let bounds = response.transform.frame().shrink(3.).intersect(ui.clip_rect());
+            let painter = ui.painter_at(bounds);
+            let color = tokens.plot_fg;
+            let label = painter.layout(text, egui::TextStyle::Body.resolve(ui.style()), color, bounds.width().max(1.));
+            let size = label.size();
+            if bounds.width() >= size.x && bounds.height() >= size.y {
+                let p = response.transform.position_from_point(&point);
+                let x = if p.x + 5. + size.x <= bounds.right() { p.x + 5. } else { p.x - 5. - size.x };
+                let y = if p.y - 4. - size.y >= bounds.top() { p.y - 4. - size.y } else { p.y + 4. };
+                let pos = egui::pos2(x.clamp(bounds.left(), bounds.right()-size.x),
+                                     y.clamp(bounds.top(), bounds.bottom()-size.y));
+                painter.rect_filled(egui::Rect::from_min_size(pos,size).expand(3.),4,tokens.surface_bg);
+                painter.galley(pos, label, color);
+            }
+        }
         #[cfg(test)]
-        ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new("wave-layout-plot-rect"),response.response.rect));
+        ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new("wave-layout-plot-rect"),*response.transform.frame()));
 
         if fit {
             self.fit_request = false;
@@ -4162,15 +3982,12 @@ impl WaveformAnalysisPanel {
             }
         };
         if let Some(text) = overlay {
-            let rect = response.response.rect;
+            let rect = *response.transform.frame();
             let pos = egui::pos2(rect.left() + 10.0, rect.top() + 8.0);
-            ui.painter().text(
-                pos,
-                egui::Align2::LEFT_TOP,
-                text,
-                egui::FontId::monospace(13.0),
-                tokens.plot_fg,
-            );
+            let p=ui.painter_at(rect);
+            let label=p.layout(text,egui::FontId::monospace(13.),tokens.plot_fg,(rect.width()-20.).max(1.));
+            p.rect_filled(egui::Rect::from_min_size(pos,label.size()).expand(3.),4,tokens.surface_bg);
+            p.galley(pos,label,tokens.plot_fg);
         }
         let _ = lang;
     }
@@ -4216,6 +4033,7 @@ impl WaveformAnalysisPanel {
             .position(|w| same_wave_path(&w.path, path))
         {
             self.selected = Some(i);
+            self.waves[i].hidden = false;
             self.status = format!("{} {}", t(lang, "已打开", "Opened"), path.display());
             return Ok(());
         }
@@ -4505,39 +4323,52 @@ impl WaveformAnalysisPanel {
         ok("ui.wave.browser", self.api_snapshot())
     }
 
-    fn export_selected(&mut self, lang: Lang) {
-        let Some(i) = self.selected else {
-            return;
-        };
-        let Some(w) = self.waves.get(i) else {
-            return;
-        };
-        let default = self.open_dir.join(format!(
-            "waveform_{}.isf",
-            w.trace.channel.replace(['/', '\\', ':'], "_")
-        ));
-        if let Some(path) = rfd::FileDialog::new()
-            .set_directory(&self.open_dir)
-            .set_file_name(
-                default
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .as_ref(),
-            )
-            .add_filter("Tektronix ISF", &["isf"])
-            .add_filter("Tektronix WFM", &["wfm"])
-            .add_filter("CSV", &["csv"])
-            .save_file()
-        {
-            match save_waveform_file(&path, None, None, Some(&w.trace)) {
-                Ok(()) => {
-                    self.status = format!("{} {}", t(lang, "已导出", "Exported"), path.display());
-                }
-                Err(err) => self.status = err.to_string(),
+    fn export_selected(&mut self, ctx: &egui::Context, lang: Lang) {
+        if self.export_job.is_some() { return; }
+        let Some(wave) = self.selected.and_then(|index| self.waves.get(index)) else { return };
+        let trace = wave.trace.clone();
+        let dir = self.open_dir.clone();
+        let name = format!("waveform_{}.isf", trace.channel.replace(['/', '\\', ':'], "_"));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = ctx.clone();
+        match thread::Builder::new().name("wave-export".into()).spawn(move || {
+            let result = crate::instrument_control::wave_dialog::choose("TEKTRONIX", &dir, &name, "isf")
+                .and_then(|path| path.map(|path| {
+                    export_trace_atomic(&path, &trace)?;
+                    Ok(path)
+                }).transpose());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        }) {
+            Ok(_) => {
+                self.export_job = Some(rx);
+                self.status = t(lang, "正在导出所选波形…", "Exporting selected waveform…").into();
             }
+            Err(error) => self.status = error.to_string(),
         }
     }
+}
+
+fn export_trace_atomic(path: &Path, trace: &WaveformTrace) -> Result<(), String> {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("csv");
+    let tmp = tempfile::Builder::new().suffix(&format!(".{ext}"))
+        .tempfile_in(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    save_waveform_file(tmp.path(), None, None, Some(trace)).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn export_failure_preserves_previous_waveform() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("中文.isf");
+    std::fs::write(&path, b"old").unwrap();
+    let trace = WaveformTrace { channel: "CH1".into(), x: Arc::from([]), y: Arc::from([]),
+                                x_unit: "s".into(), y_unit: "V".into() };
+    assert!(export_trace_atomic(&path, &trace).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
 }
 
 struct ViewportBuildJob {
@@ -4551,9 +4382,9 @@ struct ViewportBuildJob {
     x_monotonic: bool,
 }
 
-fn load_waveform_file_worker(path: &Path, tx: Sender<WaveLoadEvent>) {
+fn load_waveform_file_worker(path: &Path, tx: Sender<WaveLoadEvent>, remaining: usize) {
     let result = (|| -> Result<(), String> {
-        let traces = load_waveform_file_all(path).map_err(|e| e.to_string())?;
+        let traces = load_waveform_file_with_budget(path, remaining).map_err(|e| e.to_string())?;
         if traces.is_empty() {
             return Err("empty waveform".into());
         }
@@ -4665,13 +4496,13 @@ fn short_channel_label(channel: &str) -> String {
     }
     let upper = s.to_ascii_uppercase();
     if let Some(rest) = upper.strip_prefix("CHANNEL") {
-        return format!("CH{}", rest.trim());
+        return format!("CH{}", rest.trim().chars().take(4).collect::<String>());
     }
     if upper.starts_with("CH") && upper.len() <= 4 {
         return upper;
     }
     if s.len() > 6 {
-        format!("{}…", &s[..5])
+        format!("{}…", s.chars().take(5).collect::<String>())
     } else {
         s.to_string()
     }
@@ -4702,7 +4533,7 @@ fn color_for_channel(channel: &str) -> Option<Color32> {
     }
 }
 
-fn is_waveform_source_ext(path: &Path) -> bool {
+pub(crate) fn is_waveform_source_ext(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -4873,43 +4704,6 @@ fn channel_gnd_screen_y(y_zero_plot: f64, y_lo: f64, y_span: f64, rect: egui::Re
     }
 }
 
-fn paint_channel_gnd_handle(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    axis_cx: f32,
-    hy: f32,
-    on_screen: bool,
-    radius: f32,
-    color: Color32,
-    highlighted: bool,
-) {
-    let origin = egui::pos2(axis_cx, hy);
-    if on_screen {
-        painter.line_segment(
-            [egui::pos2(rect.left(), hy), egui::pos2(axis_cx - radius, hy)],
-            Stroke::new(if highlighted { 1.4_f32 } else { 1.0_f32 }, color),
-        );
-        painter.circle_stroke(
-            origin,
-            radius,
-            Stroke::new(if highlighted { 2.0_f32 } else { 1.2_f32 }, color),
-        );
-        painter.circle_filled(origin, (radius - 1.2).max(2.0), color);
-    } else {
-        let up = hy <= rect.top() + 8.0;
-        let dy = if up { -6.0 } else { 6.0 };
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(axis_cx - 4.5, hy),
-                egui::pos2(axis_cx + 4.5, hy),
-                egui::pos2(axis_cx, hy + dy),
-            ],
-            color,
-            Stroke::NONE,
-        ));
-    }
-}
-
 /// Voltage-only default floor: 500 mV/div across ten vertical divisions.
 /// Manual zoom remains independent (including 1 mV/div and below).
 fn default_voltage_span(unit:&str,scale:f64)->f64{
@@ -4956,7 +4750,7 @@ fn auto_stagger_channel_offsets(waves: &mut [LoadedWave], range: std::ops::Range
 /// Effective native units per vertical division for the selected channel.
 fn format_channel_div(w: &LoadedWave, plot_y_span: f64) -> String {
     let native_span = plot_y_span / w.y_scale.abs().max(1e-30);
-    let per_div = native_span / 10.0;
+    let per_div = workspace::vertical_step(native_span);
     format!("{}/div", format_eng(per_div, w.trace.y_unit.as_str()))
 }
 
@@ -4989,16 +4783,22 @@ fn native_y_for_series(
     }
 }
 
-/// Compact Y-axis tick label for the narrow strip (unit on top tick only).
-fn format_axis_tick(value: f64, unit: &str, with_unit: bool) -> String {
-    if !value.is_finite() {
-        return "—".into();
-    }
-    if with_unit {
-        return format_eng(value, unit);
-    }
+/// Keep the engineering prefix attached to the number on every tick. Only
+/// normalize arithmetic residue within a few ULPs of the visible span.
+fn format_axis_tick(value: f64, unit: &str, native_span: f64) -> String {
+    if !value.is_finite() { return "—".into(); }
+    let value = if native_span.is_finite() && value.abs() <= native_span.abs() * (8. * f64::EPSILON) { 0. } else { value };
+    let (value, unit) = normalized_display_unit(value, unit);
+    if value != 0. && value.abs() < 1e-12 { return format!("{value:.3e} {unit}"); }
     let full = format_eng(value, unit);
-    full.split_whitespace().next().unwrap_or("—").to_string()
+    let (digits, suffix) = full.split_once(' ').unwrap_or((&full, ""));
+    let compact = if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits };
+    format!("{compact} {suffix}").trim_end().to_owned()
+}
+
+fn compact_div(w: &LoadedWave, plot_span: f64) -> String {
+    let span = plot_span / w.y_scale.abs().max(1e-30);
+    format!("{}/div", format_axis_tick(workspace::vertical_step(span), &w.trace.y_unit, span))
 }
 
 /// Adaptive frequency label (Hz / kHz / MHz / GHz via engineering prefix).
@@ -5024,11 +4824,26 @@ fn format_scale(scale: f64) -> String {
     }
 }
 
+fn normalized_display_unit(value: f64, unit: &str) -> (f64, &str) {
+    let Some(prefix) = unit.chars().next() else { return (value, unit); };
+    let base = &unit[prefix.len_utf8()..];
+    if !matches!(base, "V" | "A" | "W" | "s" | "Hz" | "Ω" | "F" | "H") { return (value, unit); }
+    let factor = match prefix {
+        'p' => 1e-12, 'n' => 1e-9, 'µ' | 'μ' | 'u' => 1e-6, 'm' => 1e-3,
+        'k' => 1e3, 'M' => 1e6, 'G' => 1e9, _ => return (value, unit),
+    };
+    let scaled = value * factor;
+    if scaled.is_finite() && (scaled != 0. || value == 0.) { (scaled, base) } else { (value, unit) }
+}
+
 /// Engineering notation for scope values (ns / µs / ms / s, mV / V, …).
 fn format_eng(value: f64, unit: &str) -> String {
     if !value.is_finite() {
         return format!("— {unit}");
     }
+    // A source may already express its samples in mV, µA or ms. Convert
+    // recognized native SI units before choosing a display prefix.
+    let (value, unit) = normalized_display_unit(value, unit);
     let a = value.abs();
     let (scaled, prefix) = if a == 0.0 {
         (0.0, "")
@@ -5935,6 +5750,65 @@ mod tests {
         assert_eq!(captured.value().channels[0].trace.y.len(),3);
     }
     #[test]
+    fn waveform_browser_opens_deep_csv_by_clicking_each_row() {
+        use super::*;
+        use crate::sidebar_file_tree::view::Kind;
+        type Hit = (egui::Rect, bool, bool, f32, String);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut path = tmp.path().to_owned();
+        let mut targets = Vec::new();
+        for name in ["项目", "批次", "台架", "第四层", "第五层", "第六层", "CH1"] {
+            path.push(name);
+            targets.push(path.clone());
+        }
+        std::fs::create_dir_all(&path).unwrap();
+        path.push("capture.csv");
+        targets.push(path.clone());
+        std::fs::write(&path, "Time(s),CH1(V)\n0,0\n0.001,1\n0.002,2\n").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.apps.instruments.waveform_browser_dir = tmp.path().to_string_lossy().into_owned();
+        let mut panel = WaveformAnalysisPanel::new(&cfg);
+        let ctx = egui::Context::default();
+        let theme = crate::theme::apply_theme(&ctx, false);
+        let frame = |panel: &mut WaveformAnalysisPanel, events| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(310.,540.))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| panel.browser_panel(ui, Lang::En, &theme));
+            });
+            panel.poll_pending_loads(Lang::En);
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for target in targets {
+            let rect = loop {
+                frame(&mut panel, vec![]);
+                if let Some(hit) = ctx.data(|d| d.get_temp::<Hit>(egui::Id::new(("tree-hit",Kind::Waveform,&target)))) {
+                    break hit.0;
+                }
+                assert!(std::time::Instant::now() < deadline, "missing {target:?}");
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            };
+            let pos = egui::pos2(rect.right() - 7., rect.center().y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default()
+            };
+            frame(&mut panel, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(&mut panel, vec![button(false)]);
+        }
+        while panel.pending_load.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            frame(&mut panel, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert_eq!(panel.waves.len(), 1, "{}", panel.status);
+        assert!(same_wave_path(&panel.waves[0].path, &path));
+        assert_eq!(panel.waves[0].trace.y.len(), 3);
+        println!("clicked 7 folders and loaded capture.csv with 3 samples");
+    }
+
+    #[test]
     fn disconnected_wave_loader_clears_pending_without_claiming_complete() {
         use super::*;
         let mut panel=WaveformAnalysisPanel::new(&AppConfig::default());
@@ -6028,6 +5902,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tick_labels_retain_prefix_sign_and_small_signals() {
+        assert_eq!(format_axis_tick(0.5, "V", 5.), "500 mV");
+        assert_eq!(format_axis_tick(0.5, "mV", 5.), "500 µV");
+        assert_eq!(format_axis_tick(1500., "mV", 5000.), "1.5 V");
+        assert_eq!(format_eng(0.5, "ms"), "500.0000 µs");
+        assert_eq!(format_axis_tick(-0.025, "V", 5.), "-25 mV");
+        assert_eq!(format_axis_tick(1.2e-9, "A", 1e-7), "1.2 nA");
+        assert_eq!(format_axis_tick(-2e-16, "V", 5.), "0 V");
+        assert_ne!(format_axis_tick(-2e-16, "V", 1e-14), "0 V");
+    }
+
+    #[test]
     fn compact_waveform_layout_fills_bottom_and_reserves_only_rendered_toolbar_rows() {
         let dir=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp/serial-local-log-ui");std::fs::create_dir_all(&dir).unwrap();let path=dir.join("layout-wave.csv");
         let mut csv=String::from("Time(s),CH1(V)\n");for i in 0..1000{csv.push_str(&format!("{},{}\n",i as f64*1e-6,if i%50<24{5.0}else{0.0}));}std::fs::write(&path,csv).unwrap();
@@ -6036,8 +5922,9 @@ mod tests {
             for _ in 0..3{output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height))),..Default::default()},|ctx|{egui::CentralPanel::default().frame(Frame::NONE.inner_margin(Margin::same(2))).show(ctx,|ui|panel.ui(ui,lang,&tokens));});}
             let rect=ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new("wave-layout-plot-rect"))).unwrap();assert!(rect.width()>80.&&rect.height()>50.,"plot collapsed at {width}: {rect:?}");let region=ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new("wave-layout-region"))).unwrap();assert!((region.bottom()-(height-2.)).abs()<1.1,"plot leaves bottom space: {region:?}");assert!(rect.bottom()>=region.bottom()-40.&&rect.bottom()<=region.bottom(),"excessive axis footer: {rect:?}");
             if width>=1100.{assert!(region.width()>width*0.58&&rect.width()>width*0.50,"waveform does not dominate width: {rect:?}");}
-            let keys=[t(lang,"打开波形…","Open Waveform…"),t(lang,"清除光标","Clear"),t(lang,"复位全部","Reset All"),"X+".into(),"X−".into(),"Y+".into(),"Y−".into()];
-            let last_button=output.shapes.iter().filter_map(|shape|match &shape.shape{egui::Shape::Text(text) if keys.contains(&text.galley.job.text)=>Some(text.pos.y+text.galley.rect.bottom()),_=>None}).fold(0.0_f32,f32::max);assert!(last_button<=rect.top()&&rect.top()-last_button<20.,"toolbar gap/overlap at {width}: {last_button}, {rect:?}");
+            let strip=ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new("wave-channel-strip"))).unwrap();
+            assert!(strip.bottom()<=rect.top() && rect.top()-strip.bottom()<12., "channel row gap/overlap at {width}: {strip:?} {rect:?}");
+            assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(text) if text.galley.text()==(if width<684. {t(lang,"更多","More")} else {t(lang,"适应","Fit")}) && text.pos.y < strip.top())));
             if width>=1100.&&lang==Lang::Zh{output.textures_delta.set.retain(|(id,_)|*id!=egui::TextureId::Managed(0));output.textures_delta.set.push((egui::TextureId::Managed(0),egui::epaint::ImageDelta::full(ctx.fonts(|fonts|fonts.image()),egui::TextureOptions::LINEAR)));crate::ui_audit::export_frame(&ctx,output,&dir,&format!("wave-compact-{}",width as u32),egui::vec2(width,height));}
         }}
     }
@@ -6289,7 +6176,7 @@ impl WaveformAnalysisPanel {
     if !a.is_finite() || !b.is_finite() || b<a {return false;}
     let pad=((b-a)*0.05).max(a.abs().max(b.abs())*f64::EPSILON*4.).max(1e-12);
     let redecode=self.x_cursors_should_redecode();
-    wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.protocol_review_lease.clone(),|| { self.selected=Some(index);self.x1=Some(a);self.x2=Some(b);if redecode {self.bus_decode_dirty=true;} });
+    wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.protocol_review_lease.clone(),|| { self.selected=Some(index);self.waves[index].hidden=false;self.x1=Some(a);self.x2=Some(b);if redecode {self.bus_decode_dirty=true;} });
     self.gated_measure_cache=None;
     let Some(ext)=self.document_extent().or_else(||self.data_extent()) else {return false};
     self.fit_request=false;
@@ -6344,4 +6231,16 @@ impl WaveformAnalysisPanel {
   let mut params=params.clone();if params["kind"]=="i2s"{params["bclk"]=params["clk"].clone();params["data"]=params["sd"].clone();}if params["kind"]=="uart"{params["uart"]=params["signal"].clone();}let result=self.api_bus(&params);if !result.ok{return serde_json::json!({"ok":false,"error":result.error});}self.agent_tick(lang);
   serde_json::json!({"_agent_wait":{"method":"wave.decode.result","params":{"generation":self.bus_decode_gen}}})
  }
+}
+
+#[test]
+fn global_viewport_disconnect(){
+    let mut p=WaveformAnalysisPanel::new(&AppConfig::default());
+    for key in [1,2]{
+        let(tx,rx)=unbounded();drop(tx);
+        p.pending_viewport=Some(PendingViewportBuild{view_key:key,width:100.,x0:0.,x1:1.,rx});
+        p.queued_viewport=Some((2,2.,3.,200.));
+        p.poll_pending_viewport();assert!(p.pending_viewport.is_none());assert!(p.queued_viewport.is_none());
+    }
+    assert_eq!(p.viewport_failed,Some(2));p.clear_viewport_lod_state();assert_eq!(p.viewport_failed,None);
 }

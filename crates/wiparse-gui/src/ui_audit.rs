@@ -95,6 +95,37 @@ fn main_pages_render_in_both_languages_themes_and_display_scales() {
     }
 }
 
+#[test]
+fn large_data_rule_labels_are_complete_in_the_minimum_window() {
+    let lang = Lang::En;
+    let mut cfg = AppConfig::default();
+    cfg.apps.data_analysis.source = "serial".into();
+    cfg.apps.data_analysis.series_count = 8;
+    let mut panel = crate::data_analysis::DataAnalysisPanel::new(&cfg);
+    let ctx = egui::Context::default();
+    crate::fonts::install_cjk_fonts(&ctx);
+    let tokens = crate::theme::apply_theme(&ctx, false);
+    ctx.style_mut(|s| {
+        for font in s.text_styles.values_mut() { font.size *= 1.5; }
+    });
+    let size = Vec2::new(1100.,720.);
+    let output = ctx.run(RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO,size)), ..Default::default() }, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| panel.ui(ui,lang,&tokens));
+    });
+    for key in ["data.frame_header", "data.series_count", "data.apply"] {
+        let label = wiparse_core::i18n::tr(lang,key);
+        let visible = output.shapes.iter().any(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                return text.galley.job.text == label && !text.galley.elided &&
+                    shape.clip_rect.expand(1.).contains_rect(rect);
+            }
+            false
+        });
+        assert!(visible,"label clipped at 150% text size: {label}");
+    }
+}
+
 pub(crate) fn export_frame(
     ctx: &egui::Context,
     output: egui::FullOutput,

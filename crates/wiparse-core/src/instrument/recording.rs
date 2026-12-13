@@ -87,8 +87,23 @@ pub fn export_csv(
     path: impl AsRef<Path>,
     samples: impl IntoIterator<Item = Sample>,
 ) -> io::Result<()> {
-    let file = std::fs::File::create(path)?;
-    write_csv(file, samples)
+    atomic_export(path.as_ref(), |writer| write_csv(writer, samples))
+}
+
+// Write in the destination directory. Never truncate the previous export on failure.
+fn atomic_export(path: &Path, write: impl FnOnce(&mut io::BufWriter<std::fs::File>) -> io::Result<()>) -> io::Result<()> {
+    let temp = path.with_file_name(format!(".wiparse-{}.tmp", uuid::Uuid::new_v4()));
+    let file = std::fs::OpenOptions::new().create_new(true).write(true).open(&temp)?;
+    let result = (|| {
+        let mut output = io::BufWriter::new(file);
+        write(&mut output)?;
+        output.flush()?;
+        output.get_ref().sync_all()?;
+        drop(output);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err(){let _ = std::fs::remove_file(&temp);}
+    result
 }
 
 pub fn write_csv(
@@ -123,6 +138,24 @@ fn csv(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_export_preserves_previous_csv() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let dest=dir.join("old.csv");
+        std::fs::write(&dest,b"original").unwrap();
+        assert!(atomic_export(&dest, |out| {
+            out.write_all(b"partial")?;
+            Err(io::Error::other("simulated disk error"))
+        }).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        assert!(export_csv(&dir, []).is_err());
+        export_csv(&dest, [Sample::value("A","V",1.0,"V")]).unwrap();
+        assert!(std::fs::read_to_string(&dest).unwrap().contains(",A,V,1,V,ok"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),1);
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn buffer_is_bounded() {

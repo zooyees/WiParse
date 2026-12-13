@@ -95,9 +95,56 @@ test-tools/plugins/<id>/
 - 锁 / 停 / HUD 文件由 `paths.*` 声明。Hub **不** 硬编码 `_loop_status.json`。
 - **禁止** 新 `run` 写入 `plugin_dir`、`instrument_data/`、`test report/`、旧 `evidence/`
 
+### 最小接入与离线自检
+
+在独立插件目录下创建 `local-example/plugin.json`，保存为 UTF-8 JSON。普通插件只需按现有契约提供清单与入口。
+
+```json
+{
+  "id": "local-example",
+  "name": "Local example",
+  "type": "custom",
+  "report_name": "LocalExample"
+}
+```
+
+同目录的 `index.mjs` 可以先只返回一个固定结果。
+
+```js
+export default async function run() {
+  return { ok: true, lifecycle: "run", step: "done" };
+}
+```
+
+在工程根目录执行下列发现命令。将两个路径分别换成插件父目录和一个没有 `registry.json` 的隔离目录。仅列出清单，不启动插件、不请求市场。检查标准错误中的跳过记录和 JSON 中的 `id`、`dir`、`source`、`capabilities`，再将 GUI 插件根目录指向同一父目录并刷新。若 GUI 的本地市场已有同名活动安装，检查覆盖诊断。
+
+```powershell
+node test-tools/runner.mjs --list --json --plugins-root ./local-plugins --marketplace-dir ./empty-market
+```
+
+| 诊断或现象 | 检查与处理 |
+| --- | --- |
+| 没有可用插件 | 根目录下每个插件单独一层目录。诊断显示失败的路径、读取错误或 JSON 行列，修正后刷新。尚未安装市场插件时可以没有注册表。 |
+| 字段错误 | GUI 快速检查非空字符串 `id/name/type/report_name`、ID 格式、类型和能力。类型可用 `smoke/serial/instrument/capture_loop/custom`。按 schema 与 runner 再检查参数、输出、工作区、引擎及运行条件。列表可见不保证可执行。 |
+| 重复 ID | ID 区分大小写。有效的市场活动安装覆盖本地同 ID 插件，诊断保留双方路径。多个同 ID 本地来源且没有唯一市场覆盖时，GUI 停用该 ID，移除重复项后刷新。不要依赖 CLI 的目录遍历顺序。 |
+| 注册表错误 | 检查 `registry.json` 的 `plugins[id].active`、对应 `versions[active].dir` 和清单 ID。GUI 显示有效邻居。损坏的注册表仍可能阻止 runner 合并目录。 |
+| `PLUGIN.SOURCE_CHANGED` | 刷新并复核路径、版本和选择。当前 GUI 在启动及后备停止命令中传 `--expected-manifest <plugin.json 路径> <SHA-256>`，runner 对合并后的目标核对路径和清单原始字节，防止回退到同名插件。旧 CLI 调用可省略该参数。请配套更新 GUI 和 runner。此检查只覆盖清单，不验证脚本内容、签名或设备状态。 |
+
 ---
 
 ## 3. Lifecycle（MUST）
+
+### 能力与兼容
+
+| 清单或请求 | 行为 |
+| --- | --- |
+| 省略 `capabilities` 或 `[]` | 默认只支持 `run`。 |
+| 非空数组 | 只支持显式列出的动作。预检需要 `preflight`，运行需要 `run`。未知能力或错误的数组项会产生诊断。 |
+| `configure` | 使用已有 `ui.mode=test_matrix` 工作区契约和预检绑定，仍须单独声明预检、运行能力。 |
+| `ui.test_tool.run` | 只接受 `lifecycle` 为 `run` 或 `preflight`。兼容布尔 `preflight` 和 `preflight_only`，省略全部动作字段时默认运行。冲突、非布尔标志、未知动作、忙碌、缺插件或不支持的动作在更改目标和参数前拒绝。 |
+| `ui.test_tool.stop` | 活动作业始终保留宿主停止入口。声明 `stop` 用于 runner 的停止生命周期。停止请求、进程退出和设备已安全停止须分别确认。 |
+
+能力声明只用于分派。真实设备动作仍受用户授权、工作区、Agent 和设备侧安全条件约束。清单、模型建议及日志都不能授予权限。
 
 | Lifecycle | Hub 按钮 | 含义 |
 |-----------|----------|------|
@@ -302,7 +349,25 @@ Hub 写入临时 JSON，例如：
 | `log` | 本页预览文本 |
 | `external` | png 本页预览；pdf / html 用系统程序打开 |
 
-测试报告树：项目下拉 → 用例 → **每次结果（stamp）** → 分组标题 + 文件。不要把多次 run 的波形/报告摊平到同一个用例下。双击用例或结果打开该层最新报告。右键移除只改 `project.json`，不删磁盘。
+测试报告按项目 → 用例 → 运行批次 → Markdown 正文导航。单击批次打开该批次的正文或无正文摘要。单击文件逐份查看，其他文件由正文链接或批次证据区打开。右键移除只更改项目登记，磁盘记录仍可被发现。
+
+### 6.1 运行定位和迁移
+
+GUI 启动 run 时指定独占的 `--stamp`（年月日、时分秒、毫秒、任务前缀）和 `WIPARSE_HOST_RUN_ID`。传入 `--expected-manifest` 的宿主运行若目录已存在则拒绝合并。插件使用 ctx.layout，不自行拼接时间。session 可自定义，不用于判别身份。runner 写入 run.json，保留 host_run_id、plugin、project、test_id、stamp、lifecycle 和独立的矩阵 run_id。执行状态、产品和验证结论、模拟来源分别声明。退出码和 ok 不能证明产品合格。
+
+最小声明与落盘示例
+
+```json
+{"outputs":[{"id":"reports","label":"Reports","view":"report","include":["*.md","*.json"]}]}
+```
+
+```json
+{"artifacts":{"items":[{"output":"reports","relative_path":"artifacts/reports/summary.md"},{"output":"reports","relative_path":"artifacts/reports/result.json"}]}}
+```
+
+插件返回实际生成的 path，runner 生成上述相对记录。relative_path 以本次运行目录为基准，优先于历史绝对路径。缺失时不按同名回退。矩阵 result_ref 相对项目，项内附件相对结果文件目录。result.get 对项目、配置与尝试身份核对后返回 result_sha256，跳转时重新检查。未经核验的引用显示历史标记。禁止跨目录和链接逃逸。
+
+已关联宿主的批次只索引回执列出的文件。无宿主历史兼容 artifacts 下一级分组及旧式 kind/title/glob。每组最多索引 500 个有效文件，run.json 最大 4 MiB。插件已移除时仍按回执及磁盘记录读取。Markdown、JSON/JSONL、图片和波形按实际扩展名分派。未知文件仅定位或复制路径。
 
 `colocateStatusWithIsf` **不得覆盖**已声明 `status_file`；缺省 `{test_dir}/status.json`。
 

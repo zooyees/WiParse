@@ -3,7 +3,7 @@
 //! Layouts follow the Kaitai specs in [scottprahl/RigolWFM](https://github.com/scottprahl/RigolWFM).
 
 use crate::instrument::WaveformTrace;
-use crate::waveform_file::WaveformFileError;
+use crate::waveform_file::{check_axis_bytes, WaveformFileError, DEFAULT_AXIS_BYTES};
 use flate2::read::ZlibDecoder;
 use std::io::Read;
 
@@ -23,14 +23,18 @@ pub fn looks_like_rigol_wfm(bytes: &[u8]) -> bool {
 
 /// Load all enabled analog channels from a Rigol `.wfm`.
 pub fn load_rigol_wfm_all(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
+    load_rigol_wfm_with_budget(bytes, DEFAULT_AXIS_BYTES)
+}
+
+pub(crate) fn load_rigol_wfm_with_budget(bytes: &[u8], budget: usize) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     if bytes.len() < 64 {
         return Err(WaveformFileError::Parse("Rigol WFM too short".into()));
     }
     let traces = match &bytes[..4] {
-        [0x01, 0xff, 0xff, 0xff] => load_1000z(bytes)?,
-        [0xa5, 0xa5, 0xa4, 0x01] => load_1000b(bytes)?,
-        [0xa5, 0xa5, 0x38, 0x00] => load_4000(bytes)?,
-        [0x02, 0x00, 0x00, 0x00] => load_dho800(bytes)?,
+        [0x01, 0xff, 0xff, 0xff] => load_1000z(bytes, budget)?,
+        [0xa5, 0xa5, 0xa4, 0x01] => load_1000b(bytes, budget)?,
+        [0xa5, 0xa5, 0x38, 0x00] => load_4000(bytes, budget)?,
+        [0x02, 0x00, 0x00, 0x00] => load_dho800(bytes, budget)?,
         _ => {
             return Err(WaveformFileError::Parse(
                 "unsupported Rigol WFM magic".into(),
@@ -45,7 +49,7 @@ pub fn load_rigol_wfm_all(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFi
     Ok(traces)
 }
 
-fn load_1000z(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
+fn load_1000z(bytes: &[u8], budget: usize) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     if bytes.len() < 280 {
         return Err(WaveformFileError::Parse("DS1000Z WFM truncated".into()));
     }
@@ -119,22 +123,15 @@ fn load_1000z(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     let time_offset = ps_offset as f64 * 1e-12;
     let start = time_offset - points as f64 * spp / 2.0;
 
+    check_axis_bytes(points, 2 * total, budget)?;
     let mut traces = Vec::new();
     for (i, &en) in enabled.iter().enumerate() {
         if !en {
             continue;
         }
         let lane = channel_byte_offset(i + 1, stride, &enabled);
-        let raw: Vec<u8> = data
-            .iter()
-            .skip(lane)
-            .step_by(stride)
-            .take(points)
-            .copied()
-            .collect();
-        if raw.len() < 2 {
-            continue;
-        }
+        let raw = data.iter().skip(lane).step_by(stride).take(points);
+        if points < 2 { continue; }
         let vdiv = if ch_inverted[i] {
             -ch_scale[i]
         } else {
@@ -151,10 +148,10 @@ fn load_1000z(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
         };
         let y_scale = -vdiv / 20.0;
         let y_offset = ch_shift[i] - vertical_bias;
-        let n = raw.len();
+        let n = points;
         let mut x = Vec::with_capacity(n);
         let mut y = Vec::with_capacity(n);
-        for (k, &r) in raw.iter().enumerate() {
+        for (k, &r) in raw.enumerate() {
             x.push(start + k as f64 * spp);
             y.push(y_scale * (127.0 - r as f64) - y_offset);
         }
@@ -185,7 +182,7 @@ fn channel_byte_offset(channel_number: usize, stride: usize, enabled: &[bool; 4]
     }
 }
 
-fn load_1000b(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
+fn load_1000b(bytes: &[u8], budget: usize) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     if bytes.len() < 420 {
         return Err(WaveformFileError::Parse("DS1000B WFM truncated".into()));
     }
@@ -236,6 +233,7 @@ fn load_1000b(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
         return Err(WaveformFileError::Parse("DS1000B data truncated".into()));
     }
 
+    check_axis_bytes(points, 2 * enabled.iter().filter(|&&v| v).count(), budget)?;
     let mut traces = Vec::new();
     for i in 0..4 {
         if !enabled[i] {
@@ -269,7 +267,7 @@ fn load_1000b(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     Ok(traces)
 }
 
-fn load_4000(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
+fn load_4000(bytes: &[u8], budget: usize) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     if bytes.len() < 0x300 {
         return Err(WaveformFileError::Parse("DS4000 WFM truncated".into()));
     }
@@ -332,6 +330,7 @@ fn load_4000(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     let time_offset = 0.0f64;
     let start = time_offset - mem_depth as f64 * spp / 2.0;
 
+    check_axis_bytes(mem_depth, 2 * enabled.iter().filter(|&&v| v).count(), budget)?;
     let mut traces = Vec::new();
     for i in 0..4 {
         if !enabled[i] || positions[i] == 0 {
@@ -364,7 +363,7 @@ fn load_4000(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     Ok(traces)
 }
 
-fn load_dho800(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
+fn load_dho800(bytes: &[u8], budget: usize) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     if bytes.len() < 64 {
         return Err(WaveformFileError::Parse("DHO WFM truncated".into()));
     }
@@ -439,6 +438,7 @@ fn load_dho800(bytes: &[u8]) -> Result<Vec<WaveformTrace>, WaveformFileError> {
     let x_origin = -(n_pts as f64 / 2.0) * x_increment;
     let samples = &bytes[o + 40..o + 40 + n_pts * n_ch * 2];
 
+    check_axis_bytes(n_pts, 2 * n_ch, budget)?;
     let mut traces = Vec::new();
     for ch in 0..n_ch {
         let sc = scale[ch].unwrap_or(1.0 / 750_000_000_000.0);
@@ -474,10 +474,11 @@ fn decode_block_payload(
     if comp_size == decomp_size {
         return Ok(payload.to_vec());
     }
-    let mut dec = ZlibDecoder::new(payload);
+    let mut dec = ZlibDecoder::new(payload).take(decomp_size as u64 + 1);
     let mut out = Vec::with_capacity(decomp_size);
     dec.read_to_end(&mut out)
         .map_err(|e| WaveformFileError::Parse(format!("DHO zlib: {e}")))?;
+    if out.len() != decomp_size { return Err(WaveformFileError::Parse("DHO metadata size mismatch".into())); }
     Ok(out)
 }
 

@@ -212,6 +212,7 @@ pub struct WiParseApp {
     ai: crate::ai::AiPanel,
     serial_agent: agent_host::SerialBroker,
     report_ai: crate::ai::report::ReportAssistant,
+    report_context: Option<(std::path::PathBuf,String)>,
     lang: Lang,
     active: MainTab,
     last_logged_tab: Option<MainTab>,
@@ -250,6 +251,7 @@ pub struct WiParseApp {
     startup_warning: Option<String>,
 }
 
+pub(crate) mod workbench;
 impl WiParseApp {
     pub fn new(cfg: AppConfig) -> Self {
         Self::new_with_warning(cfg, None)
@@ -309,6 +311,7 @@ impl WiParseApp {
             ai: crate::ai::AiPanel::new(&cfg.ai),
             serial_agent: Default::default(),
             report_ai: Default::default(),
+            report_context: None,
             serial,
             instruments: {
                 let mut panel = instruments;
@@ -388,6 +391,58 @@ impl WiParseApp {
         } else {
             self.show_serial = true;
             self.active = MainTab::Serial;
+        }
+    }
+
+    fn sync_report_context(&mut self){
+        let key=(self.test_tool.data_root_path(),self.test_tool.current_project_id());
+        self.test_report.set_project_locked(self.test_tool.report_project_locked());
+        self.test_report.sync_context(&key.0,&key.1);
+        if self.report_context.as_ref()!=Some(&key){
+            self.report_ai.session.cancel_task("报告工程已切换 / Report context changed");
+            self.report_ai.session.close_review();
+            if !self.report_ai.session.tracking_test(){
+                self.report_ai.session=crate::ai::report::ReportAssistant::default().session;
+            }
+            self.report_context=Some(key);
+        }
+    }
+
+    fn dispatch_report(&mut self,ctx:&egui::Context,action:crate::test_report::ReportAction){
+        match action {
+            crate::test_report::ReportAction::None => {}
+            crate::test_report::ReportAction::ToggleAi => {
+                self.report_ai.open = !self.report_ai.open;
+                if !self.report_ai.open {self.report_ai.session.close_review();}
+            },
+            crate::test_report::ReportAction::HubPaths=>{
+                self.show_test_tool=true;
+                self.active=MainTab::TestTool;
+                self.test_tool.show_runtime(ctx);
+            }
+            crate::test_report::ReportAction::GoHub => {
+                self.show_test_tool = true;
+                self.active = MainTab::TestTool;
+            }
+            crate::test_report::ReportAction::WaveWindow(path)=>{
+                self.show_waveform=true;self.active=MainTab::Waveform;
+                self.waveform.open_report_window(&path,self.lang);
+            }
+            crate::test_report::ReportAction::SourceLocation(path)=>{
+                self.data_analysis.open_source_location(&path,ctx);
+                self.show_data_analysis=true;
+                self.active=MainTab::DataAnalysis;
+            }
+            crate::test_report::ReportAction::ProjectChanged(id) => {
+                self.test_tool.set_project_id(id);
+            }
+            crate::test_report::ReportAction::Open {
+                path,
+                view,
+                overlay,
+            } => {
+                self.open_report_artifact(path, view, overlay);
+            }
         }
     }
 
@@ -826,6 +881,21 @@ impl WiParseApp {
                 ui.separator();
                 ui.add_space(8.0);
 
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(env!("WIPARSE_BUILD_ID"));
+                    ui.collapsing(if self.lang==Lang::Zh{"数据目录和插件版本"}else{"Data and plugin versions"},|ui|{ui.label(self.test_tool.data_root_path().display().to_string());ui.label(self.test_tool.plugin_versions());ui.label(crate::error_log::app_log_path().display().to_string());ui.label(crate::error_log::previous_summary());});
+                    if ui.button(if self.lang == Lang::Zh { "复制诊断摘要" } else { "Copy diagnostics" }).clicked() {
+                        let versions=self.test_tool.plugin_versions();
+                        let public=versions.split(", ").take(64).map(|v|{
+                            if v.len()<=96 && v.bytes().all(|b|b.is_ascii_alphanumeric()||b"@-._+".contains(&b)){v}else{"[redacted]"}
+                        }).collect::<Vec<_>>().join(", ");
+                        ui.ctx().copy_text(format!("{}\nPrevious launch: {}\nPlugins (discovered only): {}\nData and log paths: [local only]",
+                            crate::build_summary(),crate::error_log::previous_summary(),public));
+                    }
+                });
+                ui.small(if self.lang == Lang::Zh { "串口与波形目录按需逐级展开 · 保存窗口使用独立进程（Windows）" }
+                         else { "Serial and waveform folders load on demand · Isolated save dialog on Windows" });
+
                 // Simplified release notes for this build
                 Frame::NONE
                     .fill(t.surface_bg)
@@ -931,6 +1001,7 @@ impl WiParseApp {
                                                 .color(t.text_primary),
                                         );
                                     }
+                                    UpdatePhase::Installing => { ui.spinner(); }
                                     UpdatePhase::Error(msg) => {
                                     ui.colored_label(t.stop_bg, msg);
                                 }
@@ -968,7 +1039,14 @@ impl WiParseApp {
                                     )
                                     .clicked()
                             {
-                                let _ = self.updater.apply_ready_and_exit();
+                                if self.instruments.capture_in_progress() || self.test_tool.running_plugin_id().is_some() || self.serial.is_monitoring() {
+                                    self.startup_warning = Some("请先完成采集、保存并停止测试 / Finish capture, save and stop tests before installing".into());
+                                } else {
+                                    match self.updater.apply_ready_and_exit() {
+                                        Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                        Err(error) => self.startup_warning = Some(error),
+                                    }
+                                }
                             }
                         });
                     });
@@ -1001,44 +1079,8 @@ impl WiParseApp {
         use crate::serial_tool::TestInstrumentJob;
         let fallback = self.instruments.first_oscilloscope_id();
         match job {
-            TestInstrumentJob::Capture {
-                tag,
-                save,
-                device_id,
-            } => {
-                let id = device_id.or(fallback);
-                let Some(device_id) = id else {
-                    self.serial.notify_test_job(&crate::instrument_control::InstrumentJobResult {
-                        job_id: 0,
-                        ok: false,
-                        kind: "capture".into(),
-                        device_id: None,
-                        detail: serde_json::json!({ "error": "no connected oscilloscope", "tag": tag }),
-                    });
-                    return;
-                };
-                let mut params = serde_json::json!({
-                    "device_id": device_id,
-                    "wait": save,
-                });
-                if save {
-                    if let Some(dir) = self.serial.evidence_dir() {
-                        let path = dir.join("scope").join(format!("{tag}.png"));
-                        params["path"] = serde_json::json!(path.display().to_string());
-                    }
-                }
-                let reply = self.instruments.api_capture(&params);
-                if !reply.ok {
-                    let msg = reply.error.unwrap_or_else(|| "capture rejected".into());
-                    self.serial
-                        .notify_test_job(&crate::instrument_control::InstrumentJobResult {
-                        job_id: 0,
-                        ok: false,
-                        kind: "capture".into(),
-                        device_id: Some(device_id),
-                        detail: serde_json::json!({ "error": msg, "tag": tag }),
-                    });
-                }
+            TestInstrumentJob::Capture(request) => {
+                self.serial.dispatch_plan_capture(&mut self.instruments,request);
             }
             TestInstrumentJob::WaveformSource {
                 device_id,
@@ -1069,7 +1111,7 @@ impl WiParseApp {
                     params["filename"] = serde_json::json!(name);
                 }
                 let reply = self.instruments.api_waveform_source(&params);
-                if !reply.ok {
+                if reply.ok { self.serial.bind_plan_job(&reply,Some(device_id),"waveform_source"); } else {
                     let msg = reply
                         .error
                         .unwrap_or_else(|| "waveform_source rejected".into());
@@ -1100,7 +1142,7 @@ impl WiParseApp {
                     "device_id": device_id,
                     "command": command,
                 }));
-                if !reply.ok {
+                if reply.ok { self.serial.bind_plan_job(&reply,Some(device_id),"command"); } else {
                     let msg = reply.error.unwrap_or_else(|| "command rejected".into());
                     self.serial
                         .notify_test_job(&crate::instrument_control::InstrumentJobResult {
@@ -1118,6 +1160,7 @@ impl WiParseApp {
 
 impl eframe::App for WiParseApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_report_context();
         self.ai.install(ctx);
         self.test_tool.workspace_close_guard(ctx, self.lang);
         self.serial.attach_repaint_context(ctx);
@@ -1177,6 +1220,7 @@ impl eframe::App for WiParseApp {
             self.persist_ui_prefs();
             self.ensure_visible_tab();
         }
+        self.sync_report_context();
         // Live filters only need refresh when serial UI shows the live tab.
         self.serial.set_live_view_visible(serial_visible);
         self.serial
@@ -1202,19 +1246,6 @@ impl eframe::App for WiParseApp {
                     .ingest_live_lines(&lines, next, self.lang);
             }
         }
-        for tag in self.serial.take_scope_captures() {
-            let update=self.instruments.begin_source_update();
-            let id = self.instruments.first_oscilloscope_id();
-            let ok = if let Some(device_id) = id {
-                self.instruments
-                    .api_capture(&serde_json::json!({ "device_id": device_id }))
-                    .ok
-            } else {
-                false
-            };
-            self.serial.note_scope_capture(&tag, id, ok);
-            self.instruments.publish_ai_summary();drop(update);
-        }
         for job in self.serial.take_test_instrument_jobs() {
             self.dispatch_test_instrument_job(job);
         }
@@ -1226,7 +1257,7 @@ impl eframe::App for WiParseApp {
         self.instruments.pump_with_bus(ctx, Some(&self.api.events));
         self.instruments.publish_ai_summary();
         for result in self.instruments.take_job_results() {
-            self.serial.notify_test_job(&result);
+            self.serial.route_plan_result(&result, &self.instruments.receipt_source().0);
         }
 
         let pump_serial = self.serial.has_pending_rx() || self.serial.has_background_io();
@@ -1289,7 +1320,6 @@ impl eframe::App for WiParseApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    let compact_nav = ui.available_width() < 1160.0;
 
                     let tabs = [
                         (MainTab::Serial, self.show_serial, "tool.serial_tool.name"),
@@ -1300,8 +1330,18 @@ impl eframe::App for WiParseApp {
                         (MainTab::TestReport, self.show_test_report, "tool.test_report.name"),
                         (MainTab::Calculator, self.show_calculator, "tool.calculator.name"),
                     ];
+                    let label_font = FontId::proportional(ui_theme::FONT_TITLE);
+                    let tab_width = |key: &str| ui.painter().layout_no_wrap(tr(self.lang, key), label_font.clone(), t.text_primary).size().x + 30.0;
+                    let available = (ui.available_width() - 148.0).max(0.0);
+                    let mut used = 0.0;
+                    let enabled = tabs.iter().filter(|(_, on, _)| *on);
+                    let shown = if enabled.clone().map(|(_, _, key)| tab_width(key)).sum::<f32>() <= available {
+                        tabs.len()
+                    } else {
+                        enabled.take_while(|(_, _, key)| { used += tab_width(key); used <= available - 88.0 }).count()
+                    };
                     let mut visible = tabs.into_iter().filter(|(_, enabled, _)| *enabled).peekable();
-                    for (tab, _, key) in visible.by_ref().take(if compact_nav { 3 } else { tabs.len() }) {
+                    for (tab, _, key) in visible.by_ref().take(shown) {
                         main_tab(ui, &t, &mut self.active, tab, true, &tr(self.lang, key));
                     }
                     if visible.peek().is_some() {
@@ -1363,6 +1403,7 @@ impl eframe::App for WiParseApp {
                                 self.settings_focus_pending = self.settings_keyboard_mode;
                             }
                         }
+                        self.task_menu(ui);
                     });
                 });
             });
@@ -1374,11 +1415,12 @@ impl eframe::App for WiParseApp {
             self.paint_about_dialog(ctx, &t);
         }
 
-        let ai_active = self.active;
-        let ai_waveform = &self.waveform;
-        let ai_report = &self.test_report;
         if self.serial.ai_alert_ui(ctx,self.lang) {self.active=MainTab::Serial; self.show_serial=true;}
         if self.serial.take_ai_settings_request() { self.ai.open_settings(); }
+        let ai_active=self.active;
+        self.sync_ai_summary();
+        let ai_waveform=&self.waveform;
+        let ai_report=&self.test_report;
         let ai_serial = &self.serial;
         let ai_instruments = &self.instruments;
         let ai_data = &self.data_analysis;
@@ -1449,7 +1491,11 @@ impl eframe::App for WiParseApp {
                             ui_theme::StatusTone::Ok,
                         )
                     };
-                    ui_theme::status_line(ui, &t, tone, &status);
+                    if status.trim().is_empty() {
+                        ui_theme::status_line(ui, &t, ui_theme::StatusTone::Neutral, &tr(self.lang, "status.ready"));
+                    } else {
+                        ui_theme::status_line(ui, &t, tone, &status);
+                    }
                 });
             });
 
@@ -1484,7 +1530,7 @@ impl eframe::App for WiParseApp {
                     let data_root = self.test_tool.data_root_path();
                     let hub_project = self.test_tool.current_project_id();
                     let hub_epoch = self.test_tool.artifact_epoch();
-                    match self.test_report.ui(
+                    let report_action=self.test_report.ui(
                         ui,
                         self.lang,
                         &t,
@@ -1494,36 +1540,8 @@ impl eframe::App for WiParseApp {
                         &hub_project,
                         hub_epoch,
                         Some(&mut self.waveform),
-                    ) {
-                        crate::test_report::ReportAction::None => {}
-                        crate::test_report::ReportAction::ToggleAi => {
-                            self.report_ai.open = !self.report_ai.open;
-                            if !self.report_ai.open {self.report_ai.session.close_review();}
-                        },
-                        crate::test_report::ReportAction::GoHub => {
-                            self.show_test_tool = true;
-                            self.active = MainTab::TestTool;
-                        }
-                        crate::test_report::ReportAction::WaveWindow(path)=>{
-                            self.show_waveform=true;self.active=MainTab::Waveform;
-                            self.waveform.open_report_window(&path,self.lang);
-                        }
-                        crate::test_report::ReportAction::SourceLocation(path)=>{
-                            self.data_analysis.open_source_location(&path,ctx);
-                            self.show_data_analysis=true;
-                            self.active=MainTab::DataAnalysis;
-                        }
-                        crate::test_report::ReportAction::ProjectChanged(id) => {
-                            self.test_tool.set_project_id(id);
-                        }
-                        crate::test_report::ReportAction::Open {
-                            path,
-                            view,
-                            overlay,
-                        } => {
-                            self.open_report_artifact(path, view, overlay);
-                        }
-                    }
+                    );
+                    self.dispatch_report(ctx,report_action);
                 }
                 MainTab::TestTool if self.show_test_tool => {
                     self.test_tool
@@ -1538,11 +1556,13 @@ impl eframe::App for WiParseApp {
                 }
             });
         if publication_needed_after_ui {self.instruments.publish_ai_summary();self.test_tool.publish_ai_summary();}
-        if let Some(path) = self.test_tool.take_workspace_result() {
-            let root = self.test_tool.data_root_path();
-            if let Ok((path, view)) = self.test_report.prepare_open(&root, &path, None) {
-                self.open_report_artifact(path, view, false);
-            }
+        self.sync_report_context();
+        if let Some(link)=self.test_tool.take_report_request(){
+            self.show_test_report=true;
+            self.active=MainTab::TestReport;
+            let action=self.test_report.follow(link,&self.test_tool.data_root_path(),&self.test_tool.current_project_id(),self.lang);
+            self.dispatch_report(ctx,action);
+            ctx.request_repaint();
         }
         if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("hub.open_ai_settings"))).unwrap_or(false) {
             self.ai.open_settings();
@@ -1762,6 +1782,11 @@ fn main_tab(
         *active = tab;
     }
 }
+
+#[cfg(all(test,windows))]
+mod wave_capture;
+#[cfg(all(test,windows))]
+mod tree_capture;
 
 #[cfg(test)]
 mod tests {

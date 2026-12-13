@@ -197,7 +197,7 @@ pub(super) fn action_enabled(
             } else {
                 t.text_primary
             }))
-            .fill(if primary { t.accent } else { t.button_bg })
+            .fill(if primary { t.accent_fill } else { t.button_bg })
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(theme::RADIUS_CTRL))
             .wrap(),

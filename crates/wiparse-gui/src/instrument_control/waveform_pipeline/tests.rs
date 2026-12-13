@@ -191,7 +191,7 @@ fn waveform_source_pipeline_shares_all_channels_and_publishes_cached_metrics() {
     panel.handle_event(&egui::Context::default(), csv_event);
     let converted = panel.pending_waveform_save.take().unwrap();
     for extension in ["isf", "wfm"] {
-        let selected = dir.join(format!("converted.{extension}"));
+        let selected = dir.join(format!("converted-{extension}.{extension}"));
         let actual = save_pending_waveform_source(&selected, &converted).unwrap();
         assert_eq!(actual[0].extension().unwrap(), "isf");
         assert_eq!(
@@ -283,7 +283,7 @@ fn waveform_source_save_completion_and_errors_release_admission_gate() {
     panel.handle_event(
         &egui::Context::default(),
         Event::Error {
-            id: Some(1),
+            op:Op::Other,id: Some(1),
             job_id: Some(11),
             message: "USB detached".into(),
         },
@@ -301,6 +301,54 @@ fn waveform_source_disconnected_result_does_not_resurrect_preview() {
     assert!(panel.pending_waveform_save.is_none());
     assert_eq!(panel.waveform_source_job, None);
     assert!(!panel.take_job_results()[0].ok);
+}
+
+#[test]
+fn manual_write_failure_retains_native_capture_for_retry() {
+    let mut panel = panel();
+    panel.handle_event(&egui::Context::default(), source_event(4, 4096));
+    let pending = panel.pending_waveform_save.take().unwrap();
+    let original = pending.bytes.clone();
+    let temp = tempfile::tempdir().unwrap();
+    let (tx, rx) = unbounded();
+    save_source(pending, SaveSelection::Manual(Some((temp.path().join("missing/test.isf"), false))), &tx);
+    panel.handle_event(&egui::Context::default(), rx.recv().unwrap());
+    assert_eq!(panel.waveform_source_job, Some(9));
+    let pending = panel.save_recovery.take().unwrap().pending;
+    let path = temp.path().join("恢复.isf");
+    save_source(pending, SaveSelection::Manual(Some((path.clone(), false))), &tx);
+    panel.handle_event(&egui::Context::default(), rx.recv().unwrap());
+    assert!(panel.waveform_source_job.is_none());
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn failed_conversion_preserves_existing_file() {
+    let mut panel = panel();
+    panel.handle_event(&egui::Context::default(), source_event(2, 32));
+    let mut pending = panel.pending_waveform_save.take().unwrap();
+    pending.effective_ext = "csv".into();
+    Arc::make_mut(&mut pending.traces)[1].y = Vec::new().into();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.isf");
+    std::fs::write(&path, b"original").unwrap();
+    assert!(save_pending_waveform_source(&path, &pending).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+#[ignore = "full-size capture; run explicitly"]
+fn four_channel_ten_million_point_native_save() {
+    let mut panel = panel();
+    panel.handle_event(&egui::Context::default(), source_event(4, 10_000_000));
+    let pending = panel.pending_waveform_save.take().unwrap();
+    assert_eq!(pending.traces.len(), 4);
+    assert!(pending.traces.iter().all(|tr| tr.y.len() == 10_000_000));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("完整波形.isf");
+    save_pending_waveform_source(&path, &pending).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), pending.bytes);
 }
 
 #[test]

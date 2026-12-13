@@ -14,11 +14,11 @@ pub type ViObject = u32;
 pub type ViUInt32 = u32;
 pub type ViFindList = u32;
 pub type ViAttr = u32;
-pub type ViAttrState = u64;
+pub type ViAttrState = usize;
 
 pub const VI_SUCCESS: ViStatus = 0;
 pub const VI_NULL: u32 = 0;
-pub const VI_ATTR_TMO_VALUE: ViAttr = 0x3FFF_0015;
+pub const VI_ATTR_TMO_VALUE: ViAttr = 0x3FFF_001A;
 const VI_NO_LOCK: u32 = 0;
 const VI_TMO_IMMEDIATE: u32 = 0;
 const VI_ERROR_RSRC_NFOUND: ViStatus = -1073807343;
@@ -132,7 +132,7 @@ type FnClose = unsafe extern "system" fn(ViObject) -> ViStatus;
 type FnWrite = unsafe extern "system" fn(ViSession, *const u8, ViUInt32, *mut ViUInt32) -> ViStatus;
 type FnRead = unsafe extern "system" fn(ViSession, *mut u8, ViUInt32, *mut ViUInt32) -> ViStatus;
 type FnSetAttribute = unsafe extern "system" fn(ViObject, ViAttr, ViAttrState) -> ViStatus;
-type FnGetAttribute = unsafe extern "system" fn(ViObject, ViAttr, *mut ViAttrState) -> ViStatus;
+type FnGetAttribute = unsafe extern "system" fn(ViObject, ViAttr, *mut c_void) -> ViStatus;
 type FnClear = unsafe extern "system" fn(ViSession) -> ViStatus;
 type FnStatusDesc = unsafe extern "system" fn(ViObject, ViStatus, *mut c_char) -> ViStatus;
 
@@ -232,7 +232,6 @@ impl VisaApi {
                 .map(|s| *s);
             let clear = lib.get::<FnClear>(b"viClear\0").ok().map(|s| *s);
             let status_desc = lib.get::<FnStatusDesc>(b"viStatusDesc\0").ok().map(|s| *s);
-            let _ = ptr::null::<c_void>();
             Ok(Self {
                 _lib: lib,
                 source,
@@ -407,7 +406,7 @@ impl Instrument {
             (self.api.set_attribute)(
                 self.session,
                 VI_ATTR_TMO_VALUE,
-                ViAttrState::from(timeout_ms),
+                timeout_ms as ViAttrState,
             )
         };
         if st == VI_ERROR_NSUP_ATTR || st == VI_ERROR_NSUP_ATTR_STATE {
@@ -422,12 +421,13 @@ impl Instrument {
 
     pub fn timeout_ms(&self) -> Option<u32> {
         let get = self.api.get_attribute?;
-        let mut state: ViAttrState = 0;
-        let st = unsafe { get(self.session, VI_ATTR_TMO_VALUE, &mut state) };
+        // VI_ATTR_TMO_VALUE returns ViUInt32, including on Win64.
+        let mut state: ViUInt32 = 0;
+        let st = unsafe { get(self.session, VI_ATTR_TMO_VALUE, ptr::from_mut(&mut state).cast()) };
         if st < 0 {
             return None;
         }
-        Some(state as u32)
+        Some(state)
     }
 
     /// Device clear — flushes I/O buffers after aborted CURVe/HARDCopy transfers.

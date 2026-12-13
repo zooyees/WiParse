@@ -1,7 +1,13 @@
 //! Testing Hub — discover Node.js plugins and run them via WiParse CLI / HTTP.
 
 mod workspace;
+mod discovery;
 mod line_trigger_editor;
+mod form_session;
+mod report_link;
+pub(crate) use report_link::ReportLink;
+#[cfg(all(test, windows))]
+mod hub_capture;
 use workspace::Workspace;
 
 use crate::market_jobs::{
@@ -36,7 +42,7 @@ const PARAM_GAP_X: f32 = 8.0;
 const PLUGIN_ROW_H: f32 = 44.0;
 const HUD_H: f32 = 26.0;
 /// Config / Output horizontal split inside the runner card.
-const RUNNER_SPLIT_GAP: f32 = 4.0;
+const RUNNER_SPLIT_GAP: f32 = 14.0;
 const CONFIG_FRAC: f32 = 0.42;
 const CONFIG_MIN_W: f32 = 320.0;
 const OUTPUT_MIN_W: f32 = 240.0;
@@ -129,10 +135,16 @@ struct PluginInfo {
     source: String,
     params: Vec<PluginParam>,
     outputs: Vec<wiparse_core::project::OutputSpec>,
+    capabilities: Vec<String>,
+    manifest_sha256: String,
     configure: bool,
 }
 
 impl PluginInfo {
+    fn supports(&self, lifecycle: &str) -> bool {
+        self.capabilities.iter().any(|cap| cap == lifecycle)
+    }
+
     fn report_name_or_fallback(&self) -> &str {
         let name = self.report_name.trim();
         if !name.is_empty() {
@@ -160,16 +172,102 @@ struct LogLine {
     text: String,
 }
 
+const PLUGIN_LINE_BYTES: usize = 64 * 1024;
+
+fn read_plugin_output(reader: impl std::io::Read, kind: LogKind, tx: mpsc::SyncSender<LogLine>) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut omitted = 0usize;
+    loop {
+        let bytes = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = tx.send(LogLine { kind: LogKind::System, text: format!("Plugin output read error: {e}\n") });
+                return;
+            }
+        };
+        let eof = bytes.is_empty();
+        let newline = bytes.iter().position(|&b| b == b'\n');
+        let count = newline.unwrap_or(bytes.len());
+        let keep = count.min(PLUGIN_LINE_BYTES - line.len());
+        line.extend_from_slice(&bytes[..keep]);
+        omitted = omitted.saturating_add(count - keep);
+        reader.consume(count + usize::from(newline.is_some()));
+        if newline.is_some() || (eof && !line.is_empty()) {
+            let mut text = String::from_utf8_lossy(&line).into_owned();
+            if omitted > 0 { text.push_str(&format!(" [truncated {omitted} bytes]")); }
+            text.push('\n');
+            if tx.send(LogLine { kind: kind.clone(), text }).is_err() { return; }
+            line.clear();
+            omitted = 0;
+        }
+        if eof { return; }
+    }
+}
+
+// Windows closes the process tree even if a descendant inherited the output pipe.
+#[cfg(windows)]
+pub(crate) struct PluginTree(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl PluginTree {
+    pub(crate) fn attach(child: &Child) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
+        unsafe {
+            let job = Self(CreateJobObjectW(None, None)?);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job.0, JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&limits) as u32)?;
+            AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))?;
+            Ok(job)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PluginTree {
+    fn drop(&mut self) { unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); } }
+}
+
+struct PluginStatusRead {
+    modified: Option<std::time::SystemTime>,
+    content: Result<Option<String>, String>,
+}
+
+fn read_plugin_status(path: &Path, previous: Option<std::time::SystemTime>) -> PluginStatusRead {
+    use std::io::Read;
+    let modified = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let content = (|| {
+        if modified.is_none() || modified == previous { return Ok(None); }
+        let mut text = String::new();
+        fs::File::open(path)?.take(1024 * 1024 + 1).read_to_string(&mut text)?;
+        if text.len() > 1024 * 1024 {
+            return Err(std::io::Error::other("Plugin status exceeds 1 MiB"));
+        }
+        Ok(Some(text))
+    })().map_err(|e: std::io::Error| e.to_string());
+    PluginStatusRead { modified, content }
+}
+
 struct RunningJob {
     agent_run_id: String,
+    #[cfg(windows)]
+    _tree: PluginTree,
+    exited_at: Option<Instant>,
     child: Child,
     rx: Receiver<LogLine>,
-        plugin_id: String,
+    plugin_id: String,
+    manifest_path: PathBuf,
+    manifest_sha256: String,
     test_id: String,
     stop_file: Option<PathBuf>,
     status_file: Option<PathBuf>,
     last_status_read: Instant,
     last_status_mtime: Option<std::time::SystemTime>,
+    status_read: Option<Receiver<PluginStatusRead>>,
     /// After Stop: force-kill child once this instant is reached (graceful window).
     kill_after: Option<Instant>,
     wait_error_reported: bool,
@@ -196,6 +294,7 @@ enum PathPickTarget {
 }
 
 pub struct TestToolPanel {
+    host_path_check: Option<((String, String, String), Vec<&'static str>)>,
     plugins_dir: String,
     cli_path: String,
     node_path: String,
@@ -211,15 +310,23 @@ pub struct TestToolPanel {
     catalog_selected_version: Option<String>,
     catalog_status: String,
     catalog_busy: bool,
+    market_mutating: bool,
     catalog_autoload: bool,
     market_job: Option<MarketJob>,
     plugins: Vec<PluginInfo>,
+    discovery_issues: Vec<String>,
     selected: Option<String>,
     type_filter: String,
+    market_filter: String,
     status: String,
     loop_hint: String,
     loop_hud: LoopHud,
     log: String,
+    output_owner: String,
+    last_result: Option<ReportLink>,
+    report_request: Option<ReportLink>,
+    market_log: String,
+    forms: form_session::Forms,
     pending_pick: Option<PathPickTarget>,
     job: Option<RunningJob>,
     agent_exit_code: Option<i32>,
@@ -289,6 +396,7 @@ impl TestToolPanel {
             cfg.apps.test_tool.marketplace.channel.clone()
         };
         let mut panel = Self {
+            host_path_check: None,
             plugins_dir,
             cli_path,
             node_path,
@@ -303,15 +411,23 @@ impl TestToolPanel {
             catalog_selected_version: None,
             catalog_status: String::new(),
             catalog_busy: false,
+            market_mutating: false,
             catalog_autoload: false,
             market_job: None,
             plugins: Vec::new(),
+            discovery_issues: Vec::new(),
             selected: None,
             type_filter: String::new(),
+            market_filter: String::new(),
             status: String::new(),
             loop_hint: String::new(),
             loop_hud: LoopHud::default(),
             log: String::new(),
+            output_owner: String::new(),
+            last_result: None,
+            report_request: None,
+            market_log: String::new(),
+            forms: Default::default(),
             pending_pick: None,
             job: None,
             agent_exit_code: None,
@@ -366,10 +482,12 @@ impl TestToolPanel {
     fn set_project_id_inner(&mut self, id: String) {
         let id = wiparse_core::project::sanitize_id(&id, "default");
         if self.project_id != id {
+            if self.job.is_some() { self.status = "TEST.BUSY".into(); return; }
             self.ai_summary_dirty=true;
             if self.workspace.dirty() { self.workspace_switch("__project",id);self.status="CONFIG.UNSAVED_CHANGES".into();return; }
             wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(
                 &self.project_source_lease.clone(), &self.monitor_source_lease.clone(), || self.project_id = id);
+            self.restore_after_refresh();
             self.persist_config();
         }
     }
@@ -455,6 +573,9 @@ impl TestToolPanel {
         wiparse_core::project::sanitize_test_id(self.hub_report_name(plugin), &plugin.id)
     }
 
+    pub(crate) fn plugin_versions(&self)->String{
+        self.plugins.iter().map(|p|format!("{}@{}",p.id,p.version)).collect::<Vec<_>>().join(", ")
+    }
     pub fn plugin_metas(&self) -> Vec<wiparse_core::project::PluginMeta> {
         self.plugins
             .iter()
@@ -531,6 +652,7 @@ impl TestToolPanel {
             "project": self.effective_project_id(),
             "marketplace_install_dir": self.marketplace_install_dir,
             "plugin_count": self.plugins.len(),
+            "discovery_issue_count": self.discovery_issues.len(),
             "selected": self.selected,
             "running": self.job.is_some(),
             "status": self.status,
@@ -544,6 +666,8 @@ impl TestToolPanel {
                 "report_name_zh": p.report_name_zh,
                 "type": p.type_name,
                 "version": p.version,
+                "source": p.source,
+                "capabilities": p.capabilities,
             })).collect::<Vec<_>>(),
         })
     }
@@ -575,6 +699,12 @@ impl TestToolPanel {
     }
 
     pub fn api_set_plugins_dir(&mut self, params: &serde_json::Value) -> crate::backend::InvokeReply {
+        if self.job.is_some() || self.workspace.rx.is_some() || self.market_mutating {
+            return crate::backend::invoke_err("ui.test_tool.browser", "TEST.BUSY");
+        }
+        if self.workspace.dirty() {
+            return crate::backend::invoke_err("ui.test_tool.browser", "CONFIG.UNSAVED_CHANGES");
+        }
         let update=self.begin_source_update();
         let result=self.api_set_plugins_dir_inner(params);
         self.publish_ai_summary();drop(update);result
@@ -598,10 +728,22 @@ impl TestToolPanel {
     }
 
     pub fn api_run(&mut self, params: &serde_json::Value) -> crate::backend::InvokeReply {
-        let _update=self.begin_source_update();self.ai_summary_dirty=true;let result=self.api_run_inner(params);self.publish_ai_summary();result
+        // Reject invalid commands before touching the UI, source leases or matrix binding.
+        let (id, lifecycle) = match self.api_run_target(params) {
+            Ok(target) => target,
+            Err(message) => return crate::backend::invoke_err("ui.test_tool.run", &message),
+        };
+        let _update = self.begin_source_update();
+        self.ai_summary_dirty = true;
+        let result = self.api_run_inner(params, id, lifecycle);
+        self.publish_ai_summary();
+        result
     }
-    fn api_run_inner(&mut self, params: &serde_json::Value) -> crate::backend::InvokeReply {
-        use crate::backend::{invoke_err as err, invoke_ok as ok};
+    fn api_run_target<'a>(&self, params: &'a serde_json::Value) -> Result<(&'a str, &'static str), String> {
+        let lifecycle = discovery::requested_lifecycle(params)?;
+        if self.job.is_some() || self.market_mutating {
+            return Err("TEST.BUSY".into());
+        }
         let id = params
             .get("id")
             .or_else(|| params.get("plugin"))
@@ -609,13 +751,28 @@ impl TestToolPanel {
             .unwrap_or("")
             .trim();
         if id.is_empty() {
-            return err("ui.test_tool.run", "missing plugin id");
+            return Err("missing plugin id".into());
         }
-        if self.workspace.dirty(){return err("ui.test_tool.run","CONFIG.UNSAVED_CHANGES");}
+        let plugin = self.plugins.iter().find(|p| p.id == id)
+            .ok_or_else(|| format!("PLUGIN.NOT_FOUND: {id}"))?;
+        if !plugin.supports(lifecycle) {
+            return Err(format!("PLUGIN.UNSUPPORTED_LIFECYCLE: {id} / {lifecycle}"));
+        }
+        if self.workspace.rx.is_some() || (plugin.configure && self.workspace_external_update_pending()) {
+            return Err("CONFIG.WORKSPACE_UPDATE_IN_PROGRESS".into());
+        }
+        if self.workspace.dirty() {
+            return Err("CONFIG.UNSAVED_CHANGES".into());
+        }
+        Ok((id, lifecycle))
+    }
+    fn api_run_inner(&mut self, params: &serde_json::Value, id: &str, lifecycle: &str) -> crate::backend::InvokeReply {
+        use crate::backend::{invoke_err as err, invoke_ok as ok};
         self.select_plugin(id.to_owned());
         if self.selected.as_deref()!=Some(id) { return err("ui.test_tool.run","CONFIG.UNSAVED_CHANGES"); }
         if let Some(binding)=params.get("test_matrix") { self.workspace.api_binding=Some(binding.clone()); }
         // API run needs station values immediately (no UI frame to defer into).
+        self.pending_station_merge = false;
         self.merge_station_into_params();
         if let Some(obj) = params.get("params").and_then(|v| v.as_object()) {
             for (k, v) in obj {
@@ -638,15 +795,7 @@ impl TestToolPanel {
         if let Some(extra) = params.get("args").and_then(|v| v.as_str()) {
             self.extra_args = extra.to_owned();
         }
-        self.preflight_only = if let Some(life) = params.get("lifecycle").and_then(|v| v.as_str()) {
-            life.eq_ignore_ascii_case("preflight")
-        } else if let Some(pf) = params.get("preflight").and_then(|v| v.as_bool()) {
-            pf
-        } else if let Some(pf) = params.get("preflight_only").and_then(|v| v.as_bool()) {
-            pf
-        } else {
-            false
-        };
+        self.preflight_only = lifecycle == "preflight";
         match self.start_selected(Lang::En) {
             Ok(()) => ok("ui.test_tool.run", self.api_snapshot()),
             Err(e) => err("ui.test_tool.run", &e),
@@ -713,7 +862,8 @@ impl TestToolPanel {
             self.run_path_pick(target);
         }
 
-        if !self.catalog_autoload
+        if self.marketplace_enabled
+            && !self.catalog_autoload
             && !self.catalog_busy
             && !self.marketplace_base_url.trim().is_empty()
         {
@@ -736,6 +886,10 @@ impl TestToolPanel {
             egui::vec2(view_w, full.height()),
         );
 
+        // A job started outside this view must still expose its Stop control.
+        if self.job.is_some() {
+            self.hub_mode = HubMode::Plugins;
+        }
         match self.hub_mode {
             HubMode::Plugins => {
                 panel_in_rect(ui, side_rect, |ui| self.browser_panel(ui, lang, tokens));
@@ -755,130 +909,68 @@ impl TestToolPanel {
         tokens: &Tokens,
         width: f32,
     ) {
-        let plugins_sel = self.hub_mode == HubMode::Plugins;
-        let left = tr(lang, "test_tool.plugins");
-        let right = tr(lang, "test_tool.market");
-        let changed = ui_theme::segmented_two(
-            ui,
-            tokens,
-            &left,
-            &right,
-            plugins_sel,
-            egui::vec2(width, ui_theme::CTRL_H),
-        );
+        let local = self.hub_mode == HubMode::Plugins;
+        let changed = ui.add_enabled_ui(self.job.is_none(), |ui| {
+            ui_theme::segmented_two(
+                ui, tokens, &tr(lang, "test_tool.plugins"), &tr(lang, "test_tool.market"),
+                local, egui::vec2(width, ui_theme::CTRL_H),
+            )
+        }).inner;
         if let Some(want_plugins) = changed {
-            if want_plugins {
-                self.hub_mode = HubMode::Plugins;
-            } else {
-                self.hub_mode = HubMode::Market;
-                if self.catalog.is_empty() && !self.catalog_busy {
-                    self.refresh_catalog(lang);
-                }
+            self.hub_mode = if want_plugins { HubMode::Plugins } else { HubMode::Market };
+            if !want_plugins && self.marketplace_enabled && self.catalog.is_empty() && !self.catalog_busy {
+                self.refresh_catalog(lang);
             }
         }
     }
 
     fn paint_project_combo(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens, width: f32) {
-        let was_enabled = ui.is_enabled();
-        if self.job.is_some() {
-            ui.set_enabled(false);
-        }
-        let root = self.data_root_path();
-        let mut projects = wiparse_core::project::list_projects(&root);
-        let current = self.effective_project_id();
-        if !projects.iter().any(|p| p.id == current) {
-            projects.insert(0, wiparse_core::project::ProjectDoc::new(&current, None));
-        }
-        let current_label = projects
-            .iter()
-            .find(|p| p.id == current)
-            .map(|p| {
-                if p.name != p.id {
-                    format!("{}  ({})", p.name, p.id)
-                } else {
-                    p.name.clone()
-                }
-            })
-            .unwrap_or_else(|| current.clone());
-        let cap = tr(lang, "test_tool.project");
-        let cap_w = ui.fonts(|f| {
-            f.layout_no_wrap(
-                cap.clone(),
-                FontId::proportional(ui_theme::FONT_CAPTION),
-                tokens.text_muted,
-            )
-            .size()
-            .x
-        }) + 8.0;
-        let row_h = ui_theme::CTRL_H;
-        let (row, _) = ui.allocate_exact_size(egui::vec2(width.max(1.0), row_h), egui::Sense::hover());
-        ui.painter_at(row).text(
-            egui::pos2(row.min.x, row.center().y),
-            Align2::LEFT_CENTER,
-            &cap,
-            FontId::proportional(ui_theme::FONT_CAPTION),
-            tokens.text_muted,
-        );
-        let field = egui::Rect::from_min_max(
-            egui::pos2(row.min.x + cap_w, row.min.y),
-            row.max,
-        );
-        let mut picked = current.clone();
-        place_in_rect(
-            ui,
-            field,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().interact_size.y = row_h;
-                egui::ComboBox::from_id_salt("hub_project")
-                    .width(field.width())
-                    .height(280.0)
-                    .selected_text(&current_label)
-                    .show_ui(ui, |ui| {
-                        for p in &projects {
-                            let label = if p.name != p.id {
-                                format!("{}  ({})", p.name, p.id)
-                            } else {
-                                p.name.clone()
-                            };
-                            ui.selectable_value(&mut picked, p.id.clone(), label);
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr(lang, "test_tool.project")).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button(format!("+ {}", tr(lang, "report.project_new")), |ui| {
+                        ui.set_width(204.0);
+                        ui.label(tr(lang, "report.project_new_hint"));
+                        let (edit, create) = hub_edit_with_btn(
+                            ui, tokens, &mut self.new_project_id,
+                            if lang == Lang::Zh { "项目 ID" } else { "Project ID" },
+                            &tr(lang, "report.project_new"), ui.available_width(),
+                        );
+                        if create || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                            self.create_hub_project(lang);
+                            if self.new_project_id.is_empty() {
+                                ui.close_menu();
+                            }
                         }
                     });
-            },
-        );
-        if picked != current && self.job.is_none() {
-            self.set_project_id(picked);
-        }
-
-        ui.add_space(4.0);
-        let new_lbl = tr(lang, "report.project_new");
-        let btn_w = text_btn_w(ui, &new_lbl).min(72.0);
-        let gap = 6.0;
-        let row_w = width.max(1.0);
-        let (row, _) =
-            ui.allocate_exact_size(egui::vec2(row_w, ui_theme::CTRL_H), egui::Sense::hover());
-        let btn_rect = egui::Rect::from_min_size(
-            egui::pos2(row.max.x - btn_w, row.min.y),
-            egui::vec2(btn_w, ui_theme::CTRL_H),
-        );
-        let edit_rect = egui::Rect::from_min_max(
-            row.min,
-            egui::pos2((btn_rect.min.x - gap).max(row.min.x + 40.0), row.max.y),
-        );
-        let hint = tr(lang, "report.project_new_hint");
-        hub_text_edit(ui, edit_rect, &mut self.new_project_id, &hint);
-        let clicked = place_in_rect(
-            ui,
-            btn_rect,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui_theme::secondary_btn_sized(ui, tokens, new_lbl, btn_rect.size()).clicked()
-            },
-        );
-        if clicked && self.job.is_none() {
-            self.create_hub_project(lang);
-        }
-        ui.set_enabled(was_enabled);
+                });
+            });
+            let current = self.effective_project_id();
+            let projects = self.project_choices();
+            let label = |p: &wiparse_core::project::ProjectDoc| {
+                if p.name == p.id { p.name.clone() } else { format!("{}  ({})", p.name, p.id) }
+            };
+            let current_label = projects.iter().find(|p| p.id == current)
+                .map(label).unwrap_or_else(|| current.clone());
+            let mut picked = current.clone();
+            ui.spacing_mut().interact_size.y = ui_theme::CTRL_H;
+            egui::ComboBox::from_id_salt("hub_project")
+                .width(width)
+                .height(280.0)
+                .truncate()
+                .selected_text(&current_label)
+                .show_ui(ui, |ui| {
+                    for p in projects {
+                        let title = label(p);
+                        ui.selectable_value(&mut picked, p.id.clone(), &title).on_hover_text(title);
+                    }
+                })
+                .response.on_hover_text(current_label);
+            if picked != current {
+                self.set_project_id(picked);
+            }
+        });
     }
 
     fn create_hub_project(&mut self, lang: Lang) {
@@ -895,288 +987,270 @@ impl TestToolPanel {
         self.status = format!("{} · {}", tr(lang, "report.project_new"), self.project_id);
     }
 
-    fn browser_panel(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
-        let card_w = ui.available_width();
-        let inner_w = (card_w - f32::from(CARD_MARGIN_X) * 2.0).max(80.0);
-        Frame::NONE
-            .fill(tokens.surface_bg)
-            .stroke(Stroke::new(1.0_f32, tokens.divider))
-            .corner_radius(CornerRadius::same(ui_theme::RADIUS_CARD))
-            .inner_margin(Margin::symmetric(CARD_MARGIN_X, 6))
-            .show(ui, |ui| {
-                ui.set_max_width(inner_w);
-                ui.set_min_height(ui.available_height());
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 6.0);
-                let ctrl_w = ui.available_width();
+    fn paint_search(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens, can_refresh: bool) -> bool {
+        let width = ui.available_width();
+        let refresh = tr(lang, "btn.refresh_browser");
+        let button_w = text_btn_w(ui, &refresh);
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let w = (width - button_w - 6.0).max(30.0);
+            ui.add_sized([w, ui_theme::CTRL_H], ui_theme::singleline_sized(&mut self.type_filter, w)
+                .hint_text(tr(lang, "test_tool.search")));
+            clicked = ui_theme::ghost_btn_sized_enabled(ui, tokens, refresh,
+                egui::vec2(button_w, ui_theme::CTRL_H), can_refresh).clicked();
+        });
+        if !self.type_filter.is_empty() {
+            if ui.link(if lang == Lang::Zh { "清除搜索" } else { "Clear search" }).clicked() {
+                self.type_filter.clear();
+            }
+        }
+        clicked
+    }
 
-                self.paint_hub_mode_tabs(ui, lang, tokens, ctrl_w);
-                self.paint_project_combo(ui, lang, tokens, ctrl_w);
-
-                let running = self.job.is_some();
-                let refresh_lbl = tr(lang, "btn.refresh_browser");
-                let search_hint = tr(lang, "test_tool.search");
-                let (_, refresh) = hub_edit_with_btn(
-                    ui,
-                    tokens,
-                    &mut self.type_filter,
-                    search_hint,
-                    &refresh_lbl,
-                    ctrl_w,
-                );
-                if refresh && !running {
-                    self.refresh_plugins();
+    fn paint_runtime(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens, refresh: bool) {
+        let zh = lang == Lang::Zh;
+        let inputs = (self.node_path.clone(), self.cli_path.clone(), self.data_root.clone());
+        if refresh || self.host_path_check.as_ref().is_none_or(|(last, _)| last != &inputs) {
+            let issues = host_path_issues(&inputs.0, &inputs.1, &inputs.2);
+            self.host_path_check = Some((inputs, issues));
+        }
+        let issues = self.host_path_check.as_ref().map(|(_, entries)| {
+            entries.iter().map(|key| tr(lang, key)).collect::<Vec<_>>().join(", ")
+        }).unwrap_or_default();
+        let title = match (zh, issues.is_empty()) {
+            (true, true) => "目录与运行环境", (false, true) => "Folders and runtime",
+            (true, false) => "运行环境 · 检查路径", (false, false) => "Runtime · check paths",
+        };
+        let color = if issues.is_empty() { tokens.text_muted } else { tokens.warning };
+        if ui.ctx().data_mut(|d|d.remove_temp::<bool>(egui::Id::new("hub.open_runtime"))).unwrap_or(false) {
+            let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("hub_runtime"),true);
+            state.set_open(true);
+            state.store(ui.ctx());
+            ui.scroll_to_cursor(Some(egui::Align::Min));
+        }
+        egui::CollapsingHeader::new(RichText::new(title).size(ui_theme::FONT_CAPTION).color(color))
+            .id_salt("hub_runtime").show(ui, |ui| {
+                if !issues.is_empty() {
+                    let hint = if zh { "未找到" } else { "Not found" };
+                    ui.colored_label(tokens.warning, format!("{hint} · {issues}"));
                 }
-
-                let path_bad = host_paths_unhealthy(&self.node_path, &self.cli_path, &self.data_root);
-                let folder_color = if path_bad {
-                    tokens.warning
-                } else {
-                    tokens.text_muted
-                };
-                let mut folder = egui::CollapsingHeader::new(
-                    RichText::new(tr(lang, "test_tool.folder"))
-                        .size(ui_theme::FONT_CAPTION)
-                        .color(folder_color),
-                )
-                .default_open(false);
-                if path_bad {
-                    folder = folder.open(Some(true));
-                }
-                folder.show(ui, |ui| {
-                    ui.add_enabled_ui(!running, |ui| {
-                    let browse_lbl = tr(lang, "test_tool.browse");
-                    let hint = tr(lang, "test_tool.plugins_hint");
+                ui.add_enabled_ui(self.job.is_none() && !self.catalog_busy && !self.workspace.dirty() && self.workspace.rx.is_none(), |ui| {
+                    ui.label(RichText::new(tr(lang, "test_tool.plugins_dir")).small().color(tokens.text_muted));
                     let (path_edit, browse) = hub_edit_with_btn(
-                        ui,
-                        tokens,
-                        &mut self.plugins_dir,
-                        hint,
-                        &browse_lbl,
-                        ui.available_width().min(ctrl_w),
+                        ui, tokens, &mut self.plugins_dir, tr(lang, "test_tool.plugins_hint"),
+                        &tr(lang, "test_tool.browse"), ui.available_width(),
                     );
                     if browse {
                         self.pending_pick = Some(PathPickTarget::PluginsDir);
                         ui.ctx().request_repaint();
                     }
-                    if path_edit.lost_focus() {
+                    let root_changed = paint_host_path_field(ui, lang, tokens, "test_tool.data_root", &mut self.data_root, ".");
+                    let mut persist = root_changed || path_edit.lost_focus();
+                    persist |= paint_host_path_field(ui, lang, tokens, "test_tool.node_path", &mut self.node_path, "node");
+                    persist |= paint_host_path_field(ui, lang, tokens, "test_tool.cli_path", &mut self.cli_path, "wiparse");
+                    persist |= paint_host_path_field(ui, lang, tokens, "test_tool.extra_args", &mut self.extra_args, "--flag value");
+                    if root_changed || path_edit.lost_focus() {
                         self.refresh_plugins();
-                        self.persist_config();
                     }
-                    ui.add_space(6.0);
-                    let mut persist_host = false;
-                    persist_host |= paint_host_path_field(
-                        ui,
-                        lang,
-                        tokens,
-                        "test_tool.data_root",
-                        &mut self.data_root,
-                        ".",
-                    );
-                    persist_host |= paint_host_path_field(
-                        ui,
-                        lang,
-                        tokens,
-                        "test_tool.node_path",
-                        &mut self.node_path,
-                        "node",
-                    );
-                    persist_host |= paint_host_path_field(
-                        ui,
-                        lang,
-                        tokens,
-                        "test_tool.cli_path",
-                        &mut self.cli_path,
-                        "wiparse",
-                    );
-                    persist_host |= paint_host_path_field(
-                        ui,
-                        lang,
-                        tokens,
-                        "test_tool.extra_args",
-                        &mut self.extra_args,
-                        "--flag value",
-                    );
-                    if persist_host {
+                    if persist {
                         self.persist_config();
+                        ui.ctx().request_repaint();
                     }
-                    });
                 });
+            });
+    }
 
-                let search = self.type_filter.trim().to_ascii_lowercase();
-                let visible_idxs: Vec<usize> = self
-                    .plugins
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| {
-                        search.is_empty()
-                            || p.id.to_ascii_lowercase().contains(&search)
-                            || p.name.to_ascii_lowercase().contains(&search)
-                            || p.name_zh.to_ascii_lowercase().contains(&search)
-                            || p.type_name.to_ascii_lowercase().contains(&search)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-
-                ui.add_space(2.0);
-                ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    ui.cursor().top(),
-                    Stroke::new(1.0_f32, tokens.divider),
-                );
-                ui.add_space(6.0);
-
-                if visible_idxs.is_empty() {
-                    ui.label(
-                        RichText::new(tr(lang, "test_tool.empty_cta"))
-                            .size(ui_theme::FONT_CAPTION)
-                            .color(tokens.text_muted),
-                    );
-                    if ui_theme::primary_btn_sized(
-                        ui,
-                        tokens,
-                        tr(lang, "test_tool.market"),
-                        egui::vec2(inner_w.min(120.0), ui_theme::CTRL_H),
-                    )
-                    .clicked()
-                    {
-                        self.hub_mode = HubMode::Market;
-                        if self.catalog.is_empty() && !self.catalog_busy {
-                            self.refresh_catalog(lang);
-                        }
-                    }
-                } else {
-                    let list_h = ui.available_height().max(72.0);
-                    let selected_id = self.selected.clone();
-                    let update_ids: std::collections::HashSet<String> = self
-                        .catalog
-                        .iter()
-                        .filter(|r| r.has_update())
-                        .map(|r| r.id.clone())
-                        .collect();
-                    let mut pick: Option<String> = None;
-                    let mut uninstall_id: Option<String> = None;
-                    egui::ScrollArea::vertical()
-                        .id_salt("test_tool_plugins")
-                        .max_height(list_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(ctrl_w);
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            for &idx in &visible_idxs {
-                                let Some(p) = self.plugins.get(idx) else {
-                                    continue;
-                                };
-                                let title = if matches!(lang, Lang::Zh) && !p.name_zh.is_empty() {
-                                    p.name_zh.clone()
-                                } else {
-                                    p.name.clone()
-                                };
-                                let source_tag = if p.source == "marketplace" {
-                                    tr(lang, "test_tool.source_market")
-                                } else {
-                                    tr(lang, "test_tool.source_local")
-                                };
-                                let type_ver = format!("v{} · {}", p.version, source_tag);
-                                let id = p.id.clone();
-                                let is_sel = selected_id.as_deref() == Some(id.as_str());
-                                let badge_text = tr(lang, "test_tool.market_update_badge");
-                                let badge = if update_ids.contains(&id) {
-                                    Some((badge_text.as_str(), tokens.warning))
-                                } else {
-                                    None
-                                };
-                                let tooltip = format!(
-                                    "{}\nv{}\n{}",
-                                    p.id, p.version, p.description
-                                );
-                                let resp = ui.push_id(&id, |ui| {
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        egui::vec2(ctrl_w, PLUGIN_ROW_H),
-                                        egui::Sense::click(),
-                                    );
-                                    if ui.is_rect_visible(rect) {
-                                        paint_plugin_row(
-                                            ui,
-                                            tokens,
-                                            rect,
-                                            resp.hovered(),
-                                            is_sel,
-                                            &title,
-                                            &type_ver,
-                                            badge,
-                                        );
-                                    }
-                                    resp
-                                })
-                                .inner;
-                                if resp.clicked() {
-                                    pick = Some(id.clone());
-                                }
-                                let is_market = p.source == "marketplace";
-                                resp.context_menu(|ui| {
-                                    if is_market {
-                                        if ui
-                                            .button(tr(lang, "test_tool.market_uninstall"))
-                                            .clicked()
-                                        {
-                                            uninstall_id = Some(id.clone());
-                                            ui.close_menu();
-                                        }
-                                    } else {
-                                        ui.label(
-                                            RichText::new(tr(lang, "test_tool.uninstall_bundled"))
-                                                .size(ui_theme::FONT_CAPTION)
-                                                .color(tokens.text_muted),
-                                        );
-                                    }
-                                });
-                                resp.on_hover_text(tooltip);
-                            }
-                        });
-                    if let Some(id) = pick {
-                        if self.job.is_none() {
-                            self.select_plugin(id);
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                    if let Some(id) = uninstall_id {
-                        if self.job.is_none() {
-                            self.uninstall_marketplace_plugin(&id, lang);
-                        }
-                    }
+    fn paint_discovery(&self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
+        let count = self.discovery_issues.len();
+        if count == 0 { return; }
+        let zh = lang == Lang::Zh;
+        let title = if zh { "扫描诊断" } else { "Scan issues" };
+        egui::CollapsingHeader::new(RichText::new(format!("{title} · {count}")).color(tokens.warning))
+            .id_salt("hub_discovery").show(ui, |ui| {
+                if ui.button(if zh { "复制诊断" } else { "Copy diagnostics" }).clicked() {
+                    ui.ctx().copy_text(self.discovery_issues.join("\n"));
+                }
+                for issue in self.discovery_issues.iter().take(12) {
+                    ui.add(egui::Label::new(RichText::new(issue).small()).wrap().selectable(true));
+                    ui.separator();
+                }
+                if count > 12 {
+                    ui.weak(if zh { "仅显示前 12 条，复制可查看全部。" } else { "First 12 shown. Copy for all issues." });
                 }
             });
+    }
+
+    fn browser_panel(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
+        let zh = lang == Lang::Zh;
+        Frame::NONE
+            .fill(tokens.surface_bg)
+            .stroke(Stroke::new(1.0_f32, tokens.divider))
+            .corner_radius(ui_theme::RADIUS_CARD)
+            .inner_margin(Margin::symmetric(CARD_MARGIN_X, 6))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 6.0);
+                let width = ui.available_width();
+                self.paint_hub_mode_tabs(ui, lang, tokens, width);
+                self.paint_project_combo(ui, lang, tokens, width);
+                let running = self.job.is_some();
+                let refresh = self.paint_search(ui, lang, tokens, !running && !self.market_mutating && !self.workspace.dirty() && self.workspace.rx.is_none());
+                if refresh { self.refresh_plugins(); }
+                let mut pick = None;
+                let mut uninstall = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("test_tool_plugins")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().indent = 12.0;
+                        self.paint_runtime(ui, lang, tokens, refresh);
+                        self.paint_discovery(ui, lang, tokens);
+                        ui.separator();
+                        let search = self.type_filter.trim().to_lowercase();
+                        let visible: Vec<_> = self.plugins.iter().filter(|p| {
+                            matches_search(&search, &p.id, &p.name, &p.name_zh, &p.type_name)
+                        }).collect();
+                        let title = if zh { "可用插件" } else { "Available plugins" };
+                        let count = if search.is_empty() { self.plugins.len().to_string() }
+                            else { format!("{} / {}", visible.len(), self.plugins.len()) };
+                        ui.label(RichText::new(format!("{title}   {count}")).strong());
+                        if visible.is_empty() {
+                            let msg = if !self.plugins.is_empty() {
+                                if zh { "没有匹配的插件" } else { "No matching plugins" }
+                            } else if !self.discovery_issues.is_empty() {
+                                if zh { "检查扫描诊断与插件目录" } else { "Check scan issues and the plugin folder." }
+                            } else if zh { "未安装插件" } else { "No plugins installed" };
+                            ui.weak(msg);
+                            return;
+                        }
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let updates: HashSet<_> = self.catalog.iter().filter(|r| r.has_update())
+                            .map(|r| r.id.as_str()).collect();
+                        for p in visible {
+                            let selected = self.selected.as_ref() == Some(&p.id);
+                            let title = plugin_title(p, lang);
+                            let market = p.source == "marketplace";
+                            let source = tr(lang, if market { "test_tool.source_market" } else { "test_tool.source_local" });
+                            let meta = format!("{source} · v{}", p.version);
+                            let badge = tr(lang, "test_tool.market_update_badge");
+                            let badge = updates.contains(p.id.as_str()).then_some((badge.as_str(), tokens.warning));
+                            let resp = ui.push_id(&p.id, |ui| {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), PLUGIN_ROW_H), egui::Sense::click());
+                                if ui.is_rect_visible(rect) {
+                                    paint_plugin_row(ui, tokens, rect, resp.hovered() || resp.has_focus(),
+                                        selected, title, &meta, badge);
+                                }
+                                resp
+                            }).inner;
+                            if !running && !self.market_mutating && resp.clicked() { pick = Some(p.id.clone()); }
+                            resp.context_menu(|ui| {
+                                if market {
+                                    if ui.add_enabled(!running && !self.catalog_busy && !self.workspace.dirty(),
+                                        egui::Button::new(tr(lang, "test_tool.market_uninstall"))).clicked() {
+                                        uninstall = Some(p.id.clone());
+                                        ui.close_menu();
+                                    }
+                                } else {
+                                    ui.weak(tr(lang, "test_tool.uninstall_bundled"));
+                                }
+                            });
+                            resp.on_hover_text(format!("{title}\n{} · {meta}\n{}\n{}", p.id, p.dir.display(), p.description));
+                        }
+                    });
+                if let Some(id) = pick {
+                    self.select_plugin(id);
+                    ui.ctx().request_repaint();
+                }
+                if let Some(id) = uninstall {
+                    self.uninstall_marketplace_plugin(&id, lang);
+                }
+            });
+    }
+
+    fn selection_hidden(&self) -> bool {
+        let search = self.type_filter.trim().to_lowercase();
+        self.selected_plugin().is_some_and(|p| {
+            !matches_search(&search, &p.id, &p.name, &p.name_zh, &p.type_name)
+        })
+    }
+
+    fn paint_empty_runner(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens, hidden: bool) {
+        let zh = lang == Lang::Zh;
+        let text = |cn, en| if zh { cn } else { en };
+        let (title, hint) = if hidden {
+            (text("当前插件被搜索条件隐藏", "Selected plugin hidden by search"),
+             text("清除搜索或选择列表中的插件后才能启动。", "Clear the search or select a matching plugin to start."))
+        } else if !self.plugins.is_empty() {
+            (text("选择插件", "Choose a plugin"), text("在左侧选择要配置的插件。", "Select a plugin on the left to configure it."))
+        } else if self.discovery_issues.is_empty() {
+            (text("尚未安装插件", "No plugins installed"),
+             text("选择包含各插件子目录的文件夹，每个插件应提供 plugin.json。", "Choose a folder containing one subfolder with plugin.json per plugin."))
+        } else {
+            (text("没有可加载的插件", "No loadable plugins"),
+             text("展开左侧扫描诊断，检查目录和清单后刷新。", "Open Scan issues, check the folder and manifests, then refresh."))
+        };
+        ui.add_space(if self.log.is_empty() { (ui.available_height() * 0.22).min(164.0) } else { 6.0 });
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(title).size(ui_theme::FONT_SECTION).strong());
+            if let Some(p) = self.selected_plugin() {
+                ui.add(egui::Label::new(plugin_title(p, lang)).truncate()).on_hover_text(&p.id);
+            }
+            ui.label(RichText::new(hint).color(tokens.text_muted));
+            ui.add_space(6.0);
+            if hidden {
+                if ui.button(text("清除搜索", "Clear search")).clicked() { self.type_filter.clear(); }
+            } else if self.plugins.is_empty() {
+                if ui_theme::primary_btn_sized(ui, tokens, text("选择插件目录", "Choose plugin folder"),
+                    egui::vec2(184.0, ui_theme::CTRL_H)).clicked() {
+                    self.pending_pick = Some(PathPickTarget::PluginsDir);
+                    ui.ctx().request_repaint();
+                }
+                if self.marketplace_enabled {
+                    if ui.link(tr(lang, "test_tool.market")).clicked() {
+                        self.hub_mode = HubMode::Market;
+                    }
+                } else {
+                    ui.weak(text("插件市场已关闭", "Marketplace is off"));
+                }
+            }
+        });
+        if !self.log.is_empty() {
+            ui.separator();
+            self.paint_runner_output(ui, lang, tokens);
+        }
     }
 
     fn runner_panel(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
         Frame::NONE
             .fill(tokens.surface_bg)
-            .stroke(Stroke::new(1.0_f32, tokens.divider))
-            .corner_radius(CornerRadius::same(ui_theme::RADIUS_CARD))
-            .inner_margin(Margin::symmetric(6, 6))
+            .corner_radius(ui_theme::RADIUS_CARD)
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-
-                let sel_idx = self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| self.plugins.iter().position(|p| p.id == *id));
-
-                if sel_idx.is_some_and(|i|self.plugins[i].configure) { self.paint_workspace(ui,lang,tokens);return; }
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 5.0);
+                let sel_idx = self.selected.as_ref().and_then(|id| self.plugins.iter().position(|p| p.id == *id));
+                let hidden = self.selection_hidden();
+                if self.job.is_none() && (sel_idx.is_none() || hidden) {
+                    self.paint_empty_runner(ui, lang, tokens, hidden);
+                    return;
+                }
+                if hidden {
+                    ui.colored_label(tokens.warning, if lang == Lang::Zh {
+                        "运行中的插件不在搜索结果中"
+                    } else { "The active plugin is hidden by search" });
+                }
+                if sel_idx.is_some_and(|i| self.plugins[i].configure) {
+                    self.paint_workspace(ui, lang, tokens);
+                    return;
+                }
                 self.paint_runner_header(ui, lang, tokens, sel_idx);
-                let body_h = ui.available_height().max(1.0);
-                let body_w = ui.available_width().max(1.0);
-                let gap = RUNNER_SPLIT_GAP * 2.0 + 1.0;
-                let (body, _) =
-                    ui.allocate_exact_size(egui::vec2(body_w, body_h), egui::Sense::hover());
-                let (config, output) = runner_body_rects(body, gap);
-                panel_in_rect(ui, config, |ui| {
-                    self.paint_runner_config(ui, lang, tokens, sel_idx);
-                });
-                panel_in_rect(ui, output, |ui| {
-                    self.paint_runner_output(ui, lang, tokens);
-                });
+                ui.separator();
+                let (body, _) = ui.allocate_exact_size(ui.available_size().max(egui::Vec2::splat(1.0)), egui::Sense::hover());
+                let (config, output) = runner_body_rects(body, RUNNER_SPLIT_GAP);
+                panel_in_rect(ui, config, |ui| self.paint_runner_config(ui, lang, tokens, sel_idx));
+                panel_in_rect(ui, output, |ui| self.paint_runner_output(ui, lang, tokens));
             });
     }
 
@@ -1187,211 +1261,105 @@ impl TestToolPanel {
         tokens: &Tokens,
         sel_idx: Option<usize>,
     ) {
-        // Configurable workspaces own their title, navigation and execution controls.
         if let Some(plugin) = sel_idx.map(|i| &self.plugins[i]).filter(|p| p.configure).cloned() {
             self.paint_workspace_heading(ui, lang, tokens, &plugin);
             return;
         }
+        let zh = lang == Lang::Zh;
         let running = self.job.is_some();
-        let run_lbl = if running {
-            tr(lang, "test_tool.stop")
+        let plugin = sel_idx.map(|i| &self.plugins[i]);
+        let run = running || plugin.is_some_and(|p| p.supports("run"));
+        let pre = !running && plugin.is_some_and(|p| p.supports("preflight"));
+        let blocked = if self.market_mutating {
+            Some(if zh { "请等待市场任务完成" } else { "Wait for the marketplace task to finish" }.to_owned())
+        } else if self.selection_hidden() {
+            Some(if zh { "请先清除搜索" } else { "Clear the search first" }.to_owned())
         } else {
-            tr(lang, "test_tool.run")
+            self.form_issue(lang)
         };
+        let enabled = blocked.is_none();
+        let run_lbl = tr(lang, if running { "test_tool.stop" } else { "test_tool.run" });
         let pre_lbl = tr(lang, "test_tool.preflight");
-        let clear_lbl = tr(lang, "test_tool.clear_log");
-        let un_lbl = tr(lang, "test_tool.market_uninstall");
-        let can_uninstall = sel_idx
-            .map(|i| self.plugins[i].source == "marketplace")
-            .unwrap_or(false)
-            && !running
-            && !self.catalog_busy;
-        let mut run_w = text_btn_w(ui, &run_lbl);
-        let mut pre_w = if running {
-            0.0
-        } else {
-            text_btn_w(ui, &pre_lbl)
-        };
-        let mut un_w = if can_uninstall {
-            text_btn_w(ui, &un_lbl)
-        } else {
-            0.0
-        };
-        let mut clear_w = text_btn_w(ui, &clear_lbl);
-        let gap = 6.0;
-        let mut cluster_w = run_w
-            + clear_w
-            + gap
-            + if pre_w > 0.0 { pre_w + gap } else { 0.0 }
-            + if un_w > 0.0 { un_w + gap } else { 0.0 };
-
-        let row_w = ui.available_width().max(1.0);
-        let row_h = ui_theme::CTRL_H;
-        let compact = row_w < cluster_w + 160.0;
-        if cluster_w > row_w {
-            let button_count = 2 + usize::from(pre_w > 0.0) + usize::from(un_w > 0.0);
-            let gap_total = gap * button_count.saturating_sub(1) as f32;
-            let natural_buttons = (cluster_w - gap_total).max(1.0);
-            let scale = ((row_w - gap_total).max(1.0) / natural_buttons).min(1.0);
-            run_w *= scale;
-            pre_w *= scale;
-            un_w *= scale;
-            clear_w *= scale;
-            cluster_w = run_w
-                + clear_w
-                + gap
-                + if pre_w > 0.0 { pre_w + gap } else { 0.0 }
-                + if un_w > 0.0 { un_w + gap } else { 0.0 };
-        }
-        let total_h = if compact { row_h * 2.0 + 4.0 } else { row_h };
-        let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, total_h), egui::Sense::hover());
-        let btn_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                row.max.x - cluster_w,
-                if compact {
-                    row.max.y - row_h
-                } else {
-                    row.min.y
-                },
-            ),
-            egui::vec2(cluster_w, row_h),
-        );
-        let left_rect = if compact {
-            egui::Rect::from_min_size(row.min, egui::vec2(row_w, row_h))
-        } else {
-            egui::Rect::from_min_max(
-                row.min,
-                egui::pos2((btn_rect.min.x - 8.0).max(row.min.x), row.max.y),
-            )
-        };
-
-        let title = if let Some(i) = sel_idx {
-            let p = &self.plugins[i];
-            if matches!(lang, Lang::Zh) && !p.name_zh.is_empty() {
-                p.name_zh.clone()
+        let run_w = if run { text_btn_w(ui, &run_lbl) } else { 0.0 };
+        let pre_w = if pre { text_btn_w(ui, &pre_lbl) } else { 0.0 };
+        let buttons = run_w + pre_w + if run && pre { 6.0 } else { 0.0 };
+        let width = ui.available_width().max(1.0);
+        let compact = width < buttons + 286.0;
+        let chip_w = (width - buttons - 10.0).clamp(0.0, 108.0);
+        let h = if compact && buttons > 0.0 { 80.0 } else { 46.0 };
+        let (row, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+        let ctr_y = if compact { row.bottom() - 14.0 } else { row.center().y };
+        let controls = egui::Rect::from_min_size(
+            egui::pos2(row.right() - buttons, ctr_y - 14.0), egui::vec2(buttons, ui_theme::CTRL_H));
+        let status = egui::Rect::from_min_size(
+            egui::pos2(controls.left() - chip_w - 8.0, controls.top()), egui::vec2(chip_w, ui_theme::CTRL_H));
+        let title_w = if compact && buttons > 0.0 { width } else { (status.left() - row.left() - 8.0).max(24.0) };
+        let heading = egui::Rect::from_min_size(row.min, egui::vec2(title_w, 46.0));
+        panel_in_rect(ui, heading, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if let Some(p) = plugin {
+                let title = plugin_title(p, lang);
+                ui.add(egui::Label::new(RichText::new(title).strong().size(ui_theme::FONT_SECTION))
+                    .truncate()).on_hover_text(format!("{title}\n{}", p.description));
+                let source = tr(lang, if p.source == "marketplace" { "test_tool.source_market" } else { "test_tool.source_local" });
+                let meta = format!("{source}  ·  v{}  ·  {}", p.version, p.id);
+                ui.add(egui::Label::new(RichText::new(&meta).small().color(tokens.text_muted))
+                    .truncate()).on_hover_text(format!("{meta}\n{}", p.dir.display()));
             } else {
-                p.name.clone()
+                ui.strong(tr(lang, "test_tool.runner_title"));
             }
-        } else {
-            tr(lang, "test_tool.runner_title")
-        };
-        let version = sel_idx.map(|i| format!("v{}", self.plugins[i].version));
-
-        place_in_rect(
-            ui,
-            left_rect,
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let chip_w = (left_rect.width() * 0.35).clamp(1.0, 120.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(chip_w, row_h),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_max_width(chip_w);
-                        self.paint_status_chip(ui, lang, tokens);
-                    },
-                );
-                if let Some(v) = version {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(v)
-                                .size(ui_theme::FONT_CAPTION)
-                                .color(tokens.text_muted),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                }
-                let width = ui.available_width().max(1.0);
-                ui.allocate_ui_with_layout(egui::vec2(width,row_h),egui::Layout::left_to_right(egui::Align::Center),|ui|{
-                    ui.set_max_width(width);
-                    ui.add(egui::Label::new(RichText::new(&title).size(ui_theme::FONT_TITLE).strong().color(tokens.text_primary)).truncate().selectable(false)).on_hover_text(&title);
-                });
-            },
-        );
-        let mut run_clicked = false;
-        let mut pre_clicked = false;
-        let mut stop_clicked = false;
-        let mut clear_clicked = false;
-        let mut uninstall_clicked = false;
-        place_in_rect(
-            ui,
-            btn_rect,
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                let can_run = sel_idx.is_some() && !running;
-                if running {
-                    stop_clicked =
-                        ui_theme::stop_btn_sized(ui, tokens, run_lbl, egui::vec2(run_w, row_h))
-                            .clicked();
-                } else {
-                    run_clicked = ui_theme::primary_btn_sized_enabled(
-                        ui,
-                        tokens,
-                        run_lbl,
-                        egui::vec2(run_w, row_h),
-                        can_run,
-                    )
-                    .clicked();
-                    pre_clicked = ui_theme::secondary_btn_sized_enabled(
-                        ui,
-                        tokens,
-                        pre_lbl,
-                        egui::vec2(pre_w, row_h),
-                        can_run,
-                    )
-                    .on_hover_text(tr(lang, "test_tool.preflight_help"))
-                    .clicked();
-                    if can_uninstall {
-                        uninstall_clicked = ui_theme::ghost_btn_sized_enabled(
-                            ui,
-                            tokens,
-                            un_lbl,
-                            egui::vec2(un_w, row_h),
-                            true,
-                        )
-                        .on_hover_text(tr(lang, "test_tool.uninstall_help"))
-                        .clicked();
-                    }
-                }
-                clear_clicked = ui_theme::secondary_btn_sized(
-                    ui,
-                    tokens,
-                    clear_lbl,
-                    egui::vec2(clear_w, row_h),
-                )
-                .clicked();
-            },
-        );
-
-        if clear_clicked {
-            self.log.clear();
+        });
+        if chip_w >= 68.0 {
+            place_in_rect(ui, status, egui::Layout::right_to_left(egui::Align::Center),
+                |ui| self.paint_status_chip(ui, lang, tokens));
         }
-        if stop_clicked {
+        let mut launch = None;
+        let mut stop = false;
+        let reason = blocked.as_deref().unwrap_or("");
+        if buttons > 0.0 {
+            place_in_rect(ui, controls, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let size = egui::vec2(run_w, ui_theme::CTRL_H);
+                if running {
+                    stop = ui_theme::stop_btn_sized(ui, tokens, run_lbl, size).clicked();
+                } else if run && ui_theme::primary_btn_sized_enabled(ui, tokens, run_lbl, size, enabled)
+                    .on_disabled_hover_text(reason).clicked() {
+                    launch = Some(false);
+                }
+                if pre && ui_theme::secondary_btn_sized_enabled(ui, tokens, pre_lbl,
+                    egui::vec2(pre_w, ui_theme::CTRL_H), enabled)
+                    .on_hover_text(tr(lang, "test_tool.preflight_help"))
+                    .on_disabled_hover_text(reason).clicked() {
+                    launch = Some(true);
+                }
+            });
+        } else {
+            ui.weak(if zh { "此插件未声明预检或运行" } else { "No preflight or run action declared" });
+        }
+        let error_id = ui.make_persistent_id(("hub_launch_error", &self.selected, self.effective_project_id()));
+        if stop {
             self.stop_job(lang);
-            self.status = if matches!(lang, Lang::Zh) { "已请求停止，等待进程退出".into() } else { "Stop requested; waiting for process exit".into() };
-            self.loop_hint.clear();
-            self.loop_hud = LoopHud {
-                step: "stopping".into(),
-                ..LoopHud::default()
-            };
-        } else if run_clicked {
-            self.preflight_only = false;
+            self.status = if zh { "已请求停止，等待进程退出".into() } else { "Stop requested, waiting for process exit".into() };
+        } else if let Some(preflight) = launch.filter(|_| enabled) {
+            self.preflight_only = preflight;
+            ui.data_mut(|d| d.remove::<String>(error_id));
             if let Err(e) = self.start_selected(lang) {
-                self.append_log(LogKind::System, &format!("ERROR: {e}\n"));
+                ui.data_mut(|d| d.insert_temp(error_id, e.clone()));
                 self.status = e;
             }
-        } else if pre_clicked {
-            self.preflight_only = true;
-            if let Err(e) = self.start_selected(lang) {
-                self.append_log(LogKind::System, &format!("ERROR: {e}\n"));
-                self.status = e;
-            }
-        } else if uninstall_clicked {
-            if let Some(id) = self.selected.clone() {
-                self.uninstall_marketplace_plugin(&id, lang);
+        }
+        if let Some(error) = ui.data_mut(|d| d.get_temp::<String>(error_id)) {
+            if running || self.status != error {
+                ui.data_mut(|d| d.remove::<String>(error_id));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui.button(if zh { "复制错误" } else { "Copy error" }).clicked() {
+                        ui.ctx().copy_text(error.clone());
+                    }
+                    ui.add(egui::Label::new(RichText::new(&error).color(tokens.stop_bg)).truncate())
+                        .on_hover_text(error);
+                });
             }
         }
     }
@@ -1419,6 +1387,28 @@ impl TestToolPanel {
             return;
         };
 
+        let zh = lang == Lang::Zh;
+        let editable = self.job.is_none() && !self.workspace.dirty();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.set_min_height(ui_theme::CTRL_H);
+            ui.label(RichText::new(tr(lang, "test_tool.params")).strong().size(ui_theme::FONT_TITLE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(editable, egui::Button::new(if zh { "恢复默认" } else { "Reset defaults" }).frame(false))
+                    .on_hover_text(if zh { "恢复当前插件的用例和参数默认值" } else { "Restore the default case and parameters for this plugin" })
+                    .clicked() {
+                    self.reset_form_defaults();
+                }
+                if !self.param_touched.is_empty() && ui.available_width() > 60.0 {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(if zh { "已修改" } else { "Edited" }).small().color(tokens.accent));
+                }
+            });
+        });
+        if let Some(issue) = self.form_issue(lang) {
+            ui.add(egui::Label::new(RichText::new(&issue).color(tokens.stop_bg)).truncate().selectable(true))
+                .on_hover_text(&issue);
+        }
         self.paint_case_row(ui, lang, tokens, sel_idx);
 
         let param_idxs: Vec<usize> = self.plugins[sel_idx]
@@ -1440,30 +1430,18 @@ impl TestToolPanel {
             grouped_visible_params(plugin, &param_idxs, lang)
         };
 
-        // Same CTRL_H row as the Output header so the two columns line up.
-        let cap_w = ui.available_width();
-        let (cap, _) =
-            ui.allocate_exact_size(egui::vec2(cap_w, ui_theme::CTRL_H), egui::Sense::hover());
-        ui.painter_at(cap).text(
-            egui::pos2(cap.min.x, cap.center().y),
-            Align2::LEFT_CENTER,
-            tr(lang, "test_tool.params"),
-            FontId::proportional(ui_theme::FONT_CAPTION),
-            tokens.text_muted,
-        );
-
         let mut measure_idxs: Vec<usize> = param_groups.iter().flat_map(|(_, indices)| indices.iter().copied()).collect();
         if self.param_advanced_open { measure_idxs.extend_from_slice(&advanced_idxs); }
         let label_w = self.measure_param_label_col(ui, lang, sel_idx, &measure_idxs);
-        let param_h = ui.available_height().max(72.0);
+        let param_h = ui.available_height().max(1.0);
         let mut pending_param: Option<String> = None;
         let mut adv_open = self.param_advanced_open;
         egui::ScrollArea::vertical()
-            .id_salt("test_tool_params")
+            .id_salt(("test_tool_params", &self.plugins[sel_idx].id))
             .max_height(param_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_enabled(self.job.is_none());
+                if self.job.is_some() { ui.disable(); }
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 8.0);
                 ui.spacing_mut().indent = 0.0;
@@ -1507,44 +1485,117 @@ impl TestToolPanel {
         }
     }
 
-    fn paint_runner_output(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-        let cap_w = ui.available_width();
-        let (cap, _) =
-            ui.allocate_exact_size(egui::vec2(cap_w, ui_theme::CTRL_H), egui::Sense::hover());
-        ui.painter_at(cap).text(
-            egui::pos2(cap.min.x, cap.center().y),
-            Align2::LEFT_CENTER,
-            tr(lang, "test_tool.log"),
-            FontId::proportional(ui_theme::FONT_CAPTION),
-            tokens.text_muted,
-        );
+    fn paint_preparation(&self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
+        let Some(p) = self.selected_plugin() else { return; };
+        let zh = lang == Lang::Zh;
+        let text = |cn, en| if zh { cn } else { en };
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
+        ui.add_space(4.0);
+        ui.label(RichText::new(text("运行前核对", "Before you start")).strong().size(ui_theme::FONT_SECTION));
+        ui.separator();
+        let mut item = |key: &str, value: &str| {
+            ui.horizontal_top(|ui| {
+                let w = if zh { 62.0 } else { 80.0 };
+                let (cell, _) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::hover());
+                ui.painter_at(cell).text(cell.left_center(), Align2::LEFT_CENTER, key,
+                    FontId::proportional(ui_theme::FONT_BODY), tokens.text_muted);
+                ui.add(egui::Label::new(value).wrap().selectable(true));
+            });
+        };
+        item(&tr(lang, "test_tool.project"), &self.effective_project_id());
+        item(&tr(lang, "test_tool.case"), &self.hub_test_id_for(p));
+        item(text("插件", "Plugin"), &p.id);
+        let mut actions = Vec::new();
+        if p.supports("preflight") { actions.push(tr(lang, "test_tool.preflight")); }
+        if p.supports("run") { actions.push(tr(lang, "test_tool.run")); }
+        if !actions.is_empty() {
+            item(text("可用操作", "Actions"), &actions.join("  ·  "));
+        }
+        if !p.outputs.is_empty() {
+            let outputs: Vec<_> = p.outputs.iter().map(|o| {
+                if zh && !o.label_zh.is_empty() { o.label_zh.as_str() }
+                else if !o.label.is_empty() { o.label.as_str() } else { o.id.as_str() }
+            }).collect();
+            item(text("声明产物", "Artifacts"), &outputs.join("  ·  "));
+        }
+        ui.separator();
+        if let Some(issue) = self.form_issue(lang) {
+            ui.add(egui::Label::new(RichText::new(issue).color(tokens.stop_bg)).wrap().selectable(true));
+        } else if let Some((_, bad)) = &self.host_path_check {
+            if !bad.is_empty() {
+                let fields = bad.iter().map(|k| tr(lang, k)).collect::<Vec<_>>().join(", ");
+                let hint = text("在左侧运行环境检查", "Check under Runtime");
+                ui.colored_label(tokens.warning, format!("{hint} · {fields}"));
+            }
+        }
+        ui.label(RichText::new(text("确认目标、参数与设备授权后再操作。", "Check the target, parameters and device authorization before starting.")).color(tokens.text_muted));
+        egui::CollapsingHeader::new(text("插件说明与入口", "Plugin details"))
+            .id_salt(("plugin_details", &p.id)).show(ui, |ui| {
+                if !p.description.is_empty() {
+                    ui.add(egui::Label::new(&p.description).wrap().selectable(true));
+                }
+                ui.add(egui::Label::new(RichText::new(&p.entry).monospace().color(tokens.text_muted)).wrap().selectable(true));
+            });
+    }
 
-        let log_h = ui.available_height().max(1.0);
+    fn paint_runner_output(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
+        let zh = lang == Lang::Zh;
+        let running = self.job.is_some();
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(ui_theme::CTRL_H);
+            ui.label(RichText::new(if zh { "运行输出" } else { "Run output" }).strong().size(ui_theme::FONT_TITLE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!self.log.is_empty(), |ui| {
+                    if ui.button(tr(lang, "test_tool.clear_log")).clicked() {
+                        self.log.clear();
+                        self.forms.log_cache = None;
+                    }
+                    if ui.button(if zh { "复制" } else { "Copy" }).clicked() {
+                        ui.ctx().copy_text(format!("{}\n{}", self.output_owner, self.log));
+                    }
+                });
+            });
+        });
+        if !running {
+            if let Some(target)=self.last_result.as_ref().filter(|t| t.host.as_deref()==self.agent_finished_key.as_deref() && t.matches(self)) {
+                if ui_theme::secondary_btn_sized(ui,tokens,if zh {"查看本次结果"}else{"View run results"},egui::vec2(ui.available_width(),ui_theme::CTRL_H))
+                    .on_hover_text(&target.stamp).clicked() { self.report_request=Some(target.clone()); }
+            }
+        }
+        let show_history = !self.log.is_empty() || running;
+        if show_history {
+            let owner = if self.output_owner.is_empty() {
+                if zh { "宿主诊断" } else { "Host diagnostics" }.to_owned()
+            } else {
+                let kind = match (running, zh) {
+                    (true, true) => "正在运行", (true, false) => "Active",
+                    (false, true) => "历史记录", (false, false) => "History",
+                };
+                format!("{kind}  ·  {}", self.output_owner)
+            };
+            ui.add(egui::Label::new(RichText::new(&owner).small().color(tokens.accent))
+                .truncate().selectable(true)).on_hover_text(owner);
+        }
         Frame::NONE
-            .fill(tokens.canvas_bg)
-            .stroke(Stroke::new(1.0_f32, tokens.divider))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(6, 6))
+            .fill(if show_history { tokens.canvas_bg } else { tokens.header_bg })
+            .corner_radius(ui_theme::RADIUS_CARD)
+            .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                ui.set_min_height((log_h - 14.0).max(0.0));
-                ui.set_min_width(ui.available_width());
-                egui::ScrollArea::both()
-                    .id_salt("test_tool_log")
-                    .stick_to_bottom(true)
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical()
+                    .id_salt(("test_tool_log", show_history, &self.output_owner))
+                    .stick_to_bottom(show_history)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let wrap_w = (ui.available_width() - 4.0).max(80.0);
-                        ui.set_min_width(wrap_w);
-                        if self.log.is_empty() {
-                            ui.label(
-                                RichText::new(tr(lang, "test_tool.log_empty"))
-                                    .size(ui_theme::FONT_CAPTION)
-                                    .color(tokens.text_muted),
-                            );
+                        if !self.log.is_empty() {
+                            let wrap_w = (ui.available_width() - 4.0).max(40.0);
+                            let galley = self.output_galley(ui, tokens, wrap_w);
+                            ui.add(egui::Label::new(galley).selectable(true));
+                        } else if running {
+                            ui.weak(if zh { "等待进程输出…" } else { "Waiting for process output…" });
                         } else {
-                            let job = hub_log_layout_job(&self.log, tokens, wrap_w);
-                            ui.add(egui::Label::new(job).wrap().selectable(true));
+                            self.paint_preparation(ui, lang, tokens);
                         }
                     });
             });
@@ -1583,27 +1634,15 @@ impl TestToolPanel {
             self.param_touched.insert("file_prefix".into());
         }
         let slug = case_slug(self, sel_idx);
-        let exists = wiparse_core::project::test_dir(
-            &self.data_root_path(),
-            &self.effective_project_id(),
-            &slug,
-        )
-        .is_dir();
+        let exists = self.case_exists(&slug);
         let mark = if exists {
             tr(lang, "test_tool.case_existing")
         } else {
             tr(lang, "test_tool.case_new")
         };
-        let mark_color = if exists {
-            tokens.text_muted
-        } else {
-            tokens.warning
-        };
-        ui.label(
-            RichText::new(format!("tests/{slug}/  ·  {mark}"))
-                .size(ui_theme::FONT_CAPTION)
-                .color(mark_color),
-        );
+        let path = format!("{mark}  ·  tests/{slug}/");
+        ui.add(egui::Label::new(RichText::new(&path).small().color(tokens.text_muted))
+            .truncate()).on_hover_text(path);
     }
 
     fn paint_param_field(
@@ -1948,6 +1987,8 @@ impl TestToolPanel {
             return;
         }
         self.serial_ports_at = Some(Instant::now());
+        #[cfg(test)]
+        if std::env::var_os("WIPARSE_HUB_AUDIT").is_some() { return; }
         self.serial_ports = wiparse_core::serial::list_ports().unwrap_or_default();
     }
 
@@ -1987,7 +2028,7 @@ impl TestToolPanel {
             };
             if apply && cur != s {
                 self.param_values.insert(k.clone(), s.clone());
-                filled.push(format!("{k}={s}"));
+                filled.push(k.clone());
             }
         }
         if !filled.is_empty() {
@@ -2220,9 +2261,10 @@ impl TestToolPanel {
             return;
         }
         if self.workspace.dirty() { self.workspace_switch("__plugin",id);self.status = "CONFIG.UNSAVED_CHANGES".into(); return; }
+        if self.job.is_some() { return; }
         self.selected = Some(id);
         self.param_advanced_open = false;
-        self.apply_param_defaults_fast();
+        self.activate_form();
         self.pending_station_merge = true;
     }
 
@@ -2259,7 +2301,9 @@ impl TestToolPanel {
             .filter_map(|p| station_get(&station, &p.path).map(|v| (p.name.clone(), v)))
             .collect();
         for (name, val) in overlays {
-            self.param_values.insert(name, val);
+            if !self.param_touched.contains(&name) {
+                self.param_values.insert(name, val);
+            }
         }
     }
 
@@ -2291,20 +2335,14 @@ impl TestToolPanel {
     }
 
     fn refresh_plugins(&mut self) {
+        if self.workspace.dirty() || self.job.is_some() || self.workspace.rx.is_some() {
+            self.status = if self.workspace.dirty() { "CONFIG.UNSAVED_CHANGES" } else { "TEST.BUSY" }.into();
+            return;
+        }
         self.ai_summary_dirty=true;
-        let mut by_id: HashMap<String, PluginInfo> = HashMap::new();
-        for p in scan_plugins(&resolve_dir(self.plugins_dir.trim())) {
-            by_id.insert(p.id.clone(), p);
-        }
-        let mkt_root = self.resolve_marketplace_root();
-        for p in scan_marketplace_active_plugins(&mkt_root) {
-            by_id.insert(p.id.clone(), p);
-        }
-        let mut plugins: Vec<PluginInfo> = by_id.into_values().collect();
-        plugins.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
-        self.plugins = plugins;
-        self.station_cache
-            .retain(|id, _| self.plugins.iter().any(|p| p.id == *id));
+        (self.plugins, self.discovery_issues) = discovery::scan_plugins(
+            &resolve_dir(self.plugins_dir.trim()), &self.resolve_marketplace_root(),
+        );
         if let Some(sel) = &self.selected {
             if !self.plugins.iter().any(|p| p.id == *sel) {
                 self.selected = None;
@@ -2313,8 +2351,7 @@ impl TestToolPanel {
         if self.selected.is_none() {
             self.selected = self.plugins.first().map(|p| p.id.clone());
         }
-        self.load_param_defaults_for_selection();
-        self.pending_station_merge = false;
+        self.restore_after_refresh();
     }
 
     fn resolve_marketplace_root(&self) -> PathBuf {
@@ -2398,17 +2435,13 @@ impl TestToolPanel {
     }
 
     fn refresh_catalog(&mut self, lang: Lang) {
-        if self.catalog_busy {
+        if !self.marketplace_enabled || self.catalog_busy {
             return;
         }
         let url = self.marketplace_base_url.trim().to_owned();
         if url.is_empty() {
             self.catalog_status = tr(lang, "test_tool.market_no_url").to_string();
             return;
-        }
-        if !self.marketplace_enabled {
-            self.marketplace_enabled = true;
-            self.persist_config();
         }
         self.catalog_busy = true;
         self.catalog_status = tr(lang, "test_tool.market_loading").to_string();
@@ -2422,7 +2455,7 @@ impl TestToolPanel {
     }
 
     fn install_selected_catalog_plugin(&mut self, lang: Lang) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.catalog_busy || !self.marketplace_enabled || self.workspace.dirty() || self.workspace.rx.is_some() {
             return;
         }
         let Some(id) = self.catalog_selected.clone() else {
@@ -2452,10 +2485,9 @@ impl TestToolPanel {
         self.catalog_status = tr(lang, "test_tool.market_installing")
             .replace("{id}", &id)
             .replace("{version}", &version);
-        self.append_log(
-            LogKind::System,
-            &format!("—— marketplace install {id}@{version} ——\n"),
+        self.append_market_log(&format!("—— marketplace install {id}@{version} ——\n"),
         );
+        self.market_mutating = true;
         self.market_job = Some(spawn_pull_install(
             node,
             cli,
@@ -2476,15 +2508,13 @@ impl TestToolPanel {
 
     /// Uninstall a marketplace install. Bundled plugins stay on disk.
     fn uninstall_marketplace_plugin(&mut self, id: &str, lang: Lang) {
-        if self.catalog_busy || self.market_job.is_some() || self.job.is_some() {
+        if self.catalog_busy || self.market_job.is_some() || self.job.is_some() || self.workspace.dirty() || self.workspace.rx.is_some() {
             return;
         }
         let plugin = self.plugins.iter().find(|p| p.id == id);
         if plugin.is_some_and(|p| p.source != "marketplace") {
             self.status = tr(lang, "test_tool.uninstall_bundled").to_string();
-            self.append_log(
-                LogKind::System,
-                &format!("[hub] skip uninstall {id}: bundled plugin\n"),
+            self.append_market_log(&format!("[hub] skip uninstall {id}: bundled plugin\n"),
             );
             return;
         }
@@ -2517,10 +2547,9 @@ impl TestToolPanel {
             .replace("{version}", &version);
         self.catalog_status = msg.clone();
         self.status = msg;
-        self.append_log(
-            LogKind::System,
-            &format!("—— marketplace uninstall {id}@{version} ——\n"),
+        self.append_market_log(&format!("—— marketplace uninstall {id}@{version} ——\n"),
         );
+        self.market_mutating = true;
         self.market_job = Some(spawn_uninstall(
             node,
             cli,
@@ -2535,7 +2564,7 @@ impl TestToolPanel {
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(job) = self.market_job.as_ref() {
-            loop {
+            for _ in 0..16 {
                 match job.rx.try_recv() {
                     Ok(ev) => events.push(ev),
                     Err(TryRecvError::Empty) => break,
@@ -2550,11 +2579,11 @@ impl TestToolPanel {
         }
 
         if disconnected || !events.is_empty() {self.ai_summary_dirty=true;}
-        let mut done = disconnected;
+        let mut done = false;
         for ev in events {
             match ev {
                 MarketJobEvent::Log(t) => {
-                    self.append_log(LogKind::System, &t);
+                    self.append_market_log(&t);
                 }
                 MarketJobEvent::CatalogOk(rows) => {
                     self.catalog = rows;
@@ -2579,14 +2608,12 @@ impl TestToolPanel {
                 }
                 MarketJobEvent::CatalogErr(e) => {
                     self.catalog_status = e.clone();
-                    self.append_log(LogKind::System, &format!("[marketplace] catalog error: {e}\n"));
+                    self.append_market_log(&format!("[marketplace] catalog error: {e}\n"));
                     self.catalog_busy = false;
                     done = true;
                 }
                 MarketJobEvent::InstallOk { id, version, dir } => {
-                    self.append_log(
-                        LogKind::System,
-                        &format!("[marketplace] installed {id}@{version} → {dir}\n"),
+                    self.append_market_log(&format!("[marketplace] installed {id}@{version} → {dir}\n"),
                     );
                     self.catalog_status = tr(lang, "test_tool.market_installed_ok")
                         .replace("{id}", &id)
@@ -2594,8 +2621,11 @@ impl TestToolPanel {
                     self.catalog_busy = false;
                     done = true;
                     self.refresh_plugins();
-                    self.selected = Some(id.clone());
-                    self.load_param_defaults_for_selection();
+                    // Keep a valid neighbour selected if the new installation failed discovery.
+                    if self.plugins.iter().any(|p| p.id == id && p.source == "marketplace") {
+                        self.select_plugin(id.clone());
+                    }
+                    if self.selection_hidden() { self.type_filter.clear(); }
                     self.hub_mode = HubMode::Plugins;
                     let installed = installed_map_from_registry(&self.resolve_marketplace_root());
                     for row in &mut self.catalog {
@@ -2606,18 +2636,14 @@ impl TestToolPanel {
                     }
                 }
                 MarketJobEvent::InstallErr { id, message } => {
-                    self.append_log(
-                        LogKind::System,
-                        &format!("[marketplace] install failed {id}: {message}\n"),
+                    self.append_market_log(&format!("[marketplace] install failed {id}: {message}\n"),
                     );
                     self.catalog_status = message;
                     self.catalog_busy = false;
                     done = true;
                 }
                 MarketJobEvent::UninstallOk { id, version } => {
-                    self.append_log(
-                        LogKind::System,
-                        &format!("[marketplace] uninstalled {id}@{version}\n"),
+                    self.append_market_log(&format!("[marketplace] uninstalled {id}@{version}\n"),
                     );
                     self.catalog_status = tr(lang, "test_tool.market_uninstalled_ok")
                         .replace("{id}", &id)
@@ -2634,9 +2660,7 @@ impl TestToolPanel {
                     }
                 }
                 MarketJobEvent::UninstallErr { id, message } => {
-                    self.append_log(
-                        LogKind::System,
-                        &format!("[marketplace] uninstall failed {id}: {message}\n"),
+                    self.append_market_log(&format!("[marketplace] uninstall failed {id}: {message}\n"),
                     );
                     self.catalog_status = message;
                     self.catalog_busy = false;
@@ -2644,362 +2668,239 @@ impl TestToolPanel {
                 }
             }
         }
-        if done {
+        if disconnected && !done {
+            self.catalog_status = if lang == Lang::Zh {
+                "市场任务意外中断，结果未知。请先核对安装状态再重试。"
+            } else {
+                "Marketplace worker interrupted. Check installation status before retrying."
+            }.into();
+            self.append_market_log("MARKET.WORKER_DISCONNECTED");
+            self.catalog_busy = false;
+        }
+        if done || disconnected {
+            self.market_mutating = false;
             self.market_job = None;
         }
     }
 
     fn market_browser_panel(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
-        let card_w = ui.available_width();
-        let inner_w = (card_w - f32::from(CARD_MARGIN_X) * 2.0).max(80.0);
+        let zh = lang == Lang::Zh;
         Frame::NONE
             .fill(tokens.surface_bg)
             .stroke(Stroke::new(1.0_f32, tokens.divider))
-            .corner_radius(CornerRadius::same(ui_theme::RADIUS_CARD))
+            .corner_radius(ui_theme::RADIUS_CARD)
             .inner_margin(Margin::symmetric(CARD_MARGIN_X, 6))
             .show(ui, |ui| {
-                ui.set_max_width(inner_w);
-                ui.set_min_height(ui.available_height());
+                ui.set_min_size(ui.available_size());
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 6.0);
-                let ctrl_w = ui.available_width();
-
-                self.paint_hub_mode_tabs(ui, lang, tokens, ctrl_w);
-                self.paint_project_combo(ui, lang, tokens, ctrl_w);
-
-                let refresh_lbl = tr(lang, "btn.refresh_browser");
-                let search_hint = tr(lang, "test_tool.search");
-                let (_, refresh) = hub_edit_with_btn(
-                    ui,
-                    tokens,
-                    &mut self.type_filter,
-                    search_hint,
-                    &refresh_lbl,
-                    ctrl_w,
-                );
-                if refresh && !self.catalog_busy {
-                    self.refresh_catalog(lang);
+                let width = ui.available_width();
+                self.paint_hub_mode_tabs(ui, lang, tokens, width);
+                self.paint_project_combo(ui, lang, tokens, width);
+                let enabled = self.marketplace_enabled;
+                if ui.add_enabled(!self.catalog_busy, egui::Checkbox::new(
+                    &mut self.marketplace_enabled, tr(lang, "test_tool.market_enable"))).changed() {
+                    self.catalog_autoload = false;
+                    self.catalog_status.clear();
+                    self.persist_config();
+                    ui.ctx().request_repaint();
                 }
-
-                egui::CollapsingHeader::new(
-                    RichText::new(tr(lang, "test_tool.market_connect"))
-                        .size(ui_theme::FONT_CAPTION)
-                        .color(tokens.text_muted),
-                )
-                .default_open(self.marketplace_base_url.trim().is_empty())
-                .show(ui, |ui| {
-                    let url_w = ui.available_width().max(1.0);
-                    let url_edit = ui.add(
-                        ui_theme::singleline_sized(&mut self.marketplace_base_url, url_w)
-                            .clip_text(true)
-                            .hint_text("http://127.0.0.1:8787")
-                            .margin(egui::vec2(6.0, 4.0)),
-                    );
-                    if url_edit.lost_focus() {
-                        self.persist_config();
+                if enabled != self.marketplace_enabled { return; }
+                if enabled {
+                    if self.paint_search(ui, lang, tokens, !self.catalog_busy) { self.refresh_catalog(lang); }
+                } else {
+                    ui.add(ui_theme::singleline_sized(&mut self.market_filter, width).hint_text(tr(lang, "test_tool.search")));
+                    if !self.market_filter.is_empty() && ui.link(if zh { "清除搜索" } else { "Clear search" }).clicked() {
+                        self.market_filter.clear();
                     }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            RichText::new(tr(lang, "test_tool.market_channel"))
-                                .size(ui_theme::FONT_CAPTION)
-                                .color(tokens.text_muted),
-                        );
-                        let mut ch = if self.marketplace_channel.trim().is_empty() {
-                            "stable".to_string()
-                        } else {
-                            self.marketplace_channel.clone()
-                        };
-                        let before = ch.clone();
-                        let combo_w = ui.available_width().max(1.0);
-                        egui::ComboBox::from_id_salt("market_channel")
-                            .width(combo_w)
-                            .selected_text(ch.clone())
-                            .show_ui(ui, |ui| {
-                                for c in CHANNELS {
-                                    ui.selectable_value(&mut ch, (*c).to_string(), *c);
-                                }
-                            });
-                        if ch != before {
-                            self.marketplace_channel = ch;
-                            self.persist_config();
-                            self.refresh_catalog(lang);
-                        }
-                    });
-                });
-
-                if !self.catalog_status.is_empty() {
-                    let err = self.catalog_status.to_ascii_lowercase().contains("fail")
-                        || self.catalog_status.contains("错误")
-                        || self.catalog_status.contains("失败")
-                        || self.catalog_status.contains("missing")
-                        || self.catalog_status.contains("E_");
-                    let color = if err {
-                        tokens.stop_bg
-                    } else if self.catalog_busy {
-                        tokens.warning
-                    } else {
-                        tokens.text_muted
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&self.catalog_status)
-                                .size(ui_theme::FONT_CAPTION)
-                                .color(color),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
                 }
-
-                let search = self.type_filter.trim().to_ascii_lowercase();
-                let rows: Vec<(String, String, String, bool, bool)> = self
-                    .catalog
-                    .iter()
-                    .filter(|row| {
-                        if search.is_empty() {
-                            return true;
-                        }
-                        row.id.to_ascii_lowercase().contains(&search)
-                            || row.name.to_ascii_lowercase().contains(&search)
-                            || row.name_zh.to_ascii_lowercase().contains(&search)
-                            || row.type_name.to_ascii_lowercase().contains(&search)
-                    })
-                    .map(|row| {
-                        let title = if matches!(lang, Lang::Zh) && !row.name_zh.is_empty() {
-                            row.name_zh.clone()
-                        } else {
-                            row.name.clone()
-                        };
-                        (
-                            row.id.clone(),
-                            title,
-                            format!("v{} · {}", row.latest_version, row.type_name),
-                            row.installed,
-                            row.has_update(),
-                        )
-                    })
-                    .collect();
-                let selected = self.catalog_selected.clone();
-
                 egui::ScrollArea::vertical()
                     .id_salt("test_tool_market")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_width(ctrl_w);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        if rows.is_empty() {
-                            ui.label(
-                                RichText::new(tr(lang, "test_tool.market_empty"))
-                                    .size(ui_theme::FONT_CAPTION)
-                                    .color(tokens.text_muted),
-                            );
+                        ui.spacing_mut().indent = 12.0;
+                        egui::CollapsingHeader::new(tr(lang, "test_tool.market_connect"))
+                            .default_open(self.marketplace_base_url.trim().is_empty())
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(!self.catalog_busy, |ui| {
+                                    ui.weak(tr(lang, "test_tool.market_url"));
+                                    let url_w = ui.available_width();
+                                    let url = ui.add(ui_theme::singleline_sized(&mut self.marketplace_base_url, url_w)
+                                        .hint_text("http://127.0.0.1:8787"));
+                                    let before = self.marketplace_channel.clone();
+                                    ui.weak(tr(lang, "test_tool.market_channel"));
+                                    egui::ComboBox::from_id_salt("market_channel")
+                                        .width(url_w)
+                                        .selected_text(if before.is_empty() { "stable" } else { &before })
+                                        .show_ui(ui, |ui| {
+                                            for c in CHANNELS {
+                                                ui.selectable_value(&mut self.marketplace_channel, (*c).to_string(), *c);
+                                            }
+                                        });
+                                    if url.changed() || self.marketplace_channel != before {
+                                        // Never auto-fetch an incomplete address while it is being typed.
+                                        self.catalog_autoload = true;
+                                        self.catalog.clear();
+                                        self.catalog_selected = None;
+                                        self.catalog_selected_version = None;
+                                        self.catalog_status.clear();
+                                    }
+                                    if url.lost_focus() || self.marketplace_channel != before {
+                                        self.persist_config();
+                                        if enabled && self.marketplace_channel != before { self.refresh_catalog(lang); }
+                                    }
+                                });
+                            });
+                        if !enabled {
+                            ui.weak(if zh { "仅查看本机已安装的市场插件。" } else { "Showing installed marketplace plugins only." });
                             return;
                         }
-                        let mut clicked: Option<String> = None;
-                        for (id, title, type_ver, installed, update) in &rows {
-                            let is_sel = selected.as_deref() == Some(id.as_str());
-                            let badge_owned;
-                            let badge = if *update {
-                                badge_owned = tr(lang, "test_tool.market_update_badge");
-                                Some((badge_owned.as_str(), tokens.warning))
-                            } else if *installed {
-                                badge_owned = tr(lang, "test_tool.market_installed");
-                                Some((badge_owned.as_str(), tokens.success))
+                        if !self.catalog_status.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&self.catalog_status).small()).truncate())
+                                .on_hover_text(&self.catalog_status);
+                        }
+                        let search = self.market_filter.trim().to_lowercase();
+                        let mut count = 0;
+                        for row in &self.catalog {
+                            if !matches_search(&search, &row.id, &row.name, &row.name_zh, &row.type_name) { continue; }
+                            count += 1;
+                            let title = if zh && !row.name_zh.is_empty() { &row.name_zh } else { &row.name };
+                            let meta = format!("v{} · {}", row.latest_version, row.type_name);
+                            let badge = if row.has_update() {
+                                (tr(lang, "test_tool.market_update_badge"), tokens.warning)
+                            } else if row.installed {
+                                (tr(lang, "test_tool.market_installed"), tokens.success)
                             } else {
-                                badge_owned = tr(lang, "test_tool.market_available");
-                                Some((badge_owned.as_str(), tokens.text_muted))
+                                (tr(lang, "test_tool.market_available"), tokens.text_muted)
                             };
-                            let resp = ui.push_id(id, |ui| {
+                            let resp = ui.push_id(&row.id, |ui| {
                                 let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(ctrl_w, PLUGIN_ROW_H),
-                                    egui::Sense::click(),
-                                );
+                                    egui::vec2(ui.available_width(), PLUGIN_ROW_H), egui::Sense::click());
                                 if ui.is_rect_visible(rect) {
-                                    paint_plugin_row(
-                                        ui,
-                                        tokens,
-                                        rect,
-                                        resp.hovered(),
-                                        is_sel,
-                                        title,
-                                        type_ver,
-                                        badge,
-                                    );
+                                    paint_plugin_row(ui, tokens, rect, resp.hovered() || resp.has_focus(),
+                                        self.catalog_selected.as_ref() == Some(&row.id), title, &meta,
+                                        Some((&badge.0, badge.1)));
                                 }
                                 resp
-                            })
-                            .inner;
-                            if resp.clicked() {
-                                clicked = Some(id.clone());
+                            }).inner;
+                            if resp.on_hover_text(format!("{title}\n{} · {meta}", row.id)).clicked() {
+                                self.catalog_selected_version = Some(row.latest_version.clone());
+                                self.catalog_selected = Some(row.id.clone());
                             }
                         }
-                        if let Some(id) = clicked {
-                            if let Some(row) = self.catalog.iter().find(|r| r.id == id) {
-                                self.catalog_selected_version = Some(row.latest_version.clone());
+                        if count == 0 && !self.catalog_busy {
+                            if self.catalog.is_empty() {
+                                ui.weak(tr(lang, "test_tool.market_empty"));
+                            } else {
+                                ui.weak(if zh { "没有匹配的插件" } else { "No matching plugins" });
                             }
-                            self.catalog_selected = Some(id);
                         }
                     });
             });
     }
 
     fn market_detail_panel(&mut self, ui: &mut egui::Ui, lang: Lang, tokens: &Tokens) {
+        let zh = lang == Lang::Zh;
+        let busy = self.catalog_busy || self.job.is_some() || self.workspace.dirty() || self.workspace.rx.is_some();
+        let search = self.market_filter.trim().to_lowercase();
         Frame::NONE
             .fill(tokens.surface_bg)
-            .stroke(Stroke::new(1.0_f32, tokens.divider))
-            .corner_radius(CornerRadius::same(ui_theme::RADIUS_CARD))
-            .inner_margin(Margin::symmetric(6, 6))
+            .corner_radius(ui_theme::RADIUS_CARD)
+            .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 6.0);
-
-                let Some(id) = self.catalog_selected.clone() else {
-                    ui.label(
-                        RichText::new(tr(lang, "test_tool.market_select_hint"))
-                            .size(ui_theme::FONT_CAPTION)
-                            .color(tokens.text_muted),
-                    );
-                    return;
-                };
-                let Some(row) = self.catalog.iter().find(|r| r.id == id).cloned() else {
-                    ui.label(tr(lang, "test_tool.market_empty"));
-                    return;
-                };
-                let title = if matches!(lang, Lang::Zh) && !row.name_zh.is_empty() {
-                    row.name_zh.clone()
-                } else {
-                    row.name.clone()
-                };
-                let update_available = row.has_update();
-                let busy = self.catalog_busy || self.job.is_some();
-
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&title)
-                                .size(ui_theme::FONT_TITLE)
-                                .strong()
-                                .color(tokens.text_primary),
-                        )
-                        .truncate()
-                        .selectable(false),
-                    );
-                    let (pill, color) = if update_available {
-                        (tr(lang, "test_tool.market_update_badge"), tokens.warning)
-                    } else if row.installed {
-                        (tr(lang, "test_tool.market_installed"), tokens.success)
-                    } else {
-                        (tr(lang, "test_tool.market_available"), tokens.text_muted)
-                    };
-                    ui.label(
-                        RichText::new(pill)
-                            .size(ui_theme::FONT_CAPTION)
-                            .color(color),
-                    );
-                });
-                ui.label(
-                    RichText::new(format!("v{} · {}", row.latest_version, row.id))
-                        .size(ui_theme::FONT_CAPTION)
-                        .color(tokens.text_muted),
-                );
-
-                let body_h = ui.available_height().max(120.0);
-                let body_w = ui.available_width();
-                let gap = RUNNER_SPLIT_GAP * 2.0;
-                let cfg_w = if body_w < CONFIG_MIN_W + OUTPUT_MIN_W + gap {
-                    (body_w * 0.48).max(160.0)
-                } else {
-                    (body_w * CONFIG_FRAC).clamp(CONFIG_MIN_W, body_w - OUTPUT_MIN_W - gap)
-                };
-
-                ui.horizontal(|ui| {
-                    ui.set_min_height(body_h);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(cfg_w, body_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_min_height(body_h);
-                            ui.set_max_width(cfg_w);
-                            ui.spacing_mut().item_spacing.y = 8.0;
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                egui::ScrollArea::vertical().id_salt("hub_market_detail")
+                    .auto_shrink([false, false]).show(ui, |ui| {
+                        if !self.marketplace_enabled {
+                            ui.heading(if zh { "插件市场已关闭" } else { "Marketplace is off" });
+                            ui.weak(if zh { "启用后将连接配置的服务器获取目录。" } else {
+                                "Enabling the marketplace connects to the configured catalog server."
+                            });
+                            ui.separator();
+                            ui.strong(if zh { "本机已安装" } else { "Installed locally" });
+                            let mut open = None;
+                            let mut uninstall = None;
+                            let mut count = 0;
+                            for p in self.plugins.iter().filter(|p| p.source == "marketplace") {
+                                if !matches_search(&search, &p.id, &p.name, &p.name_zh, &p.type_name) { continue; }
+                                count += 1;
+                                ui.label(plugin_title(p, lang));
+                                ui.weak(format!("{}  ·  v{}", p.id, p.version));
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(tr(lang, "test_tool.market_open_plugins")).clicked() {
+                                        open = Some(p.id.clone());
+                                    }
+                                    if ui.add_enabled(!busy, egui::Button::new(tr(lang, "test_tool.market_uninstall")))
+                                        .on_hover_text(tr(lang, "test_tool.uninstall_help")).clicked() {
+                                        uninstall = Some(p.id.clone());
+                                    }
+                                });
+                            }
+                            if count == 0 {
+                                ui.weak(match (zh, search.is_empty()) {
+                                    (true, true) => "尚未安装市场插件", (false, true) => "No marketplace plugins installed",
+                                    (true, false) => "没有匹配的插件", (false, false) => "No matching plugins",
+                                });
+                            }
+                            if let Some(id) = open {
+                                self.select_plugin(id);
+                                if self.selection_hidden() { self.type_filter.clear(); }
+                                self.hub_mode = HubMode::Plugins;
+                            }
+                            if let Some(id) = uninstall {
+                                self.uninstall_marketplace_plugin(&id, lang);
+                            }
+                        } else if let Some(row) = self.catalog.iter().find(|r| {
+                            self.catalog_selected.as_ref() == Some(&r.id)
+                                && matches_search(&search, &r.id, &r.name, &r.name_zh, &r.type_name)
+                        }).cloned() {
+                            let title = if zh && !row.name_zh.is_empty() { &row.name_zh } else { &row.name };
+                            ui.add(egui::Label::new(RichText::new(title).strong().size(ui_theme::FONT_SECTION))
+                                .truncate()).on_hover_text(title);
+                            ui.weak(format!("{}  ·  v{}  ·  {}", row.id, row.latest_version, row.channel));
                             if !row.publisher.is_empty() {
-                                ui.label(
-                                    RichText::new(&row.publisher)
-                                        .size(ui_theme::FONT_CAPTION)
-                                        .color(tokens.text_muted),
-                                );
+                                ui.label(format!("{}  ·  {}", tr(lang, "test_tool.market_publisher"), row.publisher));
                             }
-                            if !row.description.is_empty() {
-                                ui.label(
-                                    RichText::new(&row.description)
-                                        .size(ui_theme::FONT_BODY)
-                                        .color(tokens.text_primary),
-                                );
-                            }
-                            ui.add_space(4.0);
-
-                            let primary = if update_available {
-                                tr(lang, "test_tool.market_update")
-                                    .replace("{version}", &row.latest_version)
-                            } else if row.installed {
-                                tr(lang, "test_tool.market_open_plugins")
-                            } else {
-                                tr(lang, "test_tool.market_install")
-                            };
-                            let primary_w = text_btn_w(ui, &primary).max(72.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if ui_theme::primary_btn_sized_enabled(
-                                    ui,
-                                    tokens,
-                                    primary,
-                                    egui::vec2(primary_w, ui_theme::CTRL_H),
-                                    !busy || (row.installed && !update_available),
-                                )
-                                .clicked()
-                                {
-                                    if row.installed && !update_available {
-                                        self.selected = Some(row.id.clone());
-                                        self.load_param_defaults_for_selection();
+                            ui.horizontal_wrapped(|ui| {
+                                let update = row.has_update();
+                                let open = row.installed && !update;
+                                let primary = tr(lang, if update { "test_tool.market_update" } else if open {
+                                    "test_tool.market_open_plugins"
+                                } else { "test_tool.market_install" });
+                                if ui_theme::primary_btn_sized_enabled(ui, tokens, primary,
+                                    egui::vec2(100.0, ui_theme::CTRL_H), open || !busy).clicked() {
+                                    if open {
+                                        self.select_plugin(row.id.clone());
                                         self.hub_mode = HubMode::Plugins;
-                                    } else if !busy {
-                                        self.catalog_selected_version =
-                                            Some(row.latest_version.clone());
+                                    } else {
+                                        self.catalog_selected_version = Some(row.latest_version.clone());
                                         self.install_selected_catalog_plugin(lang);
                                     }
                                 }
-                                if row.installed
-                                    && ui_theme::ghost_btn_sized_enabled(
-                                        ui,
-                                        tokens,
-                                        tr(lang, "test_tool.market_uninstall"),
-                                        egui::vec2(64.0, ui_theme::CTRL_H),
-                                        !busy,
-                                    )
-                                    .clicked()
-                                    && !busy
-                                {
+                                if row.installed && ui.add_enabled(!busy, egui::Button::new(tr(lang, "test_tool.market_uninstall")))
+                                    .on_hover_text(tr(lang, "test_tool.uninstall_help")).clicked() {
                                     self.uninstall_selected_catalog_plugin(lang);
                                 }
                             });
-                        },
-                    );
-                    ui.add_space(RUNNER_SPLIT_GAP);
-                    let div_x = ui.cursor().left();
-                    let div_y = ui.max_rect().y_range();
-                    ui.painter()
-                        .vline(div_x, div_y, Stroke::new(1.0_f32, tokens.divider));
-                    ui.add_space(RUNNER_SPLIT_GAP + 1.0);
-                    let out_avail = ui.available_width().max(120.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(out_avail, body_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_min_height(body_h);
-                            ui.set_min_width(out_avail);
-                            self.paint_runner_output(ui, lang, tokens);
-                        },
-                    );
-                });
+                            if !row.description.is_empty() { ui.label(&row.description); }
+                        } else {
+                            ui.label(tr(lang, "test_tool.market_select_hint"));
+                        }
+                        ui.separator();
+                        if !self.catalog_status.is_empty() {
+                            ui.add(egui::Label::new(&self.catalog_status).wrap().selectable(true));
+                        }
+                        ui.collapsing(if zh { "市场操作记录" } else { "Marketplace activity" }, |ui| {
+                            if self.market_log.is_empty() {
+                                ui.weak(tr(lang, "test_tool.market_log_empty"));
+                            } else {
+                                if ui.button(if zh { "复制记录" } else { "Copy activity" }).clicked() {
+                                    ui.ctx().copy_text(self.market_log.clone());
+                                }
+                                ui.add(egui::Label::new(RichText::new(&self.market_log).monospace()).wrap().selectable(true));
+                            }
+                        });
+                    });
             });
     }
 
@@ -3075,34 +2976,31 @@ impl TestToolPanel {
         // job ownership. No network review may commit in between.
         let _monitor_update = self.monitor_source_lease.begin_update();
         self.ai_summary_dirty=true;
-        if self.job.is_some() {
+        if self.job.is_some() || self.market_mutating {
             return Err(tr(lang, "test_tool.status_busy"));
         }
+        self.last_result=None;
+        self.report_request=None;
         let plugin = self
             .selected_plugin()
             .cloned()
             .ok_or_else(|| tr(lang, "test_tool.select_hint"))?;
-        if !plugin
-            .id
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-            || !plugin
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        {
+        if !discovery::valid_id(&plugin.id) {
             return Err(format!("invalid plugin id: {}", plugin.id));
         }
-
-        if plugin.configure { self.workspace_run_gate(self.preflight_only)?; }
-        for param in &plugin.params {
-            if param.widget == "line_triggers" {
-                line_trigger_editor::validate(
-                    self.param_values.get(&param.name).map(String::as_str).unwrap_or(""), lang,
-                )?;
-            }
+        let lifecycle = if self.preflight_only { "preflight" } else { "run" };
+        if !plugin.supports(lifecycle) {
+            return Err(format!("PLUGIN.UNSUPPORTED_LIFECYCLE: {} / {lifecycle}", plugin.id));
         }
+        if let Some(issue) = self.form_issue(lang) {
+            return Err(issue);
+        }
+        if plugin.configure { self.workspace_run_gate(self.preflight_only)?; }
+        let manifest_path = plugin.dir.join("plugin.json");
+        // Avoid creating projects or overlays for stale selections. The runner
+        // checks its merged candidate again in case a different source now wins.
+        wiparse_core::update::verify_file_sha256(&manifest_path, &plugin.manifest_sha256)
+            .map_err(|err| format!("PLUGIN.SOURCE_CHANGED: {}: {err}", manifest_path.display()))?;
         let runner = project_path("test-tools/runner.mjs");
         if !runner.is_file() {
             return Err(format!(
@@ -3121,12 +3019,11 @@ impl TestToolPanel {
             runner.display().to_string(),
             "--plugin".into(),
             plugin.id.clone(),
+            "--expected-manifest".into(),
+            manifest_path.display().to_string(),
+            plugin.manifest_sha256.clone(),
             "--lifecycle".into(),
-            if self.preflight_only {
-                "preflight".into()
-            } else {
-                "run".into()
-            },
+            lifecycle.into(),
         ];
         let cli = resolve_command(self.cli_path.trim());
         if !cli.is_empty() {
@@ -3171,17 +3068,19 @@ impl TestToolPanel {
         }
 
         let (stop_file, status_file) = self.resolve_runtime_paths();
-        if let Some(ref sf) = stop_file {
-            let _ = fs::remove_file(sf);
+        // Only an explicit new run acknowledges a previous stop request.
+        if !self.preflight_only {
+            if let Some(ref sf) = stop_file {
+                let _ = fs::remove_file(sf);
+            }
         }
 
         let banner = format!(
-            "\n—— run {} ({}) ——\n$ {} {}\n",
-            plugin.id,
-            plugin.type_name,
-            node,
-            args.join(" ")
+            "\n—— {} {} ({}) · {} ——\n",
+            if self.preflight_only { "preflight" } else { "run" },
+            plugin.id, plugin.version, test_id
         );
+        self.bind_output(&plugin, &test_id);
         self.append_log(LogKind::System, &banner);
         self.loop_hint.clear();
         self.loop_hud = LoopHud::default();
@@ -3190,6 +3089,12 @@ impl TestToolPanel {
         // Pass it to the runner before spawning so the artifact manifest can
         // associate its reports with the exact process acknowledged to the agent.
         let host_run_id = uuid::Uuid::new_v4().to_string();
+
+        if !self.preflight_only {
+            let target=ReportLink::new_run(self, &plugin.id, &test_id, &host_run_id);
+            args.splice(1..1,["--stamp".to_owned(),target.stamp.clone()]);
+            self.last_result=Some(target);
+        }
         let mut child = Command::new(&node);
         child
             .args(&args)
@@ -3213,44 +3118,42 @@ impl TestToolPanel {
             }
         };
 
-        let (tx, rx) = mpsc::channel::<LogLine>();
+        #[cfg(windows)]
+        let tree = PluginTree::attach(&child).map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.monitor_test_active.store(false, std::sync::atomic::Ordering::Release);
+            drop_overlay_file(overlay_file.as_deref());
+            format!("Could not supervise plugin process: {error}")
+        })?;
+        let (tx, rx) = mpsc::sync_channel(32);
         if let Some(out) = child.stdout.take() {
-            let txo = tx.clone();
-            thread::spawn(move || {
-                let reader = BufReader::new(out);
-                for line in reader.lines().flatten() {
-                    let _ = txo.send(LogLine {
-                        kind: LogKind::Stdout,
-                        text: line + "\n",
-                    });
-                }
-            });
+            let tx = tx.clone();
+            thread::spawn(move || read_plugin_output(out, LogKind::Stdout, tx));
         }
         if let Some(err) = child.stderr.take() {
-            let txe = tx.clone();
-            thread::spawn(move || {
-                let reader = BufReader::new(err);
-                for line in reader.lines().flatten() {
-                    let _ = txe.send(LogLine {
-                        kind: LogKind::Stderr,
-                        text: line + "\n",
-                    });
-                }
-            });
+            let tx = tx.clone();
+            thread::spawn(move || read_plugin_output(err, LogKind::Stderr, tx));
         }
         drop(tx);
 
         self.agent_exit_code=None;
         self.job = Some(RunningJob {
             agent_run_id: host_run_id,
+            #[cfg(windows)]
+            _tree: tree,
+            exited_at: None,
             child,
             rx,
             plugin_id: plugin.id.clone(),
+            manifest_path,
+            manifest_sha256: plugin.manifest_sha256.clone(),
             test_id,
             stop_file,
             status_file,
             last_status_read: Instant::now() - Duration::from_secs(1),
             last_status_mtime: None,
+            status_read: None,
             kill_after: None,
             wait_error_reported: false,
             stop_requested: false,
@@ -3281,20 +3184,24 @@ impl TestToolPanel {
                     job.kill_after = None;
                 }
             }
-            loop {
+            let mut disconnected = false;
+            for _ in 0..16 {
                 match job.rx.try_recv() {
                     Ok(line) => pending.push(line),
                     Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Disconnected) => { disconnected = true; break; }
                 }
             }
             match job.child.try_wait() {
                 Ok(Some(status)) => {
                     let id = job.plugin_id.clone();
-                    while let Ok(line) = job.rx.try_recv() {
-                        pending.push(line);
+                    let elapsed = job.exited_at.get_or_insert_with(Instant::now).elapsed();
+                    if disconnected || elapsed >= Duration::from_secs(2) {
+                        if !disconnected {
+                            pending.push(LogLine {kind: LogKind::System, text: "Plugin exited; output drain timed out, tail may be incomplete.\n".into()});
+                        }
+                        finished = Some((id, status));
                     }
-                    finished = Some((id, status));
                 }
                 Ok(None) => { wait_recovered = job.wait_error_reported; job.wait_error_reported = false; }
                 Err(e) => {
@@ -3302,22 +3209,27 @@ impl TestToolPanel {
                 }
             }
 
-            // Throttle status-file IO: every 400ms, and only when mtime changes.
-            if let Some(ref path) = job.status_file {
-                if job.last_status_read.elapsed() >= Duration::from_millis(400) {
-                    job.last_status_read = Instant::now();
-                    let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-                    let changed = match (mtime, job.last_status_mtime) {
-                        (Some(a), Some(b)) => a != b,
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                    if changed {
-                        job.last_status_mtime = mtime;
-                        if let Ok(text) = fs::read_to_string(path) {
-                            status_snapshot = Some(text);
+            if let Some(rx) = &job.status_read {
+                match rx.try_recv() {
+                    Ok(read) => {
+                        job.last_status_mtime = read.modified;
+                        match read.content {
+                            Ok(text) => status_snapshot = text,
+                            Err(error) => pending.push(LogLine { kind: LogKind::System, text: format!("Plugin status: {error}\n") }),
                         }
+                        job.status_read = None;
                     }
+                    Err(TryRecvError::Disconnected) => job.status_read = None,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            if job.status_read.is_none() && job.last_status_read.elapsed() >= Duration::from_millis(400) {
+                if let Some(path) = job.status_file.clone() {
+                    job.last_status_read = Instant::now();
+                    let previous = job.last_status_mtime;
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    job.status_read = Some(rx);
+                    thread::spawn(move || { let _ = tx.send(read_plugin_status(&path, previous)); });
                 }
             }
         }
@@ -3438,7 +3350,6 @@ impl TestToolPanel {
                 let left = deadline.saturating_duration_since(Instant::now()).as_secs();
                 tr(lang, "test_tool.stop_grace").replace("{secs}", &left.to_string())
             } else { "Stop already requested; waiting for process status".into() };
-            drop(job);
             self.append_log(LogKind::System, &format!("—— {line} ——\n"));
             return;
         }
@@ -3461,6 +3372,9 @@ impl TestToolPanel {
                         runner.display().to_string(),
                         "--plugin".into(),
                         job.plugin_id.clone(),
+                        "--expected-manifest".into(),
+                        job.manifest_path.display().to_string(),
+                        job.manifest_sha256.clone(),
                         "--lifecycle".into(),
                         "stop".into(),
                         "--data-root".into(),
@@ -3494,6 +3408,7 @@ impl TestToolPanel {
 
     fn append_log(&mut self, kind: LogKind, text: &str) {
         self.ai_summary_dirty=true;
+        self.forms.log_cache = None;
         let prefix = match kind {
             LogKind::Stdout => "",
             LogKind::Stderr => "[err] ",
@@ -3580,7 +3495,9 @@ impl Drop for TestToolPanel {
                 let _ = fs::write(stop, b"host exit\n");
             }
             let _ = job.child.kill();
-            let _ = job.child.wait();
+            if job.child.try_wait().ok().flatten().is_none() {
+                let _ = thread::Builder::new().name("plugin-reap".into()).spawn(move || { let _ = job.child.wait(); });
+            }
         }
     }
 }
@@ -3782,18 +3699,20 @@ fn paint_advanced_toggle(ui: &mut egui::Ui, tokens: &Tokens, lang: Lang, open: b
     ui.add_space(4.0);
     let w = ui.available_width().max(1.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, FORM_SECTION_H + 2.0), egui::Sense::click());
-    let mark = if open { "▾" } else { "▸" };
-    let text = format!("{}  {}", mark, tr(lang, "test_tool.param_advanced"));
+    let text = tr(lang, "test_tool.param_advanced");
     let color = if resp.hovered() {
         tokens.text_primary
     } else {
         tokens.text_muted
     };
+    let center = egui::pos2(rect.left()+6.0,rect.center().y);
+    let chevron = if open { [(-4.,-2.),(0.,2.),(4.,-2.)] } else { [(-2.,-4.),(2.,0.),(-2.,4.)] };
+    ui.painter_at(rect).add(egui::Shape::line(chevron.map(|(x,y)| center+egui::vec2(x,y)).to_vec(),Stroke::new(1.5_f32,color)));
     ui.painter_at(rect).text(
-        egui::pos2(rect.min.x, rect.center().y),
+        egui::pos2(rect.left()+18.0, rect.center().y),
         Align2::LEFT_CENTER,
         text,
-        FontId::proportional(ui_theme::FONT_CAPTION),
+        FontId::proportional(ui_theme::FONT_BODY),
         color,
     );
     resp.clicked()
@@ -3807,18 +3726,21 @@ fn paint_host_path_field(
     value: &mut String,
     hint: &str,
 ) -> bool {
-    ui.label(
-        RichText::new(tr(lang, key))
-            .size(ui_theme::FONT_CAPTION)
-            .color(tokens.text_muted),
-    );
-    let r = ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(ui.available_width())
-            .hint_text(hint)
-            .margin(egui::vec2(6.0, 3.0)),
-    );
-    r.lost_focus()
+    ui.label(RichText::new(tr(lang, key)).size(ui_theme::FONT_CAPTION).color(tokens.text_muted));
+    // Don't change the active project root or probe a partial path on every keystroke.
+    let id = ui.make_persistent_id(key);
+    let mut draft = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| value.clone());
+    let r = ui.add(ui_theme::singleline_sized(&mut draft, ui.available_width()).hint_text(hint));
+    if r.lost_focus() {
+        ui.data_mut(|d| d.remove::<String>(id));
+        if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && draft != *value {
+            *value = draft;
+            return true;
+        }
+    } else if r.changed() {
+        ui.data_mut(|d| d.insert_temp(id, draft));
+    }
+    false
 }
 
 /// Text field clipped to `rect`. `desired_width` + margin must not spill out.
@@ -3934,6 +3856,15 @@ fn hub_edit_with_btn(
     (edit, clicked)
 }
 
+fn matches_search(search: &str, id: &str, name: &str, name_zh: &str, kind: &str) -> bool {
+    search.is_empty() || [id, name, name_zh, kind].iter()
+        .any(|field| field.to_lowercase().contains(search))
+}
+
+fn plugin_title(p: &PluginInfo, lang: Lang) -> &str {
+    if lang == Lang::Zh && !p.name_zh.is_empty() { &p.name_zh } else { &p.name }
+}
+
 fn paint_plugin_row(
     ui: &egui::Ui,
     tokens: &Tokens,
@@ -3945,9 +3876,9 @@ fn paint_plugin_row(
     badge: Option<(&str, egui::Color32)>,
 ) {
     let fill = if selected {
-        tokens.accent.linear_multiply(0.18)
+        tokens.accent_soft
     } else if hovered {
-        tokens.accent.linear_multiply(0.08)
+        tokens.button_hover
     } else {
         egui::Color32::TRANSPARENT
     };
@@ -3955,34 +3886,29 @@ fn paint_plugin_row(
     painter.rect_filled(rect, CornerRadius::same(6), fill);
     let inner = rect.shrink2(egui::vec2(8.0, 6.0));
     let clip = ui.painter_at(inner);
-    let title_c = if selected {
-        tokens.accent
-    } else {
-        tokens.text_primary
-    };
-    if let Some((text, color)) = badge {
-        clip.text(
-            egui::pos2(inner.max.x, inner.min.y + 1.0),
-            Align2::RIGHT_TOP,
-            text,
-            FontId::proportional(ui_theme::FONT_CAPTION),
-            color,
-        );
+    if selected {
+        painter.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(1.,4.),
+            egui::vec2(3.,rect.height()-8.)), 2, tokens.accent);
     }
-    clip.text(
-        egui::pos2(inner.min.x, inner.min.y + 1.0),
-        Align2::LEFT_TOP,
-        title,
-        FontId::proportional(ui_theme::FONT_BODY),
-        title_c,
-    );
-    clip.text(
-        egui::pos2(inner.min.x, inner.max.y - 1.0),
-        Align2::LEFT_BOTTOM,
-        type_ver,
-        FontId::proportional(ui_theme::FONT_CAPTION),
-        tokens.text_muted,
-    );
+    let caption = FontId::proportional(ui_theme::FONT_CAPTION);
+    let draw = |at: egui::Pos2, text: &str, width: f32, font, color| {
+        let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap.max_width = width.max(1.);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        clip.galley(at, galley, color);
+    };
+    draw(inner.min, title, inner.width(), FontId::proportional(ui_theme::FONT_BODY), tokens.text_primary);
+    let mut meta_width = inner.width();
+    let y = inner.bottom() - caption.size - 2.;
+    if let Some((text, color)) = badge {
+        let bounds = clip.text(egui::pos2(inner.right(), y), Align2::RIGHT_TOP, text, caption.clone(), color);
+        meta_width = bounds.left() - inner.left() - 5.;
+    }
+    if meta_width > caption.size {
+        draw(egui::pos2(inner.left(), y), type_ver, meta_width, caption, tokens.text_muted);
+    }
 }
 
 fn hub_log_layout_job(log: &str, tokens: &Tokens, wrap_w: f32) -> LayoutJob {
@@ -4178,23 +4104,25 @@ fn node_resolves(raw: &str) -> bool {
     false
 }
 
-fn host_paths_unhealthy(node: &str, cli: &str, data_root: &str) -> bool {
+fn host_path_issues(node: &str, cli: &str, data_root: &str) -> Vec<&'static str> {
+    let mut issues = Vec::new();
     if !node_resolves(node) {
-        return true;
+        issues.push("test_tool.node_path");
     }
     let cli = cli.trim();
-    if cli.is_empty() {
-        if !Path::new(&default_cli_path()).is_file() {
-            return true;
-        }
-    } else if !Path::new(cli).is_file() && !resolve_dir(cli).is_file() {
-        return true;
+    let cli_ok = if cli.is_empty() {
+        Path::new(&default_cli_path()).is_file()
+    } else {
+        Path::new(cli).is_file() || resolve_dir(cli).is_file()
+    };
+    if !cli_ok {
+        issues.push("test_tool.cli_path");
     }
     let root = data_root.trim();
     if !root.is_empty() && root != "." && !resolve_dir(root).is_dir() {
-        return true;
+        issues.push("test_tool.data_root");
     }
-    false
+    issues
 }
 
 fn default_cli_path() -> String {
@@ -4222,76 +4150,10 @@ fn default_cli_path() -> String {
     }
 }
 
-fn scan_plugins(root: &Path) -> Vec<PluginInfo> {
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(root) else {
-        return out;
-    };
-    for ent in entries.flatten() {
-        let path = ent.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if let Some(info) = read_plugin_info(&path) {
-            out.push(info);
-        }
-    }
-    out.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
-    out
-}
-
-fn scan_marketplace_active_plugins(marketplace_root: &Path) -> Vec<PluginInfo> {
-    let mut out = Vec::new();
-    let registry = marketplace_root.join("registry.json");
-    let Ok(text) = fs::read_to_string(&registry) else {
-        return out;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return out;
-    };
-    let Some(plugins) = v.get("plugins").and_then(|x| x.as_object()) else {
-        return out;
-    };
-    for (_id, entry) in plugins {
-        let Some(active) = entry.get("active").and_then(|x| x.as_str()) else {
-            continue;
-        };
-        let dir = entry
-            .get("versions")
-            .and_then(|vers| vers.get(active))
-            .and_then(|ver| ver.get("dir"))
-            .and_then(|d| d.as_str())
-            .map(PathBuf::from);
-        let Some(dir) = dir else {
-            continue;
-        };
-        if let Some(mut info) = read_plugin_info(&dir) {
-            info.source = "marketplace".into();
-            out.push(info);
-        }
-    }
-    out
-}
-
-fn read_plugin_info(path: &Path) -> Option<PluginInfo> {
-    let manifest = path.join("plugin.json");
-    if !manifest.is_file() {
-        return None;
-    }
-    let text = fs::read_to_string(&manifest).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let id = v
-        .get("id")
-        .and_then(|x| x.as_str())
-        .unwrap_or_else(|| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("plugin")
-        })
-        .to_owned();
-    if id.trim().is_empty() {
-        return None;
-    }
+fn read_plugin_info(path: &Path) -> Result<PluginInfo, String> {
+    let text = fs::read_to_string(path.join("plugin.json")).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("JSON: {e}"))?;
+    let (id, name, type_name, report_name, capabilities) = discovery::manifest_fields(&v)?;
     let params: Vec<PluginParam> = v
         .get("params")
         .and_then(|x| x.as_array())
@@ -4354,44 +4216,22 @@ fn read_plugin_info(path: &Path) -> Option<PluginInfo> {
                 .collect()
         })
         .unwrap_or_default();
-    let report_name = {
-        let mut r = v
-            .get("report_name")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        if r.is_empty() {
-            if let Some(p) = params.iter().find(|x| x.name == "file_prefix") {
-                r = p.default.trim().to_owned();
-            }
-        }
-        r
-    };
-    Some(PluginInfo {
-        id: id.clone(),
-        name: v
-            .get("name")
-            .and_then(|x| x.as_str())
-            .unwrap_or(&id)
-            .to_owned(),
+    Ok(PluginInfo {
+        id: id.to_owned(),
+        name: name.to_owned(),
         name_zh: v
             .get("name_zh")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_owned(),
-        report_name,
+        report_name: report_name.trim().to_owned(),
         report_name_zh: v
             .get("report_name_zh")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .trim()
             .to_owned(),
-        type_name: v
-            .get("type")
-            .and_then(|x| x.as_str())
-            .unwrap_or("custom")
-            .to_owned(),
+        type_name: type_name.to_owned(),
         version: v
             .get("version")
             .and_then(|x| x.as_str())
@@ -4416,7 +4256,9 @@ fn read_plugin_info(path: &Path) -> Option<PluginInfo> {
         source: "bundled".into(),
         params,
         outputs: wiparse_core::project::OutputSpec::from_plugin_json(&v),
-        configure: v["capabilities"].as_array().is_some_and(|a|a.iter().any(|c|c=="configure")),
+        configure: capabilities.iter().any(|c| c == "configure"),
+        capabilities,
+        manifest_sha256: wiparse_core::update::hex_sha256(text.as_bytes()),
     })
 }
 
@@ -4871,6 +4713,60 @@ mod layout_regressions {
     use super::*;
 
     #[test]
+    fn hub_search_and_disabled_market_never_expose_hidden_actions() {
+        let mut cfg = AppConfig::default();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        cfg.apps.test_tool.plugins_dir = root.join("test-tools/plugins").display().to_string();
+        cfg.apps.test_tool.data_root = root.join("tmp/hub-layout-local").display().to_string();
+        cfg.apps.test_tool.marketplace.enabled = false;
+        let mut panel = TestToolPanel::new(&cfg);
+        panel.select_plugin("example-smoke".into());
+        panel.pending_station_merge = false;
+        let target = panel.plugins.iter_mut().find(|p| p.id == "example-smoke").unwrap();
+        target.capabilities = vec!["run".into()];
+        target.name = "Long and descriptive title for an offline plugin ".repeat(5);
+        target.name_zh = "本地测试插件的长名称".repeat(10);
+        for (lang, light, width) in [
+            (Lang::Zh, true, 640.0), (Lang::Zh, false, 1280.0),
+            (Lang::En, false, 640.0), (Lang::En, true, 1280.0),
+        ] {
+            let ctx = egui::Context::default();
+            crate::fonts::install_cjk_fonts(&ctx);
+            let tokens = ui_theme::apply_theme(&ctx, light);
+            let labels = |panel: &mut TestToolPanel| {
+                let output = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 680.0))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| panel.ui(ui, lang, &tokens, &[]));
+                });
+                output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            panel.hub_mode = HubMode::Plugins;
+            panel.type_filter = "  EXAMPLE-SMOKE ".into();
+            assert!(!panel.selection_hidden());
+            let shown = labels(&mut panel);
+            assert!(shown.contains(&tr(lang, "test_tool.run")));
+            assert!(!shown.contains(&tr(lang, "test_tool.preflight")));
+            panel.type_filter = "no such plugin".into();
+            assert!(panel.selection_hidden());
+            let hidden = labels(&mut panel);
+            assert!(!hidden.contains(&tr(lang, "test_tool.run")));
+            assert!(hidden.iter().any(|s| s == if lang == Lang::Zh { "清除搜索" } else { "Clear search" }));
+            assert_eq!(panel.selected.as_deref(), Some("example-smoke"));
+            panel.hub_mode = HubMode::Market;
+            assert!(panel.market_filter.is_empty());
+            let offline = labels(&mut panel);
+            assert!(!offline.contains(&tr(lang, "test_tool.market_install")));
+            assert!(!panel.marketplace_enabled && !panel.catalog_autoload && panel.market_job.is_none());
+            assert!(panel.job.is_none());
+        }
+    }
+
+    #[test]
     fn runner_sections_and_parameter_controls_never_overlap() {
         for width in [120.0, 180.0, 240.0, 360.0, 575.0, 800.0, 1200.0] {
             let body = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(width, 400.0));
@@ -5043,16 +4939,21 @@ impl TestToolPanel{
  fn agent_preflight_fingerprint(&self)->String {
      let mut devices: Vec<_> = self.live_devices.iter().map(|device| (&device.device_id, &device.session_id, &device.resource, &device.serial)).collect();
      devices.sort();
-     wiparse_core::update::hex_sha256(format!("{}:{:?}:{:?}",self.agent_identity(),self.extra_args,devices).as_bytes())
+     let source = self.selected_plugin().map(|p| (&p.dir, &p.manifest_sha256));
+     wiparse_core::update::hex_sha256(format!("{}:{:?}:{:?}:{source:?}",self.agent_identity(),self.extra_args,devices).as_bytes())
  }
  pub(crate) fn agent_job_key(&self)->Option<String>{self.job.as_ref().map(|job|job.agent_run_id.clone())}
  pub(crate) fn agent_cases(&self,params:&serde_json::Value)->serde_json::Value{serde_json::json!({"ok":true,"data":self.workspace.agent_cases(params["offset"].as_u64().unwrap_or(0) as usize,params["limit"].as_u64().unwrap_or(10).min(20) as usize)})}
  pub(crate) fn agent_start(&mut self,preflight:bool)->crate::backend::InvokeReply{
      let Some(id)=self.selected.clone()else{return crate::backend::invoke_err("testing.run","请先在集成测试中选择并配置插件")};
      if self.job.is_some(){return crate::backend::invoke_err("testing.run","已有测试正在运行")}
+     let params = serde_json::json!({"id":id,"lifecycle":if preflight{"preflight"}else{"run"}});
+     if let Err(err) = self.api_run_target(&params) {
+         return crate::backend::invoke_err("testing.run", &err);
+     }
      let fingerprint=self.agent_preflight_fingerprint();
      if preflight { self.agent_preflight_attestation=None; self.agent_preflight_pending=None; }
-     let result=self.api_run(&serde_json::json!({"id":id,"lifecycle":if preflight{"preflight"}else{"run"}}));
+     let result=self.api_run(&params);
      if preflight && result.ok { if let Some(key)=self.agent_job_key(){self.agent_preflight_pending=Some((key,fingerprint));} }
      result
  }
@@ -5072,5 +4973,33 @@ impl TestToolPanel{
      self.workspace_run_gate(false)
  }
  pub(crate) fn agent_run_status(&self)->serde_json::Value{self.published_run_status.clone()}
- fn build_agent_run_status(&self)->serde_json::Value{serde_json::json!({"running":self.job.is_some(),"run_id":self.agent_job_key(),"process_state_unknown":self.job.as_ref().is_some_and(|job|job.wait_error_reported),"stop_requested":self.job.as_ref().is_some_and(|job|job.stop_requested),"force_stop_error":self.job.as_ref().and_then(|job|job.force_stop_error.as_deref()),"process_exit_code":self.agent_exit_code,"completed_run_identity":self.agent_finished_key,"status":self.status,"project":self.effective_project_id(),"plugin":self.selected,"workspace":self.workspace.ai_brief(),"log_tail":self.log.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>()})}
+ fn build_agent_run_status(&self)->serde_json::Value{serde_json::json!({"running":self.job.is_some(),"run_id":self.agent_job_key(),"process_state_unknown":self.job.as_ref().is_some_and(|job|job.wait_error_reported),"stop_requested":self.job.as_ref().is_some_and(|job|job.stop_requested),"force_stop_error":self.job.as_ref().and_then(|job|job.force_stop_error.as_deref()),"process_exit_code":self.agent_exit_code,"completed_run_identity":self.agent_finished_key,"status":self.status,"project":self.effective_project_id(),"plugin":self.selected,"workspace":self.workspace.ai_brief(),"output_owner":self.output_owner,"log_tail":self.log.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>()})}
+}
+
+#[cfg(test)]
+#[test]
+fn opening_local_plugins_respects_disabled_catalog() {
+    let mut cfg = AppConfig::default();
+    cfg.apps.test_tool.marketplace.enabled = false;
+    cfg.apps.test_tool.marketplace.base_url = "http://127.0.0.1:1".into();
+    let mut panel = TestToolPanel::new(&cfg);
+    let ctx = egui::Context::default();
+    let tokens = crate::theme::apply_theme(&ctx, false);
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| panel.ui(ui, Lang::En, &tokens, &[]));
+    });
+    assert!(!panel.marketplace_enabled);
+    assert!(!panel.catalog_autoload);
+    assert!(panel.market_job.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn plugin_pressure_bounds_long_no_newline_and_preserves_next_json() {
+    let (tx,rx) = mpsc::sync_channel(2);
+    let mut bytes = vec![b'a'; 5 * PLUGIN_LINE_BYTES];
+    bytes.extend_from_slice(b"\n{\"done\":true}\n");
+    read_plugin_output(&bytes[..], LogKind::Stdout, tx);
+    assert!(rx.recv().unwrap().text.ends_with("[truncated 262144 bytes]\n"));
+    assert_eq!(rx.recv().unwrap().text, "{\"done\":true}\n");
 }

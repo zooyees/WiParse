@@ -84,9 +84,13 @@ fn confirmed_platform_permit_is_exact_and_one_use() {
 
 #[test]
 fn serial_confirmation_cannot_follow_a_session_or_authorization_change() {
-    for change in ["session", "authorization", "skills", "task"] {
+    for change in ["session", "reconnected_worker", "authorization", "skills", "task"] {
         let mut panel=fixture();
         panel.primary_device=Some("COM-test".into());
+        panel.primary_reviewed_stop=Some(ReviewedStopEndpoint {
+            session_id: uuid::Uuid::new_v4(), gate: dispatch_gate::Gate::default(),
+            tx: crossbeam_channel::bounded(1).0,
+        });
         let mut chat=std::mem::take(&mut panel.ai_chat);
         chat.allow_automation=true;
         chat.run=Some(run::Run::new());
@@ -94,6 +98,7 @@ fn serial_confirmation_cannot_follow_a_session_or_authorization_change() {
         panel.test_bind_serial_permit(&mut chat);
         match change {
             "session" => panel.ai_epoch=panel.ai_epoch.wrapping_add(1),
+            "reconnected_worker" => panel.primary_reviewed_stop.as_mut().unwrap().session_id=uuid::Uuid::new_v4(),
             "authorization" => chat.allow_automation=false,
             "skills" => chat.selected_skills.push("serial_log".into()),
             _ => chat.run=Some(run::Run::new()),
@@ -218,6 +223,26 @@ fn automatic_confirmed_control_also_requires_a_durable_intent() {
     assert_eq!(p.primary_device.as_deref(), Some("COM-test"));
 }
 
+
+#[test]
+fn cancel_unclaimed_action_discards_batch_and_preserves_independent_message() {
+    let panel = fixture();
+    let state = panel.ai_state("serial-ai-test", false);
+    let mut chat = SerialAiChat::default();
+    chat.run = Some(run::Run::new());
+    chat.run.as_mut().unwrap().queued.push_back(Action::SerialStart);
+    chat.enqueue_message("read next log".into(), &state, panel.local_log_scope_key(&chat)).unwrap();
+    chat.control_approval = Some(ControlApproval {
+        action: Action::SerialStop, binding: state.binding, skills: vec![], question: "stop".into(),
+        automatic: false, created: Instant::now(), run_id: chat.run.as_ref().map(|run| run.id.clone()),
+        monitor_revision: None,
+    });
+    chat.cancel_current_from_ui();
+    assert!(!chat.working() && !chat.queue_paused && !chat.status_error);
+    assert!(chat.run.as_ref().unwrap().queued.is_empty());
+    assert_eq!(chat.messages.front().unwrap().text, "read next log");
+    assert_eq!(chat.tool_results.last().unwrap()["executed"], false);
+}
 
 #[test]
 fn revocation_records_unexecuted_approval_and_pauses_queue() {
@@ -1085,7 +1110,7 @@ fn reviewed_monitor_preparation_rejects_stale_authority_and_unleased_tool_result
     chat.automatic_tool_results.clear(); chat.automatic_tool_round = 0;
     chat.revoke_controls();
     assert!(chat.prepare_reviewed_monitor_request(&state, request, vec![]).is_err());
-    assert!(!chat.reviewed_monitor_dispatch_ready());
+    assert!(!chat.reviewed_monitor_sources_current());
 }
 
 #[test]
@@ -1285,7 +1310,12 @@ fn reviewed_automatic_monitor_stops_before_creating_unprotected_request() {
     panel.begin_ai_watch(&mut chat,"watch".into(),false).unwrap();
     let state=panel.ai_state("serial-ai-test",false);
     let error=chat.submit(&ctx,&state,json!({}),"watch".into(),true).unwrap_err();
-    assert!(error.contains("AI.MONITOR_REVIEW_UNAVAILABLE"));
+    let expected = if chat.reviewed_monitor_dispatch_ready() {
+        "AI.MONITOR_REVIEW_SNAPSHOT_MISSING"
+    } else {
+        "AI.MONITOR_REVIEW_UNAVAILABLE"
+    };
+    assert!(error.contains(expected), "{error}");
     assert!(chat.pending.is_none());
 }
 

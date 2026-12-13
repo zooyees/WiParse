@@ -16,14 +16,16 @@ impl Session {
                 ui.checkbox(&mut self.review_outbound,text(lang,"外发前审阅","Review outgoing requests"))
                     .on_hover_text(text(lang,"逐次审阅请求；来源未受保护时不能发送。","Review each request; unguarded sources cannot be sent."));
             });});
+            ui.menu_button(text(lang,"任务与证据","Task & evidence"),|ui|{ui.set_max_width(310.);self.workbench_ui(ui,lang,true);});
             let editor=ui.add(egui::TextEdit::multiline(&mut self.prompt).desired_rows(3).desired_width(f32::INFINITY).char_limit(16000)
                 .hint_text(text(lang,"总结报告、核查异常或生成分析报告…\nCtrl+Enter 发送","Summarize, investigate or create an analysis…\nCtrl+Enter to send")));
             let send=ready&&!self.busy()&&!self.prompt.trim().is_empty();
             let shortcut=editor.has_focus()&&ui.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::Enter));
             ui.horizontal_wrapped(|ui|{
                 if ui.add_enabled(send,egui::Button::new(text(lang,"发送","Send"))).clicked()||send&&shortcut {self.start(service);}
+                if self.busy() && self.revision.is_none() && !self.prompt.trim().is_empty() && self.prompt.len()<=16000 && ui.button(text(lang,"修正计划","Revise plan")).clicked(){self.revise_plan();}
                 if self.busy() && ui.button(text(lang,"停止","Stop")).clicked(){self.cancel_task("已停止分析；已发送的操作不会自动撤回。");}
-                if !self.busy()&&ui.button(text(lang,"清空对话","Clear chat")).clicked(){self.messages.clear();self.steps.clear();self.observations.clear();self.plan.clear();self.workflow=Default::default();self.status.clear();}
+                if !self.busy()&&ui.button(text(lang,"清空对话","Clear chat")).clicked(){self.messages.clear();self.steps.clear();self.observations.clear();self.plan.clear();self.workflow=Default::default();self.gaps.clear();self.status.clear();}
             });
             if !ready {ui.weak(text(lang,"请通过设置启用并保存 AI 服务。","Enable and save the shared AI service in Settings."));}
         });

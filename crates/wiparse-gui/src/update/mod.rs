@@ -26,6 +26,7 @@ pub enum UpdatePhase {
         total: u64,
     },
     Ready(PathBuf),
+    Installing,
     Error(String),
 }
 
@@ -91,13 +92,11 @@ impl UpdateController {
     }
 
     pub fn check_now(&mut self) {
+        if matches!(self.phase, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Installing) { return; }
         let Some(url) = manifest_url(&self.cfg) else {
             self.phase = UpdatePhase::Error("Update URL not configured".into());
             return;
         };
-        if matches!(self.phase, UpdatePhase::Checking) {
-            return;
-        }
         self.phase = UpdatePhase::Checking;
         self.last_check = Some(std::time::Instant::now());
         let (tx, rx) = unbounded();
@@ -140,12 +139,13 @@ impl UpdateController {
     }
 
     /// Stage install: write helper script and exit so files can be replaced.
-    pub fn apply_ready_and_exit(&self) -> Result<(), String> {
+    pub fn apply_ready_and_exit(&mut self) -> Result<(), String> {
         let UpdatePhase::Ready(zip_path) = &self.phase else {
             return Err("no downloaded update".into());
         };
         stage_apply_script(zip_path)?;
-        std::process::exit(0);
+        self.phase = UpdatePhase::Installing;
+        Ok(())
     }
 }
 
@@ -157,15 +157,26 @@ fn download_package(package: &UpdatePackage) -> Result<PathBuf, String> {
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("wiparse-update.zip");
+    if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) || name.contains([':', '/', '\\']) {
+        return Err("Invalid update filename".into());
+    }
     let dest = dir.join(name);
     let resp = ureq::get(&package.url)
         .call()
         .map_err(|e| e.to_string())?;
-    let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
-    verify_file_sha256(&dest, &package.sha256).map_err(|e| e.to_string())?;
-    Ok(dest)
+    let limit = package.size;
+    commit_download(resp.into_reader(), &dest, limit, &package.sha256)
+}
+
+fn commit_download(input: impl std::io::Read, dest: &Path, limit: u64, sha256: &str) -> Result<PathBuf, String> {
+    let mut reader = input.take(limit.saturating_add(1));
+    let mut file = tempfile::NamedTempFile::new_in(dest.parent().ok_or("Invalid update destination")?).map_err(|e| e.to_string())?;
+    let size = std::io::copy(&mut reader, file.as_file_mut()).map_err(|e| e.to_string())?;
+    if size != limit { return Err("Unexpected update size".into()); }
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    verify_file_sha256(file.path(), sha256).map_err(|e| e.to_string())?;
+    file.persist(dest).map_err(|e| e.to_string())?;
+    Ok(dest.to_owned())
 }
 
 fn update_cache_dir() -> Result<PathBuf, String> {
@@ -206,4 +217,28 @@ fn stage_apply_script(zip_path: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     drop(status);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn update_keeps_active_worker_and_commits_only_verified_downloads() {
+    let mut controller = UpdateController::new(UpdateConfig::default());
+    let (tx, rx) = unbounded();
+    controller.rx = Some(rx);
+    controller.phase = UpdatePhase::Downloading { received: 0, total: 3 };
+    controller.check_now();
+    tx.send(UpdateMsg::Progress { received: 2, total: 3 }).unwrap();
+    controller.poll();
+    assert!(matches!(controller.phase(), UpdatePhase::Downloading { received: 2, .. }));
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("update.zip");
+    std::fs::write(&dest, b"original").unwrap();
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    for bytes in [b"a".as_slice(), b"abcd", b"xyz"] {
+        assert!(commit_download(bytes, &dest, 3, digest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+    commit_download(b"abc".as_slice(), &dest, 3, digest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
 }

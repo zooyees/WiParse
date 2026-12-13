@@ -316,6 +316,7 @@ pub(super) fn source_channel(
     channel: u8,
 ) -> Vec<ControlCommand> {
     let mut out = Vec::new();
+    if d.capabilities.channels==0{ui.label(text(lang,"通道未声明","Channel count unknown"));return out}
     let ch = channel.clamp(1, d.capabilities.channels.clamp(1, 4));
     let i = ch as usize - 1;
     property(ui, t, text(lang, "设定电压", "Voltage"), |ui| {
@@ -347,6 +348,7 @@ pub(super) fn source_channel(
     }
     ui.add_space(4.0);
     ui.label(RichText::new(text(lang, "输出控制", "Output")).strong());
+    if !d.capabilities.source_output{ui.label(text(lang,"未声明输出控制","Output control unavailable"));return out;}
     ui.add_space(4.0);
     action_group(ui, 2, |ui| {
         for (enabled, label) in [
@@ -354,7 +356,6 @@ pub(super) fn source_channel(
             (false, text(lang, "关闭输出", "Output OFF")),
         ] {
             if action(ui, t, label, false).clicked() {
-                d.controls.source_outputs[i] = enabled;
                 out.push(ControlCommand::SourceOutput {
                     channel: ch,
                     enabled,
@@ -364,11 +365,7 @@ pub(super) fn source_channel(
     });
     ui.add_space(4.0);
     ui.label(
-        RichText::new(text(
-            lang,
-            "输出指令与实测读数分别显示。",
-            "Output commands are separate from measured readings.",
-        ))
+        RichText::new(d.controls.output_request[i].label(lang))
         .size(11.0)
         .color(t.text_muted),
     );
@@ -403,6 +400,7 @@ pub(super) fn protection_channel(
         );
         return out;
     }
+    if d.capabilities.channels==0{ui.label(text(lang,"通道未声明","Channel count unknown"));return out}
     let ch = channel.clamp(1, d.capabilities.channels.clamp(1, 4));
     let i = ch as usize - 1;
     property(ui, t, text(lang, "过压保护", "Overvoltage"), |ui| {
@@ -443,6 +441,7 @@ pub(crate) fn load(
 ) -> Vec<ControlCommand> {
     let mut out = Vec::new();
     let modes = d.capabilities.load_modes.clone();
+    if modes.is_empty(){ui.label(text(lang,"未声明负载模式","No load modes advertised"));return out;}
     let labels: Vec<_> = modes.iter().map(String::as_str).collect();
     let mut mode = modes
         .iter()
@@ -483,11 +482,11 @@ pub(crate) fn load(
             (false, text(lang, "关闭输入", "Input OFF")),
         ] {
             if action(ui, t, label, false).clicked() {
-                d.controls.load_input = enabled;
                 out.push(ControlCommand::LoadInput(enabled));
             }
         }
     });
+    ui.label(d.controls.input_request.label(lang));
     out
 }
 
@@ -535,6 +534,9 @@ pub(crate) fn dmm(
         );
     });
     ui.add_space(4.0);
+    if !d.capabilities.measure_functions.iter().any(|m|m==d.controls.dmm_function.scpi()){
+        ui.label(text(lang,"请选择设备声明的测量功能","Select a supported function"));return out;
+    }
     if action(ui, t, text(lang, "应用配置", "Apply setup"), true).clicked() {
         out.push(ControlCommand::DmmFunction(d.controls.dmm_function));
         if d.capabilities.range_control {

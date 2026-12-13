@@ -32,6 +32,8 @@ pub fn init() {
     let _ = fs::create_dir_all(&dir);
 
     let app_log = app_log_path();
+    // Sample once, before any rotation, initialization or messages from this launch.
+    let _ = PREVIOUS.set(previous_start(&app_log));
     rotate_if_huge(&app_log);
     let crash_log = crash_log_path();
     rotate_if_huge(&crash_log);
@@ -174,4 +176,69 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedWriter {
     fn make_writer(&'a self) -> Self::Writer {
         self.clone()
     }
+}
+
+static PREVIOUS: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub fn previous_summary() -> &'static str {
+    PREVIOUS.get().copied().unwrap_or("No startup record / 无上次启动记录")
+}
+
+// Return only constant categories. Never forward messages, paths, exception
+// payloads, backtraces or user-supplied log content to the clipboard.
+fn previous_start(path: &Path) -> &'static str {
+    use std::io::{Read, Seek, SeekFrom};
+    const BUDGET: u64 = 64 * 1024;
+    const NONE: &str = "No startup record / 无上次启动记录";
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return NONE,
+        Err(_) => return "Startup log unavailable / 启动日志不可用",
+    };
+    let Ok(meta) = file.metadata() else {return "Startup log unavailable / 启动日志不可用"};
+    if !meta.is_file() { return NONE; }
+    let start = meta.len().saturating_sub(BUDGET);
+    let mut tail = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err() || file.take(BUDGET).read_to_end(&mut tail).is_err(){
+        return "Startup log unreadable / 启动日志读取失败";
+    }
+    let raw=String::from_utf8_lossy(&tail);
+    let Some((_,session))=raw.rsplit_once("logging initialized; app_log=") else{
+        return if start==0 {NONE} else {"No startup marker in last 64 KiB / 尾部无启动记录"};
+    };
+    let mut config=false;
+    let mut api=false;
+    let mut other=false;
+    for line in session.lines().skip(1).take(128){
+        if line.contains("WiParse startup ready"){break;}
+        if !line.contains("ERROR") {continue;}
+        if line.contains("Configuration load failed"){config=true;}
+        else if line.contains("Failed to start WiParse API"){api=true;}
+        else if line.contains("eframe fatal error"){return "Window initialization failed / 窗口初始化失败";}
+        else {other=true;}
+    }
+    match (config,api,other){
+        (true,true,_)=>"Configuration and API startup failed / 配置读取及接口启动失败",
+        (true,_,_)=>"Configuration load failed / 配置读取失败",
+        (_,true,_)=>"API startup failed / 接口启动失败",
+        (_,_,true)=>"Error during launch window (redacted) / 启动时段有错误（已脱敏）",
+        _=>"No startup error recorded / 无启动错误记录",
+    }
+}
+
+#[test]
+fn followup_startup(){
+    let d=tempfile::tempdir().unwrap();
+    let p=d.path().join("log");
+    assert!(previous_start(&p).contains("No startup record"));
+    let log="logging initialized; app_log=C:/private\nERROR Configuration load failed; token=secret\n";
+    fs::write(&p,format!("{log}logging initialized; app_log=secret\nERROR Failed to start WiParse API: key=password\nINFO WiParse startup ready\nERROR eframe fatal error")).unwrap();
+    let msg=previous_start(&p);
+    assert!(msg.starts_with("API startup") && !msg.contains("secret") && !msg.contains("password"));
+    fs::write(&p,format!("{log}{}","x".repeat(65537))).unwrap();
+    assert!(previous_start(&p).contains("64 KiB"));
+    fs::write(&p,format!("{log}ERROR Failed to start WiParse API: user\n")).unwrap();
+    assert!(previous_start(&p).starts_with("Configuration and API"));
+    fs::write(&p,format!("{log}logging initialized; app_log=secret\nINFO WiParse startup ready\nERROR unrelated")).unwrap();
+    assert!(previous_start(&p).starts_with("No startup error"));
 }
