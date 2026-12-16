@@ -32,6 +32,7 @@ mod ai_chat;
 #[allow(dead_code)]
 mod dispatch_gate;
 mod sidebar;
+mod api_analysis;
 use crate::sidebar_file_tree::{view::Kind as BrowserKind, Browser};
 
 /// Cap RX UI apply per frame so a post-dialog backlog cannot freeze the UI.
@@ -171,6 +172,9 @@ pub struct SerialToolPanel {
     serial_review_lease: wiparse_core::ai::source_lease::SourceLease,
     // Generation and absolute first row of the primary acquisition.
     analysis_source: (u64,usize),
+    split_open:bool,
+    split_fraction:f32,
+    tab_plot: crate::data_analysis::tab_plot::TabPlot,
     ai_test_locked: bool,
     integrated_test_active: Arc<AtomicBool>,
     serial_workers: Vec<SerialWorkerCompletion>,
@@ -208,6 +212,8 @@ pub enum TestInstrumentJob {
 mod plan_receipts;
 mod drain;
 mod recovery;
+#[cfg(test)]
+mod split_checks;
 use drain::Recorder;
 pub use plan_receipts::PlanCapture;
 use plan_receipts::PlanReceipt;
@@ -303,6 +309,9 @@ impl SerialToolPanel {
             serial_source_lease: Default::default(),
             serial_review_lease: Default::default(),
             analysis_source:(0,0),
+            split_open:false,
+            split_fraction:0.5,
+            tab_plot: Default::default(),
             ai_test_locked: false,
             ai_settings_requested: false,
         };
@@ -1059,6 +1068,7 @@ impl SerialToolPanel {
             .map(|(id, tab)| {
                 serde_json::json!({
                     "tab_id": id,
+                    "view_id": tab.ai_view_id(),
                     "title": tab.title,
                     "live": tab.live,
                     "path": tab.filepath.clone(),
@@ -1134,22 +1144,39 @@ impl SerialToolPanel {
         let Some(tab) = self.tabs.get(tab_id) else {
             return err("log.lines.get", "tab not found");
         };
+        if params.get("view_id").is_some_and(|v|v.as_u64()!=Some(tab.ai_view_id())){return err("log.lines.get","SERIAL.VIEW_CHANGED");}
+        if limit==0{return err("log.lines.get","LOG.INVALID_LIMIT");}
         let dropped = tab.dropped();
         let window = tab.line_count();
         let page = live_abs_page(dropped, window, from, limit);
-        let lines = tab.lines_slice(page.window_from, page.take);
+        // Bound the page before constructing JSON, and never advance over an unread row.
+        let mut budget=2*1024*1024;
+        let mut lines=Vec::with_capacity(page.take);
+        for i in page.window_from..page.window_from+page.take {
+            let Some(line)=tab.api_line(i) else{return err("log.lines.get","LOG.UNAVAILABLE_ROW");};
+            if line.len()>budget {
+                if lines.is_empty(){return err("log.lines.get","LOG.LINE_TOO_LARGE: use log.analyze");}
+                break;
+            }
+            budget-=line.len();
+            lines.push(line.to_string());
+        }
+        let next=page.next_abs-(page.take-lines.len());
         ok(
             "log.lines.get",
             serde_json::json!({
                 "tab_id": tab_id,
                 "port": self.port_for_tab(tab_id),
                 "from_row": from,
+                "view_id": tab.ai_view_id(),
                 "lines": lines,
                 "count": lines.len(),
                 "total": page.total_abs,
                 "dropped": dropped,
                 "window": window,
-                "next_row": page.next_abs,
+                "next_row": next,
+                "has_more": next<page.total_abs,
+                "byte_limited": lines.len()<page.take,
                 "truncated": page.truncated,
             }),
         )
@@ -1180,12 +1207,12 @@ impl SerialToolPanel {
     }
 
     /// Live tab lines from an absolute session row.
-    pub fn live_lines_since(&self, from: usize, limit: usize) -> Vec<String> {
+    fn live_lines_since(&self, from: usize, limit: usize) -> Vec<Arc<str>> {
         let Some(tab) = self.tabs.first() else {
             return Vec::new();
         };
         let page = live_abs_page(tab.dropped(), tab.line_count(), from, limit);
-        tab.lines_slice(page.window_from, page.take)
+        tab.shared_slice(page.window_from, page.take)
     }
 
     pub fn current_port_baud(&self) -> (Option<String>, u32) {
@@ -2136,7 +2163,32 @@ impl SerialToolPanel {
         self.persist_open_log_files();
     }
 
+    #[cfg(test)]
     pub fn ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens) {
+        self.ui_with_data(ui,lang,t,None);
+    }
+
+    pub(crate) fn poll_analysis(&mut self,data:&mut crate::data_analysis::DataAnalysisPanel,lang:Lang)->bool{
+        if data.wants_live_serial(){
+            let dropped=self.live_dropped();
+            let total=self.live_abs_len();
+            let ready=data.prepare_live_poll(total,dropped,self.analysis_source(),lang);
+            let from=data.live_line_cursor();
+            if ready && total>from {
+                let rows=self.live_lines_since(from,(total-from).min(2000));
+                let next=from.max(dropped).saturating_add(rows.len());
+                data.ingest_batch(&rows,next,lang);
+                return next<total;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn ui_with_data(&mut self, ui:&mut egui::Ui, lang:Lang, t:&Tokens, mut data:Option<&mut crate::data_analysis::DataAnalysisPanel>){
+        let enabled=data.is_some();
+        self.split_open &= enabled;
+        let mut click=None;
+        let mut toggle_split=false;
         self.recovery.status_ui(ui, lang);
         let queued=self.live_writer.as_ref().map_or(0,|w|w.queued());
         if self.live_test.is_some()||self.recording_error.is_some()||self.backlog_since.is_some()||queued>2048{
@@ -2175,7 +2227,8 @@ impl SerialToolPanel {
         // Continuous surfaces under the splitters keep their full drag hit area.
         ui.painter().rect_filled(overall, 0, t.panel_bg);
         let (full, ai_rect) = self.ai_chat.split(ui, overall, t);
-        let side_w = ui_theme::resizable_sidebar_width(
+        let collapse_side=self.split_open && full.width()<508.;
+        let side_w = if collapse_side{0.}else{ui_theme::resizable_sidebar_width(
             ui,
             "serial_tool",
             full,
@@ -2184,7 +2237,7 @@ impl SerialToolPanel {
             320.0,
             SIDE_MAIN_GAP,
             t,
-        );
+        )};
         let side_rect = egui::Rect::from_min_size(full.min, egui::vec2(side_w, full.height()));
         let content_rect = egui::Rect::from_min_max(
             egui::pos2(
@@ -2193,7 +2246,26 @@ impl SerialToolPanel {
             ),
             full.max,
         );
+        let mut log_rect=content_rect;
+        let vertical=content_rect.width()<704.;
+        let split_rect=if self.split_open{
+            let mut chart=content_rect;
+            if vertical {
+                let h=content_rect.height();
+                let floor=245_f32.min((h-6.).max(0.)*0.5);
+                let size=(self.split_fraction*h).clamp(floor,(h-floor-6.).max(floor));
+                log_rect.max.y+=size-h;
+                chart.min.y=log_rect.bottom()+6.;
+            }else{
+                let size=(self.split_fraction*content_rect.width()).clamp(360.,content_rect.width()-300.);
+                log_rect.max.x=content_rect.left()+size;
+                chart.min.x=log_rect.right()+6.;
+            }
+            Some(chart)
+        }else{None};
+        let content_rect=log_rect;
         {
+          if !collapse_side{
             let side_inner = side_rect;
             crate::theme::scope_in_allocated_rect(
                 ui,
@@ -2496,6 +2568,7 @@ impl SerialToolPanel {
                     }); // scroll controls on short windows
                 },
             ); // end sidebar scope_builder
+          }
 
             // ── Right: file tabs + LogTabPage ─────────────────────────
             crate::theme::scope_in_allocated_rect(
@@ -2543,7 +2616,9 @@ impl SerialToolPanel {
                             ).size().x.ceil() + 20.0;
                             let ai_width = action_width(ai_label);
                             let open_width = action_width(open_label);
-                            let tools_width = ai_width + open_width + 2.0 * ui_theme::SPACE_SM;
+                            let split_label=if lang==Lang::Zh{"数据分析"}else{"Data analysis"};
+                            let split_w=if enabled{action_width(split_label)+ui_theme::SPACE_SM}else{0.};
+                            let tools_width = ai_width + open_width + 2.0 * ui_theme::SPACE_SM+split_w;
                             let separate = lane_width < tools_width + 190.0;
                             let row_w = if separate { lane_width } else { lane_width - tools_width };
                             let mut open_file = false;
@@ -2564,7 +2639,14 @@ impl SerialToolPanel {
                                 0.0
                             };
                             let tab_lane_w = (row_w - nav_reserve).max(1.0);
-                            let actions = |ui: &mut egui::Ui| {
+                            let mut actions = |ui: &mut egui::Ui| {
+                                if enabled{
+                                    let button=ui.add_sized([split_w-ui_theme::SPACE_SM,26.],egui::Button::new(
+                                        egui::RichText::new(split_label).size(13.).strong().color(t.accent))
+                                        .fill(if self.split_open{t.accent_soft}else{t.button_bg}));
+                                    #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("split-open"),button.rect));
+                                    toggle_split=button.clicked();
+                                }
                                 let toggle = ui.add_sized([ai_width, 26.0], egui::Button::new(
                                     egui::RichText::new(ai_label).size(13.0).color(t.accent).strong())
                                     .fill(t.accent_soft).stroke(if self.ai_chat.open {
@@ -2577,7 +2659,7 @@ impl SerialToolPanel {
                             if separate {
                                 (open_file, toggle_ai) = ui.allocate_ui_with_layout(
                                     egui::vec2(lane_width, TAB_ROW_H),
-                                    egui::Layout::right_to_left(egui::Align::Center), actions,
+                                    egui::Layout::right_to_left(egui::Align::Center), &mut actions,
                                 ).inner;
                             }
                             ui.allocate_ui_with_layout(
@@ -2910,11 +2992,44 @@ impl SerialToolPanel {
                             let receiving = device.is_some_and(|port| self.ai_confirmed.contains_key(port));
                             if let Some(page) = self.tabs.get_mut(idx) {
                                 page.set_edit_source_lease(self.serial_source_lease.clone());
+                                let link=data.as_ref().filter(|_|self.split_open)
+                                    .map(|d|self.tab_plot.link(page,d));
+                                page.link_rows(link.map(|l|l.0),link.and_then(|l|l.1));
                                 page.ui(ui, lang, t, receiving);
+                                click=page.take_row_click();
                             }
                         });
                 },
             );
+        }
+        if let (Some(chart),Some(panel))=(split_rect,data.as_deref_mut()){
+            ui.painter().rect_filled(chart,6,t.panel_bg);
+            let close=ui_theme::scope_in_allocated_rect(ui,egui::UiBuilder::new()
+                .id_salt("serial-live-chart").max_rect(chart.shrink(7.))
+                .layout(egui::Layout::top_down(egui::Align::Min)),|ui|
+                self.tabs.get(self.active_tab).is_none_or(|page|self.tab_plot.ui(
+                    ui,lang,t,page,panel,self.active_tab==0,self.analysis_source,click))).inner;
+            toggle_split|=close;
+            let handle=egui::Rect::from_min_max(if vertical{log_rect.left_bottom()}else{log_rect.right_top()},
+                if vertical{chart.right_top()}else{chart.left_bottom()});
+            let r=ui.interact(handle,ui.id().with("serial-data-resize"),egui::Sense::drag())
+                .on_hover_cursor(if vertical{egui::CursorIcon::ResizeVertical}else{egui::CursorIcon::ResizeHorizontal});
+            let color=if r.hovered()||r.dragged(){t.accent}else{t.border};
+            let mark=if vertical{egui::vec2(46.,3.)}else{egui::vec2(3.,46.)};
+            ui.painter().rect_filled(egui::Rect::from_center_size(handle.center(),mark),2,color);
+            #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("split-handle"),handle));
+            if r.dragged(){
+                if let Some(p)=r.interact_pointer_pos(){
+                    self.split_fraction=if vertical{(p.y-log_rect.top())/(chart.bottom()-log_rect.top())}
+                        else{(p.x-log_rect.left())/(chart.right()-log_rect.left())}.clamp(0.25,0.75);
+                }
+            }
+        }
+        if toggle_split{
+            self.split_open=!self.split_open;
+            self.tab_plot=Default::default();
+            if let Some(d)=data{d.release_split();}
+            ui.ctx().request_repaint();
         }
         if let Some(rect) = ai_rect {
             self.paint_ai_sidebar(ui, rect, lang, t);

@@ -56,6 +56,9 @@ fn automation_service(method: &str, params: &Value) -> InvokeReply {
 
 pub fn invoke(bridge: &ApiBridge, method: &str, params: Value) -> InvokeReply {
     let method = canonical_method(method);
+    if method == "events.page" {
+        return match bridge.events.page(&params){Ok(v)=>ok(method,v),Err(e)=>err(method,e)};
+    }
     if is_stateful(method) {
         return invoke_stateful(bridge, method, params);
     }
@@ -109,7 +112,7 @@ pub fn invoke(bridge: &ApiBridge, method: &str, params: Value) -> InvokeReply {
 }
 
 fn invoke_stateful(bridge: &ApiBridge, method: &str, params: Value) -> InvokeReply {
-    let budget=Duration::from_secs(if method.starts_with("ui.test_tool.config.") || method.starts_with("ui.test_tool.project."){65}else{15});
+    let budget=Duration::from_secs(if super::capabilities::analysis_method(method){45}else if method.starts_with("ui.test_tool.config.") || method.starts_with("ui.test_tool.project."){65}else{15});
     let (tx, rx) = crossbeam_channel::bounded(1);
     let pending = PendingRequest {
         method: method.to_string(),
@@ -158,6 +161,7 @@ fn db_conn() -> Result<rusqlite::Connection, String> {
 
 fn session_list(method: &str, params: &Value) -> InvokeReply {
     let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    if limit>10000{return err(method,"SESSION.LIMIT_EXCEEDED");}
     match db_conn().and_then(|c| list_sessions(&c, limit).map_err(|e| e.to_string())) {
         Ok(rows) => ok(method, serde_json::to_value(rows).unwrap_or(json!([]))),
         Err(e) => err(method, &e),
@@ -222,14 +226,26 @@ fn wave_session(method: &str, params: &Value) -> InvokeReply {
         .unwrap_or("")
         .to_string();
     let channels = parse_channels(&channels_owned);
+    if channels.len()>32 || channels.iter().any(|c|c.len()>64){return err(method,"WAVE.INVALID_CHANNELS");}
+    let paged=params.get("limit").is_some()||params.get("offset").is_some();
+    let limit=params["limit"].as_u64().unwrap_or(500);
+    let offset=params["offset"].as_u64().unwrap_or(0);
+    if !(1..=10000).contains(&limit)||offset>i64::MAX as u64||["offset","limit"].iter().any(|k|params.get(*k).is_some_and(|v|!v.is_u64())){return err(method,"WAVE.INVALID_PAGE");}
     let from = params.get("from").and_then(|v| v.as_f64());
     let to = params.get("to").and_then(|v| v.as_f64());
     match db_conn().and_then(|c| {
         require_session(&c, session_id)?;
-        fetch_session_metrics(&c, session_id, from, to).map_err(|e| e.to_string())
+        wiparse_core::wave::fetch_metrics_page(&c, session_id, from, to, paged.then_some((limit+1,offset))).map_err(|e| e.to_string())
     }) {
-        Ok(rows) => {
-            let wave = metrics_to_wave(&rows, &channels);
+        Ok(mut rows) => {
+            let more=paged && rows.len()>limit as usize;
+            if more {rows.pop();}
+            let mut wave = metrics_to_wave(&rows, &channels);
+            if paged {
+                wave["offset"]=json!(offset);
+                wave["next_offset"]=json!(more.then_some(offset+limit));
+                wave["complete"]=json!(!more && offset==0);
+            }
             ok(method, wave)
         }
         Err(e) => err(method, &e),

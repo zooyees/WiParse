@@ -6,7 +6,11 @@
 //! - `POST /v1/invoke`   `{ "method": "...", "params": { ... } }`
 //! - `GET  /v1/events`   NDJSON event stream
 
+#[cfg(windows)]
+mod auto_mcp;
 mod capabilities;
+mod analysis;
+#[cfg(test)] mod mcp_checks;
 pub(crate) mod dispatch;
 mod events;
 pub(crate) mod stateful;
@@ -90,6 +94,7 @@ pub struct ApiBridge {
     pub running: Arc<AtomicBool>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     active_invokes: Arc<AtomicUsize>,
+    analysis: Arc<Mutex<analysis::State>>,
 }
 
 impl ApiBridge {
@@ -106,6 +111,7 @@ impl ApiBridge {
             running: Arc::new(AtomicBool::new(true)),
             egui_ctx: Arc::new(Mutex::new(None)),
             active_invokes: Arc::new(AtomicUsize::new(0)),
+            analysis: Default::default(),
         }
     }
 
@@ -178,6 +184,8 @@ pub fn start(bridge: ApiBridge) -> Result<(), String> {
 }
 
 fn serve_loop(server: Server, bridge: ApiBridge) {
+    #[cfg(windows)]
+    let _host = auto_mcp::start(&server);
     while bridge.running.load(Ordering::SeqCst) {
         let request = match server.recv_timeout(Duration::from_millis(200)) {
             Ok(Some(r)) => r,
@@ -190,7 +198,7 @@ fn serve_loop(server: Server, bridge: ApiBridge) {
     }
 }
 
-fn handle_request(mut request: Request, bridge: &ApiBridge) -> Result<(), String> {
+fn handle_request(request: Request, bridge: &ApiBridge) -> Result<(), String> {
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or(&url);
     let method = request.method().clone();
@@ -305,6 +313,12 @@ fn handle_invoke(mut request: Request, bridge: &ApiBridge) -> Result<(), String>
     if let Some(error)=result_option_error(&method_name,&parsed,&params){
         return respond_json(request,400,&error);
     }
+    // Desktop engineering access is for trusted, direct API clients. Do not
+    // enable browser pages to use the legacy wildcard CORS path for it.
+    if (capabilities::analysis_method(&method_name)||method_name=="events.page")
+        && request.headers().iter().any(|h|h.field.equiv("Origin")||h.field.equiv("Sec-Fetch-Site")){
+        return respond_json(request,403,&envelope_err(&method_name,"DESKTOP.DIRECT_CLIENT_REQUIRED"));
+    }
     let reply = dispatch::invoke(bridge, &method_name, params);
     let code = if reply.ok { 200 } else { 400 };
     let payload = if reply.ok {
@@ -314,6 +328,8 @@ fn handle_invoke(mut request: Request, bridge: &ApiBridge) -> Result<(), String>
         if reply.cmd.starts_with("ui.test_tool.config.")||matches!(reply.cmd.as_str(),"ui.test_tool.matrix.get"|"ui.test_tool.preflight.state"){
             error["error"]["code"]=json!(reply.error.as_deref().unwrap_or("CONFIG.OPERATION_FAILED"));
             if reply.data.is_object(){error["error"]["details"]=reply.data;}
+        } else if capabilities::analysis_method(&reply.cmd) && !reply.data.is_null() {
+            error["error"]["details"]=reply.data;
         }
         error
     };
@@ -370,11 +386,12 @@ fn serve_events(request: Request, bridge: &ApiBridge) -> Result<(), String> {
 
 fn read_body(request: &mut Request) -> Result<String, String> {
     let len = request.body_length().unwrap_or(0);
-    let mut buf = vec![0u8; len.min(4 * 1024 * 1024)];
+    if len > 4 * 1024 * 1024 { return Err("REQUEST.TOO_LARGE: limit 4 MiB".into()); }
+    let mut buf = vec![0u8; len];
     let mut read = 0;
     while read < buf.len() {
         match request.as_reader().read(&mut buf[read..]) {
-            Ok(0) => break,
+            Ok(0) => return Err("REQUEST.INCOMPLETE".into()),
             Ok(n) => read += n,
             Err(e) => return Err(e.to_string()),
         }

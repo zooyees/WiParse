@@ -69,6 +69,10 @@ pub fn drain_api_requests(bridge: &ApiBridge, mut host: UiHost<'_>) -> bool {
 }
 
 pub(crate) fn handle(bridge: &ApiBridge, host: &mut UiHost<'_>, req: PendingRequest) -> bool {
+    if super::capabilities::analysis_method(&req.method) {
+        super::analysis::handle(bridge, host, req);
+        return false;
+    }
     if req.method=="agent.tasks" {
         let journal=crate::ai::journal::Journal::at(&host.test_tool.data_root_path(),&host.test_tool.current_project_id());
         std::thread::spawn(move||{let result=match journal.replay(&req.params){Ok(v)=>ok("agent.tasks",v),Err(e)=>err("agent.tasks",&e)};let _=req.reply.try_send(result);});

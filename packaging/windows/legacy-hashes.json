@@ -1,0 +1,55 @@
+{
+  "README-更新与使用.md": [
+    "544b2f3dea0c6eb4fee98312d27aa60a11272568a69a67b29c009c45c57151d4",
+    "17cb976814d9887acb1b5904d8aed3fb5b28ead68f1ef540c648d588fccd46cb"
+  ],
+  "WiParse.exe": [
+    "6da5dc7761673b798a9f44a9715e5656b122850bc1d26b7ee722264f813a786a"
+  ],
+  "bin/WiParse.exe": [
+    "693921d9757fade0b599ff8562959ff37ec84cba338503ddc18333dd11f26bd0",
+    "f78530daffc20ca0221969fcc75be0b1b1e21b76c6c18024142008b9d4f39ee3"
+  ],
+  "docs/release-notes.md": [
+    "15d0e8d3258af84aa4b5ad965383315db8994a010a36a0461eff93d9ce0b8494",
+    "7c7c8b1dfe0ed8ee63e6468373b199737a095eed5ea08b4ad7ee42920674e4bf"
+  ],
+  "mcp/wiparse/dist/index.js": [
+    "7ba40768b2175ad54bf3a4e02e8f018f9051f8540869e83d64e07eecf90af464",
+    "e02908f1d4f4d57b6fdee5294cd379577d2260ffdba726634457aaad88813e23"
+  ],
+  "mcp/wiparse/dist/server.d.ts": [
+    "c58363822581dbd7bcc57fcd539309fc66e720f4456db4e67b521bbe225a4fc5"
+  ],
+  "mcp/wiparse/dist/server.js": [
+    "9cf815fe760c0b0e6a53376dc8928f8873c2a3535ec329c82bf0a789fdfb8dac"
+  ],
+  "mcp/wiparse/src/index.ts": [
+    "4b643998f04017bf8299cb2021ba1ab01457faa9d58d7ced12ffe8c611ad9837"
+  ],
+  "mcp/wiparse/src/server.ts": [
+    "e5d2f524573de0087ecb67bcb8fe153c18b0b794d7dcf645d712cf0408993f60"
+  ],
+  "release-manifest.json": [
+    "22d38e91f6abff6b6581a5ce8e9421494f6e4987c6199cf064cafb9c2e4696f7",
+    "d683a35c18679d8218a899347c8fa50a9eeb4547f7db0120b52179f3bcc13999"
+  ],
+  "scripts/WiParse-Launch.ps1": [
+    "f5da9cfc04daad9a5dc0c323a6991e470494d59bbc1e160e8dffa8fb04ac8b29",
+    "dc6eb3daa685b4ae367491b3f0fde5a37a89ec2e509003e1a376f641051308ef"
+  ],
+  "scripts/mcp-agent.cjs": [
+    "471d7c4da45ae440fa61991a13ee9fda67442d47f991df869f4529496766240f"
+  ],
+  "scripts/mcp-host.cjs": [
+    "5c3755248ed58d3416419839b4b28ba9150cec14d6709fc84387d21f37ce47d6"
+  ],
+  "scripts/安装与维护.txt": [
+    "47e64ff7f56cf54270fb7dd8591ecfce239bcbeefa40e2d35ddd64ee6445475b",
+    "799cb1ff382716910fde456e7c80d1397329acdf4989d763ad37af39ae53c0f0"
+  ],
+  "symbols/wiparse_gui.pdb": [
+    "b8ef43c67123058545047ae517f6988c4d0c5312a75886b71e4d51615b8cb36c",
+    "1126d5aff07a113d4bcc56a4d30aaff802b16b68f064bb726a6f2a7f710a7e00"
+  ]
+}

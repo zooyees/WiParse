@@ -422,6 +422,34 @@ fn copy_current_line<S: LogStore + ?Sized>(store: &S, pane: &PaneState) -> Optio
 }
 
 /// Render a log store with vertical + horizontal scroll; only visible rows are loaded.
+// Pin the physical row on press, before the viewport or FIFO can move.
+fn track_row(ui:&Ui,response:&egui::Response,link:&mut super::log_tab::RowClick,row:Option<usize>){
+    let Some(source)=link.source else{return};
+    if ui.input(|i|i.pointer.primary_pressed()) {
+        link.pressed=None;
+        if (response.is_pointer_button_down_on() || response.clicked_by(egui::PointerButton::Primary)) && !ui.input(|i|i.modifiers.any()){
+            if let (Some(row),Some(pos))=(row,ui.input(|i|i.pointer.interact_pos())){
+                link.pressed=Some((source,link.base+row,pos));
+            }
+        }
+    }
+    if let Some((key,absolute,pos))=link.pressed {
+        if key!=source || ui.input(|i|i.pointer.interact_pos().is_none_or(|p|p.distance(pos)>SELECT_DRAG_THRESHOLD)){
+            link.pressed=None;
+        } else if ui.input(|i|i.pointer.primary_released()){
+            link.pressed=None;
+            // egui counts rapid releases even across distinct rows. Let the
+            // normal double-click handler select words; reselecting the same
+            // row is idempotent and must not reset a same-line frame choice.
+            if response.clicked_by(egui::PointerButton::Primary) && !response.dragged()
+                && !(response.double_clicked() && link.selected==Some(absolute)){
+                link.clicked=Some(absolute);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
 pub fn show_virtual_log_pane(
     ui: &mut Ui,
     store: &dyn LogStore,
@@ -467,7 +495,9 @@ pub fn show_virtual_log_pane(
                 .is_some_and(|pos| viewport_rect.contains(pos))
     });
     if live && upward && pane.history.is_none() {
-        pane.history = Some(Arc::new(super::log_tab::HistoryStore::capture(store)));
+        let mut snapshot=super::log_tab::HistoryStore::capture(store);
+        snapshot.base=pane.link.base;
+        pane.history = Some(Arc::new(snapshot));
         pane.scroll_pinned = false;
         pane.scroll_to_master = None;
         pane.scroll_hold_frames = 0;
@@ -501,7 +531,10 @@ pub fn show_virtual_log_pane(
     let glyph_w = ui
         .fonts(|f| f.glyph_width(&FontId::monospace(pane.font_size), '0'))
         .max(4.0);
-    let gutter_w = line_gutter_width(total_lines, glyph_w);
+    let linked=pane.link.source.is_some();
+    if let Some(h)=&history {pane.link.base=h.base;}
+    let base=if linked{pane.link.base}else{0};
+    let gutter_w = line_gutter_width(total_lines+base, glyph_w);
     let max_chars = store.max_line_chars().max(1);
     // Two cells per character is a safe upper bound for CJK fallback glyphs.
     let content_w = (gutter_w + max_chars as f32 * glyph_w * 2.0 + 24.0).max(ui.available_width());
@@ -582,6 +615,12 @@ pub fn show_virtual_log_pane(
                 let primary_released = ui.input(|i| i.pointer.primary_released());
                 let in_gutter = |pos: Pos2| pos.x < viewport_rect.left() + gutter_w;
 
+                let pressed_row=pointer.filter(|p|!in_gutter(*p) && pos_in_line_block(body,*p,line_h,total_lines))
+                    .map(|p|((p.y-body.top())/line_h) as usize);
+                track_row(ui,&response,&mut pane.link,pressed_row);
+                #[cfg(test)] if linked {
+                    ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("split-log"),(body,clip,line_h,gutter_w,base)));
+                }
                 if response.drag_started() {
                     if let Some(pos) = response.interact_pointer_pos().or(pointer) {
                         response.request_focus();
@@ -724,7 +763,9 @@ pub fn show_virtual_log_pane(
                     }
                     gutter_rows.push((row_rect.top(), row_rect.bottom(), row));
 
-                    if highlight_row == Some(row) {
+                    if linked && pane.link.selected==Some(base+row) {
+                        ui.painter().rect_filled(row_rect,0.,t.accent_soft);
+                    } else if highlight_row == Some(row) {
                         ui.painter().rect_filled(
                             row_rect,
                             0.0,
@@ -810,7 +851,8 @@ pub fn show_virtual_log_pane(
                 if pane.auto_parse && response.clicked() {
                     if let Some(pos) = pointer.filter(|p| body.contains(*p) && !in_gutter(*p)) {
                         let row = ((pos.y - body.top()) / line_h).floor().max(0.0) as usize;
-                        if let Some(line) = store.line_at(row) {
+                        let clicked=if linked{pane.link.clicked.and_then(|r|r.checked_sub(base))}else{Some(row)};
+                        if let Some((row,line)) = clicked.and_then(|row|store.line_at(row).map(|line|(row,line))) {
                             pane.parse_row = Some(row);
                             pane.highlight_master = None;
                             apply_line_parse(pane, &line, lang);
@@ -853,7 +895,7 @@ pub fn show_virtual_log_pane(
         ui.painter().with_clip_rect(gutter_clip).text(
             Pos2::new(gutter_clip.right() - 4.0, y),
             Align2::RIGHT_CENTER,
-            format!("{}", row + 1),
+            format!("{}", base + row + 1),
             FontId::monospace(pane.font_size),
             t.text_muted,
         );
@@ -1107,7 +1149,7 @@ fn copy_search_selection<S: LogStore + ?Sized>(
         }
         let master_idx = *search_map.get(row)?;
         let line = store.line_at(master_idx)?;
-        let display = search_display_line(master_idx, &line);
+        let display = search_display_line(master_idx+if selection.link.source.is_some(){selection.link.base}else{0}, &line);
         let chars: Vec<char> = display.chars().collect();
         let start = if row == lo.row { lo.col } else { 0 }.min(chars.len());
         let end = if row == hi.row { hi.col } else { chars.len() }.min(chars.len());
@@ -1122,6 +1164,7 @@ fn search_caret_at_pos<S: LogStore + ?Sized>(
     ui: &Ui,
     store: &S,
     search_map: &[usize],
+    base:usize,
     body: Rect,
     pos: Pos2,
     line_height: f32,
@@ -1139,7 +1182,7 @@ fn search_caret_at_pos<S: LogStore + ?Sized>(
     let master_idx = *search_map.get(row)?;
     let line = store.line_at(master_idx)?;
     let parts = split_timestamp_prefix(&line);
-    let prefix_text = format!("{:>6} | {}", master_idx + 1, parts.prefix);
+    let prefix_text = format!("{:>6} | {}", base + master_idx + 1, parts.prefix);
     let prefix_galley = layout_log_line(ui, &prefix_text, font_size, Color32::WHITE);
     let rest_galley = layout_log_line(ui, parts.rest, font_size, Color32::WHITE);
     let prefix_chars = prefix_text.chars().count();
@@ -1176,6 +1219,7 @@ pub fn show_virtual_search_pane<S: LogStore + ?Sized>(
     scanning: bool,
     selection: &mut SearchSelectionState,
 ) -> Option<usize> {
+    let base=if selection.link.source.is_some(){selection.link.base}else{0};
     let mut clicked = None;
     let line_h = row_height(ui, font_size);
     let glyph_w = ui
@@ -1248,6 +1292,12 @@ pub fn show_virtual_search_pane<S: LogStore + ?Sized>(
                     let primary_down = ui.input(|input| input.pointer.primary_down());
                     let primary_released = ui.input(|input| input.pointer.primary_released());
                     let row_count = search_map.len();
+                    let pressed=pointer.and_then(|p|search_row_at_pos(body,line_h,row_count,p))
+                        .and_then(|i|search_map.get(i).copied());
+                    track_row(ui,&response,&mut selection.link,pressed);
+                    #[cfg(test)] if selection.link.source.is_some(){
+                        ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("split-search"),(body,clip,line_h)));
+                    }
 
                     // Same as the main log pane: anchor at press, extend on drag.
                     // Jump on plain click is decided on primary_released (not only
@@ -1266,6 +1316,7 @@ pub fn show_virtual_search_pane<S: LogStore + ?Sized>(
                                     ui,
                                     store,
                                     search_map,
+                                    base,
                                     body,
                                     pos,
                                     line_h,
@@ -1289,6 +1340,7 @@ pub fn show_virtual_search_pane<S: LogStore + ?Sized>(
                                     ui,
                                     store,
                                     search_map,
+                                    base,
                                     body,
                                     pos,
                                     line_h,
@@ -1362,7 +1414,7 @@ pub fn show_virtual_search_pane<S: LogStore + ?Sized>(
                         }
                         let line = store.line_at(master_idx).unwrap_or_else(|| Arc::from(""));
                         let parts = split_timestamp_prefix(&line);
-                        let prefix_text = format!("{:>6} | {}", master_idx + 1, parts.prefix);
+                        let prefix_text = format!("{:>6} | {}", base + master_idx + 1, parts.prefix);
                         let prefix_job = highlighted_job(
                             &prefix_text,
                             needles,
@@ -1465,11 +1517,11 @@ pub fn show_virtual_search_pane<S: LogStore + ?Sized>(
                                 if let Some(&master_idx) = search_map.get(row) {
                                     if let Some(line) = store.line_at(master_idx) {
                                         let len =
-                                            search_display_line(master_idx, &line).chars().count();
+                                            search_display_line(master_idx+if selection.link.source.is_some(){selection.link.base}else{0}, &line).chars().count();
                                         selection.anchor = Some(TextCaret { row, col: 0 });
                                         selection.focus = Some(TextCaret { row, col: len });
                                         selection.last_selected_text =
-                                            search_display_line(master_idx, &line);
+                                            search_display_line(master_idx+if selection.link.source.is_some(){selection.link.base}else{0}, &line);
                                     }
                                 }
                             }
@@ -1510,6 +1562,10 @@ pub fn show_virtual_search_pane<S: LogStore + ?Sized>(
         t.text_primary,
     );
 
+    if selection.link.source.is_some() && clicked.is_some(){
+        clicked=selection.link.clicked.and_then(|r|r.checked_sub(selection.link.base))
+            .and_then(|master|search_map.binary_search(&master).ok());
+    }
     if clicked.is_some() {
         ui.ctx().request_repaint();
     }

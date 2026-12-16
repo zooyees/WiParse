@@ -1,6 +1,6 @@
 # 测试工位落地：通用闭环（wait + 示波器停采 / 截图 / 波形源）
 
-适用版本 **WiParse 1.1.6**。工位机通常只有安装目录（exe + config + 计划 JSON），**没有** `.rs` 源码。落地 = 换本 zip 里的 GUI/CLI/MCP，改 `config.json`，用计划 JSON 跑测试。
+适用 **WiParse 1.2.7**。以下命令从便携目录执行。部署前先完成 [CLI、Cursor 与 ChatGPT 只读检查](DEPLOY_MCP.md)。文中计划来自源码的 `docs/examples`，部分预览目录不含示例。设备步骤仅用于已授权的工位。
 
 本文说明 **改了什么**、**怎么用**、**ASK 71 只是示例**。引擎不写死 `0x71`。
 
@@ -29,7 +29,7 @@
 |------|------|--------|
 | `instrument.command` | 与 GUI 控件同一套 `ControlCommand`。可用 `"ScopeStop"` 或 `{ "ScopeStop": null }` | 等到命令完成或 `timeout_s` |
 | `capture_scope` + `"save": true` | 截 PNG **写到** `evidence/<run>/scope/<tag>.png` | 等到文件写出 |
-| `capture_scope`（默认 `save: false`） | 与 1.1.3/`qi_pt_smoke` 相同：只排队截图，立刻进入下一步 | 不阻塞 |
+| `capture_scope`（默认 `save: false`） | 请求入队后异步处理，排队不代表截图已完成，按对应请求回执核对结果 | 不阻塞 |
 | `instrument.waveform_source` | 等同 GUI **「读取波形源文件」**：泰克用 **CURVe + WFMOutpre 组装 ISF**（屏幕时间窗），不是机内 `E:/`/`C:/` 源文件 | 等到落盘或超时 |
 
 **不会做的事：**
@@ -57,8 +57,8 @@
 ### 1.4 API / CLI / MCP
 
 - HTTP：`instrument.waveform_source`（立即 `{ accepted, job_id, device_id }`；完成看事件 `instrument.job_done`，含 `path` / `bytes`）
-- CLI：`wiparse ui instrument waveform-source --id 1 --dir D:\isf --filename ask71.isf`
-- MCP：`wiparse_ui` 增加 `op=instrument.waveform_source`（仍是 6 个工具，不是新工具名）
+- CLI：`.\bin\WiParse-CLI.exe ui instrument waveform-source --id 1 --dir D:\isf --filename ask71.isf`
+- MCP：`wiparse_ui` 增加 `op=instrument.waveform_source`
 - `instrument.command` 接受 `"ScopeStop"` 字符串
 
 闭环仍用 `wiparse_test start` + 计划 JSON；不要让模型去点 GUI，也不要 Read `serial.txt`。
@@ -67,14 +67,10 @@
 
 ## 2. 工位怎么换版本
 
-1. **完全退出** 正在跑的 `WiParse.exe`（不要覆盖正在运行的 exe）。
-2. 解压新的 `WiParse-Deploy.zip` 覆盖安装目录（推荐 `D:\software\WiParse` 或工位现用路径如 `D:\SOFTWARE\WiParse-Rust`）。
-3. 保留工位自己的 `config.json`（口、波特率、VISA 资源）。**补上** `apps.instruments.waveform_source_dir`（指向要存 ISF 的目录，需可写）。
-4. 拷贝示例计划 `docs\examples\ask71_waveform_source.json`（或按下面改自己的计划）。
-5. 覆盖 `mcp\wiparse` 后跑 `setup-mcp.cmd`，然后 **完全退出 Cursor 再打开**（半重启会仍是旧 MCP）。
-6. 先双击新 `WiParse.exe`，仪表页确认示波器已连接，串口页选好口。
-
-GUI 与 MCP 必须同为 **1.1.6+**。
+1. 保存工作并关闭旧实例。将新版完整目录放到独立位置，保留旧目录和原有配置备份。
+2. 核对工位端口、波特率、VISA 资源与可写的 `apps.instruments.waveform_source_dir`，不要覆盖原有配置或记录。
+3. 启动 `bin\WiParse.exe`，按部署指南核对版本与健康状态。迁移目录后重新注册 MCP，并重载客户端。
+4. 如需运行示例，先取得并审核 `docs\examples\ask71_waveform_source.json`，按工位调整测试参数并确认设备授权。
 
 ---
 
@@ -117,10 +113,10 @@ GUI 与 MCP 必须同为 **1.1.6+**。
 跑法（GUI 已开、示波器已连、串口已选）：
 
 ```powershell
-cd D:\software\WiParse
-.\WiParse-CLI.exe test run --plan docs\examples\ask71_waveform_source.json --port COM3 --baud 2000000
-.\WiParse-CLI.exe test status
-.\WiParse-CLI.exe test pack
+# 在包含 bin 和 docs 的 WiParse 部署目录执行
+.\bin\WiParse-CLI.exe test run --plan docs\examples\ask71_waveform_source.json --port COM3 --baud 2000000
+.\bin\WiParse-CLI.exe test status
+.\bin\WiParse-CLI.exe test pack
 ```
 
 MCP：`wiparse_test` `action=start`，`plan` 贴上述 JSON。轮询 `wiparse_brief` / `wiparse_test status`，结束用 `wiparse_report_pack`。
@@ -141,9 +137,9 @@ MCP：`wiparse_test` `action=start`，`plan` 贴上述 JSON。轮询 `wiparse_br
 示波器必须已在 GUI 仪表页连接。
 
 ```powershell
-.\WiParse-CLI.exe ui instrument list
-.\WiParse-CLI.exe ui instrument command --id 1 --json "\"ScopeStop\""
-.\WiParse-CLI.exe ui instrument waveform-source --id 1 --dir D:\isf --filename ask71.isf
+.\bin\WiParse-CLI.exe ui instrument list
+.\bin\WiParse-CLI.exe --% ui instrument command --id 1 --json "\"ScopeStop\""
+.\bin\WiParse-CLI.exe ui instrument waveform-source --id 1 --dir D:\isf --filename ask71.isf
 ```
 
 MCP：`wiparse_ui` `op=instrument.command` / `instrument.waveform_source`，参数放在 `params`。
@@ -164,7 +160,7 @@ MCP：`wiparse_ui` `op=instrument.command` / `instrument.waveform_source`，参�
 
 ## 6. 工位验收清单
 
-1. 关于页 / `wiparse version` 为 **1.1.6**
+1. 关于页 / `.\bin\WiParse-CLI.exe version` 为 **1.2.7**
 2. `config.json` 已设 `waveform_source_dir`，且与 `waveform_browser_dir` 不是同一个需求混用
 3. 示波器已连接；点一次 GUI「读取波形源文件」仍会弹另存为（按钮行为未改）
 4. 跑 `ask71_waveform_source.json`：新出现 ID/ASK71 后示波器停止，PNG 在 evidence，ISF 在配置目录
@@ -175,7 +171,7 @@ MCP：`wiparse_ui` `op=instrument.command` / `instrument.waveform_source`，参�
 
 ## 7. 离线 DDSSS（波形页）
 
-示波器采 **VCTX** 或 **ILTX**（线圈电压/电流也可以），把 ISF 加载进波形分析页，协议分析选 **DDSSS**，通道指到该曲线。默认合同是 SEQA、无 extension bit。CLI：`wiparse ui wave bus --kind ddsss --signal 0`。
+示波器采 **VCTX** 或 **ILTX**（线圈电压/电流也可以），把 ISF 加载进波形分析页，协议分析选 **DDSSS**，通道指到该曲线。默认合同是 SEQA、无 extension bit。CLI：`.\bin\WiParse-CLI.exe ui wave bus --kind ddsss --signal 0`。
 
 波形标注贴在解码通道上沿（随 Y 轴拖动跟随，四行不叠）：
 

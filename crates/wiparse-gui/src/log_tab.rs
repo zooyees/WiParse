@@ -1,5 +1,6 @@
 //! Log tab — disk-backed file store + live ring buffer, virtualized viewport.
 
+pub(crate) mod plot;
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use crate::theme::Tokens;
 pub(crate) const LOG_FONT_DEFAULT: f32 = 13.0;
 
 pub(crate) struct HistoryStore {
+    pub(crate) base:usize,
     lines: Vec<Arc<str>>,
     max_chars: usize,
 }
@@ -35,6 +37,7 @@ pub(crate) struct HistoryStore {
 impl HistoryStore {
     pub(crate) fn capture(store: &dyn LogStore) -> Self {
         Self {
+            base:0,
             lines: (0..store.line_count())
                 .filter_map(|i| store.line_at(i))
                 .collect(),
@@ -77,7 +80,16 @@ pub(crate) enum FindJump {
 }
 
 #[derive(Debug, Clone, Default)]
+pub(crate) struct RowClick {
+    pub source: Option<(u64,u64)>,
+    pub base:usize,
+    pub selected:Option<usize>,
+    pub pressed:Option<((u64,u64),usize,Pos2)>,
+    pub clicked:Option<usize>,
+}
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SearchSelectionState {
+    pub(crate) link: RowClick,
     pub(crate) anchor: Option<TextCaret>,
     pub(crate) focus: Option<TextCaret>,
     pub(crate) selecting: bool,
@@ -99,6 +111,7 @@ impl SearchSelectionState {
 
 #[derive(Clone)]
 pub(crate) struct PaneState {
+    pub(crate) link: RowClick,
     pub(crate) filter_draft: String,
     pub(crate) filter_applied: String,
     pub(crate) auto_parse: bool,
@@ -148,6 +161,7 @@ pub(crate) struct PaneState {
 impl Default for PaneState {
     fn default() -> Self {
         Self {
+            link: Default::default(),
             filter_draft: String::new(),
             filter_applied: String::new(),
             auto_parse: false,
@@ -859,6 +873,7 @@ impl LogTabPage {
 
     pub fn set_file_store(&mut self, store: Arc<FileLogStore>) {
         self.edit_status.clear();
+        self.view_id = NEXT_LOG_VIEW_ID.fetch_add(1, Ordering::Relaxed);
         self.backend = TabBackend::File(store);
         self.loading = false;
         self.index_progress = self.line_count();
@@ -890,6 +905,10 @@ impl LogTabPage {
         }
     }
 
+    pub(crate) fn api_line(&self, row:usize)->Option<Arc<str>> {
+        self.backend.line_at(row)
+    }
+
     pub fn lines_slice(&self, from: usize, limit: usize) -> Vec<String> {
         let total = self.line_count();
         let start = from.min(total);
@@ -898,6 +917,19 @@ impl LogTabPage {
             .filter_map(|i| self.backend.line_at(i).map(|s| s.to_string()))
             .collect()
     }
+
+    pub(crate) fn shared_slice(&self,from:usize,take:usize)->Vec<Arc<str>>{
+        (from..from.saturating_add(take).min(self.line_count())).filter_map(|i|self.backend.line_at(i)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_search_fixture(&mut self,query:&str,parse:bool){
+        self.set_pane_filter(0,query).unwrap();
+        self.list_all_matches(0);
+        self.panes[0].auto_parse=parse;
+    }
+    #[cfg(test)]
+    pub(crate) fn parsed_split_row(&self)->Option<usize>{self.panes[0].parse_row}
 
     pub(crate) fn ai_shared_lines(&self) -> Vec<Arc<str>> {
         (0..self.line_count()).filter_map(|i|self.backend.line_at(i)).collect()
@@ -1173,6 +1205,19 @@ impl LogTabPage {
         }
     }
 
+    pub(crate) fn link_rows(&mut self,source:Option<(u64,u64)>,selected:Option<usize>){
+        for pane in &mut self.panes {
+            for link in [&mut pane.link,&mut pane.search_selection.link] {
+                if link.source!=source {link.pressed=None;}
+                link.source=source;
+                link.selected=selected;
+                link.clicked=None;
+            }
+        }
+    }
+    pub(crate) fn take_row_click(&mut self)->Option<usize>{
+        self.panes.iter_mut().find_map(|p| p.link.clicked.take().or_else(||p.search_selection.link.clicked.take()))
+    }
     pub fn ui(&mut self, ui: &mut egui::Ui, lang: Lang, t: &Tokens, receiving: bool) {
         self.poll_background_tasks();
         let now = ui.input(|input| input.time);
@@ -1269,6 +1314,10 @@ impl LogTabPage {
         }
     }
 
+    fn display_base(&self)->usize{
+        self.panes.get(self.selected_pane).filter(|p|p.link.source.is_some())
+            .map_or(0,|p|p.history.as_ref().map_or_else(||self.dropped(),|h|h.base))
+    }
     fn open_goto_dialog(&mut self) {
         let pane_idx = self.selected_pane.min(self.panes.len().saturating_sub(1));
         let line = self
@@ -1282,7 +1331,7 @@ impl LogTabPage {
             })
             .unwrap_or(0)
             + 1;
-        self.goto_draft = line.to_string();
+        self.goto_draft = (self.display_base()+line).to_string();
         self.goto_open = true;
         self.goto_focus_requested = true;
     }
@@ -1441,8 +1490,9 @@ impl LogTabPage {
             });
         if go {
             if let Ok(line) = self.goto_draft.trim().parse::<usize>() {
-                if line > 0 {
-                    self.goto_line(line);
+                let base=self.display_base();
+                if line > base {
+                    self.goto_line(line-base);
                 }
             }
             dismiss = true;
@@ -1516,11 +1566,11 @@ impl LogTabPage {
                 .or(pane.last_view_row)
                 .unwrap_or(0)
                 + 1;
-            ui.label(
+            let line=self.display_base()+line;
+            ui.add(egui::Label::new(
                 RichText::new(format!("{} {line}", tr(lang, "log.line")))
                     .size(12.0)
-                    .color(t.text_muted),
-            );
+                    .color(t.text_muted)).extend());
         }
     }
 
@@ -1541,7 +1591,9 @@ impl LogTabPage {
             let compact = ui.max_rect().width() < 680.0;
             {
                 let pane = &mut self.panes[i];
-                let filter_width = (ui.max_rect().width() * 0.26).clamp(112., 260.);
+                let filter_width = if pane.link.source.is_some() && compact {
+                    (ui.max_rect().width()-455.).clamp(106.,154.)
+                }else{(ui.max_rect().width() * 0.26).clamp(112., 260.)};
                 let edit = ui.add_sized(
                     [filter_width, 26.0],
                     egui::TextEdit::singleline(&mut pane.filter_draft)
@@ -2067,6 +2119,7 @@ impl LogTabPage {
         if self.panes.get(idx).is_none() {
             return;
         }
+        self.panes[idx].link.base=self.dropped();
         let was_reviewing = self.panes[idx].history.is_some();
         if self.panes[idx].resume_tail {
             self.auto_scroll = true;
@@ -2241,6 +2294,7 @@ impl LogTabPage {
                         );
 
                         let pane = &mut self.panes[idx];
+                        pane.search_selection.link.base=pane.history.as_ref().map_or(pane.link.base,|h|h.base);
                         let active_row = pane
                             .highlight_master
                             .and_then(|master_idx| pane.search_map.binary_search(&master_idx).ok());

@@ -116,6 +116,17 @@ pub fn fetch_session_metrics(
     rel_from: Option<f64>,
     rel_to: Option<f64>,
 ) -> Result<Vec<MetricRow>, DbError> {
+    fetch_metrics_page(conn,session_id,rel_from,rel_to,None)
+}
+
+/// Optional bounded window; break equal-time ties by insertion identity.
+pub fn fetch_metrics_page(
+    conn: &Connection,
+    session_id: i64,
+    rel_from: Option<f64>,
+    rel_to: Option<f64>,
+    page: Option<(u64,u64)>,
+) -> Result<Vec<MetricRow>, DbError> {
     let mut sql = String::from(
         "SELECT rel_time, v_in, i_in, v_out, i_out, v_bat, i_bat, eff, power, temp, battery
          FROM charging_metrics WHERE session_id=?1 ",
@@ -131,6 +142,9 @@ pub fn fetch_session_metrics(
         });
     }
     sql.push_str("ORDER BY rel_time ASC");
+    if let Some((limit,offset))=page {
+        sql.push_str(&format!(", rowid ASC LIMIT {limit} OFFSET {offset}"));
+    }
 
     let mut stmt = conn.prepare(&sql)?;
     let map_row = |r: &rusqlite::Row| -> rusqlite::Result<MetricRow> {
@@ -192,6 +206,18 @@ pub fn export_metrics_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_wave_metrics_page_preserves_equal_time_rows() {
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE charging_metrics(session_id,rel_time,v_in,i_in,v_out,i_out,v_bat,i_bat,eff,power,temp,battery);
+        INSERT INTO charging_metrics VALUES(1,1,10,0,0,0,0,0,0,0,0,0),(1,1,20,0,0,0,0,0,0,0,0,0),(1,2,30,0,0,0,0,0,0,0,0,0);").unwrap();
+        let a=fetch_metrics_page(&db,1,None,None,Some((1,0))).unwrap();
+        let b=fetch_metrics_page(&db,1,Some(1.),Some(1.),Some((2,1))).unwrap();
+        assert_eq!(a.len(),1);
+        assert_eq!(b.len(),1);
+        assert_eq!(metrics_to_wave(&b,&["v_in"])["points"][0][1],20.);
+    }
 
     #[test]
     fn wave_shape() {

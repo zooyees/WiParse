@@ -10,17 +10,28 @@ param(
     [switch]$RegisterUser,
     [string]$ProjectDir = "",
     [string]$Url = "http://127.0.0.1:7878",
+    [switch]$ReadOnly,
     [switch]$SkipNpm,
-    [switch]$VerifyOnly
+    [switch]$VerifyOnly,
+    [string]$PackageRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
 $McpDir = $PSScriptRoot
+if ($PackageRoot) {
+    $McpDir = (Resolve-Path -LiteralPath (Join-Path $PackageRoot 'mcp\wiparse')).Path
+}
 $IndexJs = Join-Path $McpDir "dist\index.js"
-$Parent = Split-Path $McpDir -Parent
-$Root = Split-Path $Parent -Parent
-if (-not (Test-Path (Join-Path $Root "WiParse.exe")) -and -not (Test-Path (Join-Path $Root "bin\WiParse.exe"))) {
-    $Root = $McpDir
+if ($VerifyOnly -and ($ProjectDir -or $RegisterUser)) { throw "VerifyOnly cannot register Cursor" }
+if ($ProjectDir -and $RegisterUser) { throw "Choose project OR user registration" }
+if ($ProjectDir) {
+    if (-not (Test-Path -LiteralPath $ProjectDir -PathType Container)) { throw "Project directory does not exist" }
+    $ProjectDir = (Resolve-Path -LiteralPath $ProjectDir).Path
+}
+$Url = $Url.TrimEnd('/')
+$uri = [uri]$Url
+if (-not $uri.IsAbsoluteUri -or $uri.Scheme -notin @('http','https') -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
+    throw "Use a GUI API base URL without credentials, query or fragment"
 }
 
 function Fail([string]$Message) {
@@ -28,14 +39,10 @@ function Fail([string]$Message) {
     exit 1
 }
 
-function ToPosix([string]$Path) {
-    $Path.Replace("\", "/")
-}
-
 function Find-Node {
     # Resolve only at setup time; the shipped package contains no machine paths.
     $bundled = [IO.Path]::GetFullPath((Join-Path $McpDir '..\..\runtime\node\node.exe'))
-    if (Test-Path -LiteralPath $bundled) { return $bundled }
+    if (Test-Path -LiteralPath $bundled -PathType Leaf) { return $bundled }
     $cmd = Get-Command node -ErrorAction SilentlyContinue
     if ($cmd -and $cmd.Source) {
         return $cmd.Source
@@ -46,65 +53,12 @@ function Find-Node {
         (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe")
     )
     foreach ($g in $guesses) {
-        if ($g -and (Test-Path $g)) { return $g }
+        if ($g -and (Test-Path -LiteralPath $g)) { return $g }
     }
     return $null
 }
 
-function Write-Utf8NoBom([string]$Path, [string]$Text) {
-    $enc = New-Object System.Text.UTF8Encoding $false
-    [System.IO.File]::WriteAllText($Path, $Text, $enc)
-}
-
-function New-McpJson([string]$NodeExe, [string]$IndexPath, [string]$ApiUrl) {
-    $n = ToPosix $NodeExe
-    $i = ToPosix $IndexPath
-    @"
-{
-  "mcpServers": {
-    "wiparse": {
-      "command": "$n",
-      "args": ["$i"],
-      "env": {
-        "WIPARSE_URL": "$ApiUrl"
-      }
-    }
-  }
-}
-"@
-}
-
-function Merge-McpJson([string]$NodeExe, [string]$DestPath, [string]$WiparseJson) {
-    $dir = Split-Path $DestPath -Parent
-    if (-not (Test-Path $dir)) {
-        New-Item -ItemType Directory -Path $dir | Out-Null
-    }
-    $mergeJs = Join-Path $env:TEMP "wiparse-merge-mcp.js"
-    $payload = Join-Path $env:TEMP "wiparse-server.json"
-    Write-Utf8NoBom $payload $WiparseJson
-    Write-Utf8NoBom $mergeJs @'
-const fs = require("fs");
-const dest = process.argv[2];
-const wiparse = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
-let root = { mcpServers: {} };
-if (fs.existsSync(dest)) {
-  try {
-    root = JSON.parse(fs.readFileSync(dest, "utf8"));
-  } catch {
-    fs.copyFileSync(dest, dest + ".bak");
-    root = { mcpServers: {} };
-  }
-  if (!root || typeof root !== "object") root = {};
-  if (!root.mcpServers || typeof root.mcpServers !== "object") root.mcpServers = {};
-}
-root.mcpServers.wiparse = wiparse;
-fs.writeFileSync(dest, JSON.stringify(root, null, 2) + "\n");
-'@
-    & $NodeExe $mergeJs $DestPath $payload
-    if ($LASTEXITCODE -ne 0) { Fail "failed to write $DestPath" }
-}
-
-if (-not (Test-Path $IndexJs)) {
+if (-not (Test-Path -LiteralPath $IndexJs -PathType Leaf)) {
     Fail "missing dist\index.js under $McpDir (copy the whole mcp\wiparse folder)"
 }
 
@@ -115,6 +69,7 @@ if (-not $node) {
 
 $nodeVer = & $node -v
 Write-Host "Node: $node $nodeVer"
+if ($LASTEXITCODE -ne 0) { Fail "Node could not start" }
 if ($nodeVer -match "v(\d+)") {
     $major = [int]$Matches[1]
     if ($major -lt 18) {
@@ -123,67 +78,109 @@ if ($nodeVer -match "v(\d+)") {
 }
 
 $sdk = Join-Path $McpDir "node_modules\@modelcontextprotocol\sdk"
-if ($VerifyOnly) {
-    if (-not (Test-Path $sdk)) {
-        Fail "node_modules missing; run setup-mcp.ps1 without -VerifyOnly"
+if (-not (Test-Path -LiteralPath $sdk)) {
+    if ($VerifyOnly -or $SkipNpm -or (Test-Path -LiteralPath (Join-Path $McpDir '..\..\runtime\node\node.exe'))) {
+        Fail "Missing MCP dependencies. Restore the complete portable folder, or run npm ci in the source checkout."
     }
-} elseif (-not $SkipNpm -and -not (Test-Path $sdk)) {
-    $npm = Get-Command npm -ErrorAction SilentlyContinue
-    if (-not $npm) {
-        Fail "npm not found; install Node.js LTS (includes npm), or copy node_modules with this folder"
-    }
-    Write-Host "Installing production deps (npm install --omit=dev)..."
-    Push-Location $McpDir
+    $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if (-not $npm) { Fail "npm not found. Restore the complete portable folder." }
+    Push-Location -LiteralPath $McpDir
     try {
-        npm install --omit=dev
+        & $npm.Source install --omit=dev
         if ($LASTEXITCODE -ne 0) { Fail "npm install failed" }
-    } finally {
-        Pop-Location
+    } finally { Pop-Location }
+}
+$action = "generate"
+$dest = Join-Path $McpDir "cursor.mcp.generated.json"
+if ($VerifyOnly) {
+    $action = "verify"
+} elseif ($RegisterUser) {
+    $dest = Join-Path $env:USERPROFILE ".cursor\mcp.json"
+    $action = "merge"
+} elseif ($ProjectDir) {
+    $dest = Join-Path $ProjectDir ".cursor\mcp.json"
+    $action = "merge"
+}
+
+# Native arguments preserve Unicode paths on Windows PowerShell 5.1.
+@'
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const [index, url, action, dest, readOnly] = process.argv.slice(2);
+const load = require('node:module').createRequire(index);
+const { Client } = load('@modelcontextprotocol/sdk/client/index.js');
+const { StdioClientTransport } = load('@modelcontextprotocol/sdk/client/stdio.js');
+const posix = p => p.replaceAll('\\', '/');
+const server = { command: posix(process.execPath), args: [posix(index)], env: { WIPARSE_URL: url, ...(readOnly==="True"?{WIPARSE_MCP_READ_ONLY:"1"}:{}) } };
+const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+function save() {
+  let config = {mcpServers:{}};
+  let original;
+  if (action === 'merge' && fs.existsSync(dest)) {
+    original = fs.readFileSync(dest);
+    try {
+      config = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(original));
+    } catch {
+      throw new Error('Invalid UTF-8/JSON. Existing Cursor config left unchanged. Merge manually.');
     }
-} elseif (Test-Path $sdk) {
-    Write-Host "Using existing node_modules"
-} elseif ($SkipNpm) {
-    Fail "node_modules missing and -SkipNpm was set"
+    if (!object(config) || ('mcpServers' in config && !object(config.mcpServers))) {
+      throw new Error('Invalid Cursor config structure. File left unchanged.');
+    }
+    config.mcpServers ??= {};
+    if (config.mcpServers.wiparse?.env?.WIPARSE_MCP_READ_ONLY &&
+        !server.env.WIPARSE_MCP_READ_ONLY) {
+      server.env.WIPARSE_MCP_READ_ONLY = config.mcpServers.wiparse.env.WIPARSE_MCP_READ_ONLY;
+    }
+    if (JSON.stringify(config.mcpServers.wiparse) === JSON.stringify(server)) {
+      console.log('Already registered:',dest);
+      return;
+    }
+  }
+  config.mcpServers.wiparse = server;
+  fs.mkdirSync(path.dirname(dest), {recursive:true});
+  const temp = dest + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(temp, JSON.stringify(config,null,2)+'\n', {flag:'wx',mode:0o600});
+    if (original) {
+      if (!original.equals(fs.readFileSync(dest))) throw new Error('Config changed. Retry.');
+      const backup = dest + '.' + randomUUID() + '.bak';
+      fs.writeFileSync(backup, original, {flag:'wx',mode:0o600});
+      console.log('Original saved:',backup);
+    } else if (action === 'merge' && fs.existsSync(dest)) {
+      throw new Error('Config created concurrently. Retry.');
+    }
+    fs.renameSync(temp, dest);
+    console.log(action === 'merge' ? 'Registered:' : 'Example only:',dest);
+  } finally { fs.rmSync(temp,{force:true}); }
 }
-
-$fullJson = New-McpJson $node $IndexJs $Url
-$wiparseJson = @"
-{"command":"$(ToPosix $node)","args":["$(ToPosix $IndexJs)"],"env":{"WIPARSE_URL":"$Url"}}
-"@
-
-$generated = Join-Path $McpDir "cursor.mcp.generated.json"
-Write-Utf8NoBom $generated $fullJson
-Write-Host "Wrote $generated"
-
-if (Test-Path (Join-Path $Root "WiParse.exe")) {
-    $rootCfg = Join-Path $Root "cursor.mcp.json"
-    Write-Utf8NoBom $rootCfg $fullJson
-    Write-Host "Wrote $rootCfg"
+async function check() {
+  const transport = new StdioClientTransport({...server,env:server.env,stderr:'inherit'});
+  const client = new Client({name:'wiparse-setup',version:'1.0.0'});
+  const timeout = setTimeout(()=>{console.error('MCP startup timed out');process.exit(1)},15000);
+  try {
+    await client.connect(transport);
+    const version = client.getServerVersion()?.version;
+    const names = (await client.listTools()).tools.map(t=>t.name);
+    const expected = ['brief','select','test','send','report_pack','ui','catalog','query','action','batch'].map(s=>'wiparse_'+s);
+    if (version !== load('../package.json').version || !expected.every(n=>names.includes(n))) {
+      throw new Error('MCP version or tool list mismatch');
+    }
+    console.log('MCP',version,names.length,'tools:',names.join(', '));
+  } finally {await client.close();clearTimeout(timeout)}
+  if (action !== 'verify') save();
 }
-
-if ($RegisterUser) {
-    $userMcp = Join-Path $env:USERPROFILE ".cursor\mcp.json"
-    Merge-McpJson $node $userMcp $wiparseJson
-    Write-Host "Updated $userMcp"
-}
-
-if ($ProjectDir) {
-    $projMcp = Join-Path $ProjectDir ".cursor\mcp.json"
-    Merge-McpJson $node $projMcp $wiparseJson
-    Write-Host "Updated $projMcp"
-}
-
-Write-Host ""
-Write-Host "Health check $Url ..."
+check().catch(e=>{console.error(e.message);process.exitCode=1});
+'@ | & $node - $IndexJs $Url $action $dest ($ReadOnly.IsPresent.ToString())
+if ($LASTEXITCODE -ne 0) { Fail "MCP self-check or configuration failed" }
 try {
-    $health = Invoke-RestMethod -Uri "$Url/v1/health" -TimeoutSec 3
-    Write-Host ("GUI API ok: " + ($health | ConvertTo-Json -Compress))
+    $health = Invoke-RestMethod -Uri "$Url/v1/health" -TimeoutSec 4 -MaximumRedirection 0
+    if (-not $health.ok -or -not $health.data.version) { throw "Unexpected GUI health response" }
+    $expected = (Get-Content -LiteralPath (Join-Path $McpDir "package.json") -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    Write-Host "GUI API OK: $Url version $($health.data.version)"
+    if ($health.data.version -ne $expected) { Write-Warning "GUI version differs from MCP $expected" }
 } catch {
-    Write-Host "GUI API not reachable. Start WiParse.exe first, then restart Cursor." -ForegroundColor Yellow
+    if ($VerifyOnly) { Fail "GUI API unavailable. Check WiParse.exe and -Url." }
+    Write-Warning "GUI API unavailable. Check WiParse.exe and -Url before using MCP."
 }
-
-Write-Host ""
-Write-Host "Done. Fully quit and reopen Cursor. Confirm 6 tools: wiparse_brief, wiparse_select, wiparse_test, wiparse_send, wiparse_report_pack, wiparse_ui"
-if (-not $RegisterUser -and -not $ProjectDir) {
-    Write-Host "This run did not register Cursor. Re-run with -RegisterUser, or copy cursor.mcp.generated.json into %USERPROFILE%\.cursor\mcp.json"
-}
+if ($action -eq 'merge') { Write-Host "Reload Cursor. Test wiparse_ui with op=state." }

@@ -1,11 +1,9 @@
-# WiParse C+E 部署说明（GUI 内嵌 API）
-
-架构：**C（GUI 单进程内嵌 localhost API）+ E（MCP/Agent 可直接 HTTP）**。
+# WiParse 1.2.7 本机 API 部署
 
 - **长驻进程**：`WiParse.exe` 独占串口 / 仪器，画面走进程内通道（不经网络）。
 - **嵌入式 API**：默认 `http://127.0.0.1:7878`
 - **CLI**：默认 attach `WIPARSE_URL` / `--url` / `http://127.0.0.1:7878`；GUI 未运行则报连接错误，不会悄悄打开本机串口。`--local` 才在本进程独占设备。
-- **MCP**：`WIPARSE_URL` + `wiparse_brief` / `wiparse_select` / `wiparse_test` / `wiparse_send` / `wiparse_report_pack` / `wiparse_ui`（HTTP，紧凑 JSON）。
+- **MCP**：`WIPARSE_URL` + `wiparse_catalog` / `wiparse_query` / `wiparse_action` / `wiparse_batch` / `wiparse_brief` / `wiparse_select` / `wiparse_test` / `wiparse_send` / `wiparse_report_pack` / `wiparse_ui`（客户端通过 stdio 启动 Node，Node 通过本机 HTTP 访问 GUI）。
 
 不单独部署 daemon。
 
@@ -13,44 +11,40 @@
 
 ## 1. 产物与目录
 
-Release 打包后建议目录：
+以下路径以便携目录为工作目录。启动 GUI 即可使用内嵌 API，独立 Service 的接口见 [自动化服务](AUTOMATION-SERVICE.md)。
 
-```
-dist/
-  WiParse.exe          # GUI（内嵌 API）
-  WiParse-CLI.exe      # 薄 CLI（可 attach）
+```text
+bin\WiParse.exe
+bin\WiParse-CLI.exe
+bin\WiParse-Service.exe
+runtime\node\node.exe
+mcp\wiparse\dist\index.js
 ```
 
-本机构建：
-
-```powershell
-cargo build --release -p wiparse-gui -p wiparse-cli
-Copy-Item target\release\wiparse-gui.exe dist\WiParse.exe -Force
-Copy-Item target\release\wiparse.exe     dist\WiParse-CLI.exe -Force
-```
+保留整个便携目录。仅从源码构建 GUI、CLI 时用 `cargo build --release -p wiparse-gui -p wiparse-cli`，编译输出位于 `target\release`，不含全部工位资源。
 
 ---
 
 ## 2. 日常启动
 
 1. **先启动 GUI**（必须长驻）  
-   双击 `WiParse.exe`，或：
+   双击 `bin/WiParse.exe`，或：
 
    ```powershell
-   .\dist\WiParse.exe
+   .\bin\WiParse.exe
    ```
 
 2. API 默认监听 `127.0.0.1:7878`。改绑定：
 
    ```powershell
    $env:WIPARSE_API_BIND = "127.0.0.1:7879"
-   .\dist\WiParse.exe
+   .\bin\WiParse.exe
    ```
 
 3. 健康检查：
 
    ```powershell
-   .\dist\WiParse-CLI.exe api health
+   .\bin\WiParse-CLI.exe api health
    # 或
    curl http://127.0.0.1:7878/v1/health
    ```
@@ -114,7 +108,7 @@ NDJSON 事件流（Agent 订阅用），例如 `serial.line`、`instrument.measu
 CLI：
 
 ```powershell
-.\dist\WiParse-CLI.exe api events --since-seq 0
+.\bin\WiParse-CLI.exe api events --since-seq 0
 ```
 
 ---
@@ -126,42 +120,35 @@ CLI：
 ```powershell
 $env:WIPARSE_URL = "http://127.0.0.1:7878"
 
-.\dist\WiParse-CLI.exe api health
-.\dist\WiParse-CLI.exe api capabilities
-.\dist\WiParse-CLI.exe serial select --port COM4 --baud 200000
-.\dist\WiParse-CLI.exe serial start --port COM3 --baud 2000000
-.\dist\WiParse-CLI.exe serial send --port COM3 --hex AA55
-.\dist\WiParse-CLI.exe serial read --port COM3 --max-logs 50
-.\dist\WiParse-CLI.exe serial stop
+.\bin\WiParse-CLI.exe api health
+.\bin\WiParse-CLI.exe api capabilities
+.\bin\WiParse-CLI.exe ui state
+```
 
-.\dist\WiParse-CLI.exe ui show --tab serial
-.\dist\WiParse-CLI.exe ui state
-.\dist\WiParse-CLI.exe ui calc set --card lc --params "{\"inductance\":\"10\",\"capacitance\":\"100\"}"
+下列示例会操作设备，执行前确认授权、目标和参数。
 
-.\dist\WiParse-CLI.exe api invoke serial.ports
-.\dist\WiParse-CLI.exe api invoke --method serial.ports --params "{}"
+```powershell
+.\bin\WiParse-CLI.exe serial select --port COM4 --baud 200000
+.\bin\WiParse-CLI.exe serial start --port COM3 --baud 2000000
+.\bin\WiParse-CLI.exe serial send --port COM3 --hex AA55
+.\bin\WiParse-CLI.exe serial read --port COM3 --max-logs 50
+.\bin\WiParse-CLI.exe serial stop
+
+.\bin\WiParse-CLI.exe ui show --tab serial
+.\bin\WiParse-CLI.exe ui state
+.\bin\WiParse-CLI.exe api invoke serial.ports
+.\bin\WiParse-CLI.exe api invoke --method serial.ports --params "{}"
 ```
 
 强制本地（不 attach、自己开串口）：
 
 ```powershell
-.\dist\WiParse-CLI.exe --local ports
+.\bin\WiParse-CLI.exe --local ports
 ```
 
-典型 Agent 串口流程：
+## 6. MCP 客户端通过 stdio 接入
 
-```powershell
-.\dist\WiParse-CLI.exe serial start --port COM3 --baud 2000000
-.\dist\WiParse-CLI.exe serial send --port COM3 --hex AA55
-.\dist\WiParse-CLI.exe serial read --port COM3 --max-logs 50
-.\dist\WiParse-CLI.exe serial stop
-```
-
----
-
-## 6. MCP（E：直连 HTTP）
-
-`mcp/wiparse` 六个工具（紧凑 JSON，HTTP）：`wiparse_brief`、`wiparse_select`、`wiparse_test`、`wiparse_send`、`wiparse_report_pack`、`wiparse_ui`。不要把 `serial.txt` 或 ISF 点列读进模型。`wiparse_ui` 的 `op=instrument.overview` 返回孪生面板状态（无波形点列）；`op=instrument.waveform_source` 只返回路径/字节数。`op=project.*` / `report.open` 操作测试报告项目索引（路径须在当前项目 jail 内，**不**回传文件正文）。`op=test_tool.run` / `test_tool.stop` 驱动 Testing Hub 插件。
+`mcp/wiparse` 提供 [10 个工具及分步调用指南](DEPLOY_MCP.md)，使用 stdio 传递紧凑 JSON。`wiparse_catalog`、`wiparse_query`、`wiparse_action`、`wiparse_batch`、`wiparse_brief`、`wiparse_select`、`wiparse_test`、`wiparse_send`、`wiparse_report_pack`、`wiparse_ui`。不要把 `serial.txt` 或 ISF 点列读进模型。`wiparse_ui` 的 `op=instrument.overview` 返回孪生面板状态（无波形点列）；`op=instrument.waveform_source` 只返回路径/字节数。`op=project.*` / `report.open` 操作测试报告项目索引（路径须在当前项目 jail 内，**不**回传文件正文）。`op=test_tool.run` / `test_tool.stop` 驱动 Testing Hub 插件。
 
 闭环计划与工位步骤见 [`WORKSTATION_CLOSED_LOOP.md`](WORKSTATION_CLOSED_LOOP.md)。
 
@@ -173,7 +160,7 @@ Cursor / MCP 配置由 `mcp/wiparse/setup-mcp.ps1 -RegisterUser` 按对机真实
 
 ```powershell
 cd mcp\wiparse
-npm install
+npm ci
 npm run build
 ```
 
@@ -193,9 +180,7 @@ Agent 推荐：`wiparse_ui` 切到串口页 → `wiparse_select` 选口（不打
 
 ## 8. 快速验收清单
 
-- [ ] 启动 `WiParse.exe`
-- [ ] `WiParse-CLI.exe api health` → `ok: true`
-- [ ] `api capabilities` 含 `ui.show` / `serial.select` / `instrument.*` / `ui.project.list` / `ui.report.open`
-- [ ] `WiParse-CLI.exe ui state`（GUI 已开）
-- [ ] MCP `wiparse_brief` / `wiparse_select` / `wiparse_ui` 有返回
-- [ ] `dist` 中两个 exe 为本次 release 构建
+- [ ] 打开 `bin\WiParse.exe` 后，`.\bin\WiParse-CLI.exe api health` 返回 `ok: true`。
+- [ ] `.\bin\WiParse-CLI.exe api capabilities` 返回方法目录，`.\bin\WiParse-CLI.exe ui state` 与当前界面一致。
+- [ ] MCP 能列出 10 项工具，并可用 `wiparse_ui` 的 `state` 读取当前状态。
+- [ ] 对照清单核验 GUI、CLI、MCP 版本和构建标识。只读联调无需选口、发数或运行测试。

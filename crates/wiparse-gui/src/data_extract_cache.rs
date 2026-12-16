@@ -74,6 +74,9 @@ pub fn file_content_fp(path: &Path, text: &str) -> String {
 pub fn rules_hash(header: &str, filters: &[String], kinds: &[String]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "selectors-v2".hash(&mut h);
+    if kinds.iter().any(|k| k.eq_ignore_ascii_case("power") || k.eq_ignore_ascii_case("mw")) {
+        "power-native-mW-v1".hash(&mut h);
+    }
     header.hash(&mut h);
     filters.hash(&mut h);
     kinds.hash(&mut h);

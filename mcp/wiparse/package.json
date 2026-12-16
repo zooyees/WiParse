@@ -1,7 +1,7 @@
 {
   "name": "wiparse-mcp",
   "version": "1.2.7",
-  "description": "MCP server for WiParse GUI HTTP API (brief / select / test / send / pack / ui)",
+  "description": "MCP server for WiParse GUI HTTP API (catalog / analysis / batch / UI / devices / testing)",
   "type": "module",
   "bin": {
     "wiparse-mcp": "./dist/index.js"
@@ -10,7 +10,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsc && node dist/index.js",
-    "test": "node test/smoke.mjs"
+    "test": "node test/smoke.mjs && node test/resilience.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

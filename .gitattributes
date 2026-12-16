@@ -10,3 +10,16 @@ mcp/wiparse/package.json -text whitespace=cr-at-eol
 mcp/wiparse/package-lock.json -text whitespace=cr-at-eol
 mcp/wiparse/dist/** -text whitespace=cr-at-eol
 docs/verification/** -text whitespace=cr-at-eol
+packaging/windows/** -text whitespace=cr-at-eol
+mcp/wiparse/src/http.ts -text whitespace=cr-at-eol
+mcp/wiparse/src/index.ts text eol=crlf
+mcp/wiparse/src/policy.ts text eol=crlf
+mcp/wiparse/src/server.ts text eol=crlf
+mcp/wiparse/test/*.mjs text eol=crlf
+mcp/wiparse/setup-mcp.cmd text eol=lf
+mcp/wiparse/setup-mcp.ps1 text eol=lf
+config.default.json text eol=crlf
+scripts/*-portable-release.py text eol=crlf
+third_party/winit/** -text
+third_party/winit/src/platform_impl/windows/event_loop.rs text eol=crlf
+third_party/winit/src/platform_impl/windows/window.rs text eol=crlf

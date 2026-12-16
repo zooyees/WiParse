@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "wiparse": {
-      "command": "C:/Program Files/nodejs/node.exe",
-      "args": ["D:/software/WiParse/mcp/wiparse/dist/index.js"],
+      "command": "<WiParse解压目录>/runtime/node/node.exe",
+      "args": ["<WiParse解压目录>/mcp/wiparse/dist/index.js"],
       "env": {
         "WIPARSE_URL": "http://127.0.0.1:7878"
       }

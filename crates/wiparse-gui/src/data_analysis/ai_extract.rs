@@ -44,6 +44,12 @@ impl DataAnalysisPanel {
         ctx: &egui::Context,
         cancel: Arc<AtomicBool>,
     ) -> crate::ai::agent::HostReply {
+        self.extract_for_host(params,ctx,cancel,true)
+    }
+
+    /// MCP queries must not inherit the GUI Agent's project archive destination.
+    pub(crate) fn extract_for_host(&mut self, params:&Value, ctx:&egui::Context,
+        cancel:Arc<AtomicBool>, archive_project:bool) -> crate::ai::agent::HostReply {
         use crate::ai::agent::{failure, spawn_work, HostReply};
         if let Some(quality)=self.imported_quality.as_ref().filter(|q|q["preview_bytes"].is_number()){
             return HostReply::value(json!({"ok":false,"error":"DATA.PARTIAL_PREVIEW: split the original input or use serial file analysis","data":{"complete":false,"coverage":{"complete":false,"preview_bytes":quality["preview_bytes"],"total_bytes":quality["total"]},"dataset_archive":null,"query_id":null}}))
@@ -67,12 +73,12 @@ impl DataAnalysisPanel {
             .and_then(|p| p.file_name())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        if retain {
+        if retain && archive_project {
             ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::new("ai-file-dataset"), Arc::downgrade(&cache))
             });
         }
-        let storage=ctx.data(|d|d.get_temp::<std::path::PathBuf>(egui::Id::new("wiparse-ai-project-root")).zip(d.get_temp::<String>(egui::Id::new("wiparse-ai-project-id"))));
+        let storage=archive_project.then(||ctx.data(|d|d.get_temp::<std::path::PathBuf>(egui::Id::new("wiparse-ai-project-root")).zip(d.get_temp::<String>(egui::Id::new("wiparse-ai-project-id"))))).flatten();
         spawn_work(ctx, move || {
             let header = params["header"].as_str().unwrap_or("");
             let Some(fields) = params["fields"].as_array() else {

@@ -11,6 +11,7 @@ pub struct EventBus {
 
 #[derive(Default)]
 struct Inner {
+    epoch: std::sync::OnceLock<uuid::Uuid>,
     seq: AtomicU64,
     subscribers: Mutex<Vec<Sender<String>>>,
     history: Mutex<VecDeque<(u64, String)>>,
@@ -26,6 +27,10 @@ impl EventBus {
     }
 
     pub fn publish(&self, event_type: &str, data: Value, session_id: Option<String>) {
+        // A publish and the subscribe replay cut must be ordered together.
+        let Ok(mut subs) = self.inner.subscribers.lock() else {
+            return;
+        };
         let seq = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let envelope = EventEnvelope {
             event_type: event_type.into(),
@@ -44,7 +49,7 @@ impl EventBus {
                 history.pop_front();
             }
         }
-        if let Ok(mut subs) = self.inner.subscribers.lock() {
+        {
             // A slow subscriber is disconnected when its bounded queue fills.
             subs.retain(|tx| match tx.try_send(line.clone()) {
                 Ok(()) => true,
@@ -76,7 +81,8 @@ impl EventBus {
                     )
                 })
                 .unwrap_or_default();
-            let gap = since_seq > 0 && oldest.is_some_and(|first| since_seq + 1 < first);
+            let gap =
+                since_seq > 0 && oldest.is_some_and(|first| since_seq.saturating_add(1) < first);
             let hello = json!({
                 "type": "subscribed",
                 "seq": seq,
@@ -91,6 +97,67 @@ impl EventBus {
             return Ok(rx);
         }
         Err("event bus unavailable")
+    }
+
+    /// Copy only the requested slice. Parsing outside the lock keeps RX responsive.
+    pub(super) fn page(&self, p: &Value) -> Result<Value, &'static str> {
+        let epoch = self.inner.epoch.get_or_init(uuid::Uuid::new_v4).to_string();
+        if p.get("epoch")
+            .is_some_and(|v| v.as_str() != Some(epoch.as_str()))
+        {
+            return Err("EVENTS.SESSION_CHANGED: restart with since_seq=0");
+        }
+        let since = p["since_seq"].as_u64().unwrap_or(0);
+        let limit = p["limit"].as_u64().unwrap_or(32);
+        if !(1..=128).contains(&limit)
+            || !p.as_object().is_some_and(|o| {
+                o.iter().all(|(k, v)| {
+                    k == "epoch" || matches!(k.as_str(), "since_seq" | "limit") && v.is_u64()
+                })
+            })
+        {
+            return Err("EVENTS.INVALID_PAGE");
+        }
+        let h = self
+            .inner
+            .history
+            .lock()
+            .map_err(|_| "EVENTS.UNAVAILABLE")?;
+        let newest = h.back().map_or(0, |e| e.0);
+        if since > newest {
+            return Err("EVENTS.SEQUENCE_RESET: restart with since_seq=0");
+        }
+        let oldest = h.front().map(|e| e.0);
+        let mut budget = 512 * 1024;
+        let mut next = since;
+        let mut lines = Vec::new();
+        let mut omitted = Vec::new();
+        for (seq, s) in h
+            .iter()
+            .filter(|(seq, _)| *seq > since)
+            .take(limit as usize)
+        {
+            if s.len() > 512 * 1024 {
+                omitted.push(*seq);
+            } else if s.len() > budget {
+                break;
+            } else {
+                budget -= s.len();
+                lines.push(s.clone());
+            }
+            next = *seq;
+        }
+        drop(h);
+        let events = lines
+            .iter()
+            .map(|s| serde_json::from_str::<Value>(s))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "EVENTS.BAD_RECORD")?;
+        Ok(
+            json!({"epoch":epoch,"events":events,"next_seq":next,"oldest_seq":oldest,"latest_seq":newest,
+            "has_more":next<newest,"oversized_sequences":omitted,
+            "gap":!omitted.is_empty()||oldest.is_some_and(|s|since.saturating_add(1)<s)}),
+        )
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -151,4 +218,23 @@ mod tests {
         assert!(bus.subscribe(0).is_err());
         drop(subscribers);
     }
+}
+
+#[test]
+fn mcp_event_cursor_replays_without_loss_or_duplicates() {
+    let bus = EventBus::new();
+    for i in 0..520 {
+        bus.publish("offline", json!(i), None);
+    }
+    let first = bus.page(&json!({"limit":2})).unwrap();
+    assert_eq!(first["gap"], true);
+    assert!(EventBus::new()
+        .page(&json!({"epoch":first["epoch"]}))
+        .is_err());
+    assert_eq!(first["next_seq"], 10);
+    let next = bus.page(&json!({"since_seq":10})).unwrap();
+    assert_eq!(next["events"][0]["seq"], 11);
+    assert_eq!(next["gap"], false);
+    assert!(bus.page(&json!({"limit":0})).is_err());
+    assert!(bus.page(&json!({"since_seq":521})).is_err());
 }

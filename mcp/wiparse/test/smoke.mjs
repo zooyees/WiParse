@@ -20,7 +20,7 @@ const client=new Client({name:'wiparse-release-smoke',version:'1.0.0'});
 try {
   await client.connect(transport);
   assert.equal(client.getServerVersion().version,version);
-  const list=await client.listTools();assert.equal(list.tools.length,6);
+  const list=await client.listTools();assert.equal(list.tools.length,10);
   assert(list.tools.some(t=>t.name==='wiparse_ui'));
   for(const [op,params,method] of [
     ['agent.tasks',{task_id:'example',after_seq:10,limit:8},'agent.tasks'],

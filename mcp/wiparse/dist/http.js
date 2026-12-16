@@ -1,9 +1,12 @@
-/** Direct HTTP client for WiParse GUI embedded API (C+E). */
 export function defaultApiUrl() {
     return (process.env.WIPARSE_URL ?? "http://127.0.0.1:7878").replace(/\/$/, "");
 }
-const resultGuide = "MCP cannot save result files. For parse.file page with limit, offset and next_offset. For wave.session narrow from/to. A local user may run WiParse CLI --local --result-file NEW.json with read-only parse, session or wave session. Inspect state before retrying actions.";
-async function readJson(res) {
+const MiB = 1024 * 1024;
+export function failure(cmd, code, message, unknown = false) {
+    return { ok: false, cmd, error: { code, message, outcome: unknown ? "unknown" : "not_dispatched",
+            ...(unknown ? { hint: "Do not replay actions. Check status, run or job receipt first." } : {}) } };
+}
+async function readJson(res, max) {
     const reader = res.body?.getReader();
     if (!reader)
         throw new Error("Missing HTTP response body");
@@ -15,54 +18,93 @@ async function readJson(res) {
             if (done)
                 break;
             size += value.length;
-            if (size > 16 * 1024 * 1024) {
-                await reader.cancel();
-                throw new Error("Response exceeds 16 MiB. " + resultGuide);
-            }
+            if (size > max)
+                throw new Error("Response too large; reduce limit or use a narrower time range.");
             text += decoder.decode(value, { stream: true });
         }
         text += decoder.decode();
     }
-    finally {
-        reader.releaseLock();
-    }
-    try {
-        return JSON.parse(text);
-    }
-    catch {
-        throw new Error(`invalid API JSON (HTTP ${res.status})`);
-    }
-}
-export async function apiHealth(baseUrl = defaultApiUrl()) {
-    const res = await fetch(`${baseUrl}/v1/health`, { signal: AbortSignal.timeout(30_000) });
-    const body = (await readJson(res));
-    return body;
-}
-export async function apiCapabilities(baseUrl = defaultApiUrl()) {
-    const res = await fetch(`${baseUrl}/v1/capabilities`, { signal: AbortSignal.timeout(30_000) });
-    return (await readJson(res));
-}
-export async function apiInvoke(method, params = {}, baseUrl = defaultApiUrl(), timeoutMs = 90_000) {
-    if (params && typeof params === "object" && Object.prototype.hasOwnProperty.call(params, "result_file")) {
-        return { ok: false, cmd: method, error: { code: "RESULT.LOCAL_ONLY", message: "Not dispatched. " + resultGuide } };
-    }
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-        const res = await fetch(`${baseUrl}/v1/invoke`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ method, params }),
-            signal: ctrl.signal,
-        });
-        return (await readJson(res));
-    }
     catch (e) {
-        if (ctrl.signal.aborted)
-            throw new Error("Invoke timed out; outcome unknown. Inspect job before retrying.");
+        await reader.cancel().catch(() => { });
         throw e;
     }
     finally {
-        clearTimeout(timer);
+        reader.releaseLock();
     }
+    let v;
+    try {
+        v = JSON.parse(text);
+    }
+    catch {
+        throw new Error("Invalid API JSON");
+    }
+    if (typeof v?.ok !== "boolean" || (v.ok && (!res.ok || !("data" in v))) ||
+        (!v.ok && typeof v.error?.message !== "string"))
+        throw new Error("Invalid API envelope");
+    return v;
+}
+let active = 0;
+async function request(base, path, cmd, timeout, signal, body, max = 16 * MiB) {
+    if (signal?.aborted)
+        return failure(cmd, "MCP.CANCELLED", "Cancelled before dispatch.");
+    if (active >= 8)
+        return failure(cmd, "MCP.BUSY", "Eight requests in flight; wait for a free slot.");
+    let url;
+    try {
+        const origin = new URL(base);
+        if (!["http:", "https:"].includes(origin.protocol) || origin.username || origin.password || origin.search || origin.hash)
+            throw new Error();
+        url = new URL(base.replace(/\/$/, "") + path);
+    }
+    catch {
+        return failure(cmd, "MCP.URL", "Invalid WIPARSE_URL. Use a trusted HTTP(S) base URL without credentials.");
+    }
+    const ctrl = new AbortController();
+    const abort = () => ctrl.abort();
+    const timer = setTimeout(abort, timeout);
+    signal?.addEventListener("abort", abort, { once: true });
+    active++;
+    let status = 0;
+    try {
+        const response = await fetch(url, { redirect: "error", signal: ctrl.signal, ...(body ? {
+                method: "POST", headers: { "Content-Type": "application/json" }, body
+            } : {}) });
+        status = response.status;
+        const v = await readJson(response, max);
+        if (v.ok && v.cmd && v.cmd !== cmd && !(cmd === "serial.status" && v.cmd === "serial.monitor.status")
+            && !(cmd === "ui.state" && v.cmd === "system.ui.state") && !(cmd === "system.ui.state" && v.cmd === "ui.state")
+            && !(cmd === "serial.read" && v.cmd === "log.lines.get")) {
+            throw new Error("Unexpected reply method");
+        }
+        if (!v.ok && /timeout|timed out|outcome unknown/i.test(v.error.message)) {
+            v.error.outcome = "unknown";
+            v.error.hint = "Inspect actual state before retrying. No automatic replay.";
+        }
+        return v;
+    }
+    catch (e) {
+        const code = signal?.aborted ? "MCP.CANCELLED" : ctrl.signal.aborted ? "MCP.TIMEOUT" : status ? "MCP.RESPONSE" : "MCP.TRANSPORT";
+        return failure(cmd, code, ctrl.signal.aborted ? "Stopped waiting." : status ?
+            "HTTP " + status + " " + (e instanceof Error ? e.message : "invalid response") :
+            "Unable to reach GUI. Check WiParse and WIPARSE_URL; redirects are disabled.", !!body);
+    }
+    finally {
+        active--;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+    }
+}
+export function apiHealth(base = defaultApiUrl(), signal) {
+    return request(base, "/v1/health", "health", 5000, signal);
+}
+export function apiCapabilities(base = defaultApiUrl(), signal) {
+    return request(base, "/v1/capabilities", "capabilities", 5000, signal, undefined, 2 * MiB);
+}
+export async function apiInvoke(method, params = {}, base = defaultApiUrl(), timeoutMs = 90000, signal, max = 16 * MiB) {
+    if (params && typeof params === "object" && Object.hasOwn(params, "result_file"))
+        return failure(method, "RESULT.LOCAL_ONLY", "MCP cannot save result files. Page with limit and offset, or use local CLI --result-file.");
+    const body = JSON.stringify({ method, params });
+    if (Buffer.byteLength(body) > 4 * MiB)
+        return failure(method, "MCP.REQUEST_LIMIT", "Request exceeds 4 MiB.");
+    return request(base, "/v1/invoke", method, timeoutMs, signal, body, max);
 }

@@ -5,7 +5,7 @@
 //! 2. Up to 8 series; each has a filter token. After a match, the number following
 //!    whitespace is the sample (first match per filter per frame).
 //! 3. Frames share one X axis (frame index 0..N-1, left→right).
-//! 4. Per-series DataKind (mV / mA / °C) maps native values into shared display Y
+//! 4. Per-series DataKind (mV / mA / °C / mW / Hz) maps native values into shared display Y
 //!    via `y_plot = raw * (y_scale / kind.ref_span()) + y_offset`.
 //! 5. Open file / Apply rules → parse & plot. Serial Live ingests RX lines.
 
@@ -13,6 +13,8 @@ pub(crate) mod ai_extract;
 mod source_location;
 mod retained_rows;
 mod history;
+mod live_split;
+pub(crate) mod tab_plot;
 mod reviewed_data;
 pub(crate) use reviewed_data::ReviewedDataSnapshot;
 use history::Points as HistoryPoints;
@@ -122,7 +124,7 @@ impl DataKind {
             Self::Voltage => "mV",
             Self::Current => "mA",
             Self::Temperature => "\u{00B0}C",
-            Self::Power=>"W", Self::Frequency=>"Hz", Self::Scalar=>"—",
+            Self::Power=>"mW", Self::Frequency=>"Hz", Self::Scalar=>"—",
         }
     }
 
@@ -132,7 +134,7 @@ impl DataKind {
             Self::Voltage => 10_000.0, // mV
             Self::Current => 5_000.0,  // mA
             Self::Temperature => 50.0,
-            Self::Power=>100., Self::Frequency=>100_000., Self::Scalar=>1.,
+            Self::Power=>100_000., Self::Frequency=>100_000., Self::Scalar=>1.,
         }
     }
 
@@ -147,7 +149,7 @@ impl DataKind {
 
     fn from_config_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "power"=>Self::Power,"frequency"=>Self::Frequency, "scalar"=>Self::Scalar,
+            "power"|"mw"=>Self::Power,"frequency"=>Self::Frequency, "scalar"=>Self::Scalar,
             "current" => Self::Current,
             "temperature" | "temp" => Self::Temperature,
             _ => Self::Voltage,
@@ -159,7 +161,7 @@ impl DataKind {
             Self::Voltage => tr(lang, "data.kind_voltage"),
             Self::Current => tr(lang, "data.kind_current"),
             Self::Temperature => tr(lang, "data.kind_temperature"),
-            Self::Power=>"功率 / Power".into(),Self::Frequency=>"频率 / Frequency".into(),Self::Scalar=>"原数值 / Raw".into(),
+            Self::Power=>if lang==Lang::Zh {"功率".into()} else {"Power".into()},Self::Frequency=>"频率 / Frequency".into(),Self::Scalar=>"原数值 / Raw".into(),
         }
     }
 
@@ -174,12 +176,7 @@ impl DataKind {
     }
 
     fn short_axis(self) -> &'static str {
-        match self {
-            Self::Voltage => "mV",
-            Self::Current => "mA",
-            Self::Temperature => "\u{00B0}C",
-            Self::Power=>"W", Self::Frequency=>"Hz", Self::Scalar=>"—",
-        }
+        self.unit()
     }
 }
 
@@ -270,6 +267,8 @@ pub struct DataAnalysisPanel {
     series: Vec<DataSeries>,
     agent_instance: uuid::Uuid,
     agent_generation: u64,
+    api_file_request: Option<(String,u64,PathBuf)>,
+    api_file_loaded: bool,
     load_rules_revision: u64,
     source_lease: wiparse_core::ai::source_lease::SourceLease,
     data_review_lease: wiparse_core::ai::source_lease::SourceLease,
@@ -288,7 +287,7 @@ pub struct DataAnalysisPanel {
     field_catalog_truncated: bool,
     field_search: String,
     live_rules: Option<(Vec<String>, Result<Vec<Option<Selector>>,String>)>,
-    live_tail: String,
+    split: live_split::Split,
     live_auto_fit: bool,
     recent_view: bool,
     export_job:Option<thread::JoinHandle<Result<String,String>>>,
@@ -331,11 +330,18 @@ pub struct DataAnalysisPanel {
     load_progress_target: u8,
 }
 
-fn agent_display_unit(unit:&str)->Result<(DataKind,f64),String>{match unit{"V"=>Ok((DataKind::Voltage,1000.)),"mV"=>Ok((DataKind::Voltage,1.)),"A"=>Ok((DataKind::Current,1000.)),"mA"=>Ok((DataKind::Current,1.)),"C"|"°C"=>Ok((DataKind::Temperature,1.)),"W"=>Ok((DataKind::Power,1.)),"mW"=>Ok((DataKind::Power,0.001)),"Hz"=>Ok((DataKind::Frequency,1.)),"kHz"=>Ok((DataKind::Frequency,1000.)),_ if unit.len()<=32 && !unit.chars().any(char::is_control)=>Ok((DataKind::Scalar,1.)),_=>Err(format!("DATA.INVALID_UNIT: {}",unit))}}
+fn agent_display_unit(unit:&str)->Result<(DataKind,f64),String>{match unit{"V"=>Ok((DataKind::Voltage,1000.)),"mV"=>Ok((DataKind::Voltage,1.)),"A"=>Ok((DataKind::Current,1000.)),"mA"=>Ok((DataKind::Current,1.)),"C"|"°C"=>Ok((DataKind::Temperature,1.)),"W"|"w"=>Ok((DataKind::Power,1000.)),"mW"|"mw"=>Ok((DataKind::Power,1.)),"Hz"=>Ok((DataKind::Frequency,1.)),"kHz"=>Ok((DataKind::Frequency,1000.)),_ if unit.len()<=32 && !unit.chars().any(char::is_control)=>Ok((DataKind::Scalar,1.)),_=>Err(format!("DATA.INVALID_UNIT: {}",unit))}}
 
 impl DataAnalysisPanel {
     pub(crate) fn set_source_lease(&mut self, lease: wiparse_core::ai::source_lease::SourceLease) { self.source_lease = lease; }
     pub fn new(cfg: &AppConfig) -> Self {
+        let mut panel = Self::empty_panel(cfg);
+        panel.refresh_data_browser();
+        panel.publish_ai_snapshot();
+        panel
+    }
+
+    fn empty_panel(cfg: &AppConfig) -> Self {
         let da = &cfg.apps.data_analysis;
         let browser_dir = da.browser_dir.clone();
         let series_count = (da.series_count as usize).clamp(1, MAX_SERIES);
@@ -353,7 +359,7 @@ impl DataAnalysisPanel {
 
         let source = DataSource::from_config_str(&da.source);
         let live_session_id = uuid::Uuid::new_v4().to_string();
-        let mut panel = Self {
+        Self {
             status: String::new(),
             browser_dir,
             browser_scanned_dir: String::new(),
@@ -370,6 +376,8 @@ impl DataAnalysisPanel {
             series: Vec::new(),
             agent_instance: uuid::Uuid::new_v4(),
             agent_generation: 0,
+            api_file_request: None,
+            api_file_loaded: false,
             load_rules_revision: 0,
             source_lease: Default::default(),
             data_review_lease: Default::default(),
@@ -385,7 +393,7 @@ impl DataAnalysisPanel {
             live_cursor: 0,
             discovered_fields:Vec::new(), field_catalog_truncated:false, field_search:String::new(),
             live_rules:None,
-            live_tail: String::new(),
+            split: Default::default(),
             recent_view: false,
             export_job:None,
             export_message:None,
@@ -417,10 +425,7 @@ impl DataAnalysisPanel {
             pending_load: None,
             load_progress: 0,
             load_progress_target: 0,
-        };
-        panel.refresh_data_browser();
-        panel.publish_ai_snapshot();
-        panel
+        }
     }
 
     pub fn status_text(&self) -> &str {
@@ -467,16 +472,22 @@ impl DataAnalysisPanel {
         source: (u64, usize),
         lang: Lang,
     ) -> bool {
-        let may_change=self.wants_live_serial() && (self.live_source_generation!=Some(source.0)
+        self.split.prune(dropped);
+        let finished = self.cache_job.as_ref().is_some_and(|job|job.handle.is_finished());
+        let may_change=self.wants_live_serial() && (finished || self.after_cache.is_some() || self.live_source_generation!=Some(source.0)
             || self.live_cursor>total || self.live_cursor<dropped
             || (self.last_checkpoint.elapsed()>=std::time::Duration::from_secs(1) && self.live_frames_since_flush>0));
         let update=may_change.then(||self.source_lease.begin_update());
+        if finished { self.finish_checkpoint(); }
+        if self.after_cache.is_some() && self.cache_job.is_none() { self.resume_transition(lang); }
         let result=self.prepare_live_poll_inner(total,dropped,source,lang);
         if update.is_some() { self.publish_ai_snapshot(); }
         drop(update);result
     }
     fn prepare_live_poll_inner(&mut self,total:usize,dropped:usize,source:(u64,usize),lang:Lang)->bool {
         if !self.wants_live_serial() || self.after_cache.is_some() || self.pending_load.is_some(){return false;}
+        // Never append a draft rule to history recorded under a different rule.
+        if !self.split.matches_rules(self) { return false; }
         if self.last_checkpoint.elapsed() >= std::time::Duration::from_secs(1) && self.live_frames_since_flush>0 {
             self.checkpoint_live(false);
         }
@@ -503,19 +514,24 @@ impl DataAnalysisPanel {
         if self.live_source_generation.is_none() {
             self.live_cursor = self.live_cursor.max(source.1);
         }
+        self.split.prune(dropped);
         self.live_source_generation = Some(source.0);
         true
     }
 
     /// Append serial RX lines; `next_cursor` becomes the new live cursor after ingest.
-    pub fn ingest_live_lines(&mut self, lines: &[String], next_cursor: usize, lang: Lang) {
+    #[cfg(test)]
+    fn ingest_live_lines(&mut self, lines: &[String], next_cursor: usize, lang: Lang) {
+        self.ingest_batch(lines,next_cursor,lang)
+    }
+    pub(crate) fn ingest_batch(&mut self, lines: &[impl AsRef<str>], next_cursor: usize, lang: Lang) {
         if !matches!(self.source,DataSource::SerialLive){return;}
         let update=(!lines.is_empty() || self.live_cursor!=next_cursor).then(||self.source_lease.begin_update());
         self.ingest_live_lines_inner(lines,next_cursor,lang);
         if update.is_some() { self.publish_ai_snapshot(); }
         drop(update);
     }
-    fn ingest_live_lines_inner(&mut self, lines: &[String], next_cursor: usize, lang: Lang) {
+    fn ingest_live_lines_inner(&mut self, lines: &[impl AsRef<str>], next_cursor: usize, lang: Lang) {
         if !matches!(self.source, DataSource::SerialLive) {
             return;
         }
@@ -525,63 +541,45 @@ impl DataAnalysisPanel {
         }
 
         if self.cache_job.as_ref().is_some_and(|job|job.handle.is_finished()){self.finish_checkpoint();}
-        let header = self.frame_header.trim().to_owned();
-        if !header.is_empty(){
-        if !self.live_tail.is_empty() && !self.live_tail.ends_with('\n') {
-            self.live_tail.push('\n');
+        let header = self.frame_header.trim();
+        if !self.split.matches_rules(self) { return; }
+        if self.split.rules.is_none() {
+            self.split.rules=Some((header.into(), self.rules_filter_vec(), self.kinds[..self.series_count].to_vec()));
         }
-        for line in lines {
-            self.live_tail.push_str(line);
-            self.live_tail.push('\n');
-        }
-        }
-        let filters: Vec<String> = self.filters[..self.series_count]
-            .iter()
-            .map(|s| s.trim().to_owned())
-            .collect();
-        let any_filter = filters.iter().any(|f| !f.is_empty());
-        if !any_filter {
+        let filters=&self.split.rules.as_ref().unwrap().1;
+        if filters.iter().all(String::is_empty) {
             self.live_cursor = next_cursor;
             self.status = tr(lang, "data.status_need_filter");
             return;
         }
-
-        self.ensure_series_shells(lang);
-
-        if self.live_rules.as_ref().is_none_or(|(rules,_)|rules!=&filters) {
+        if self.live_rules.as_ref().is_none_or(|(rules,_)|rules!=filters) {
             let compiled=compile_filters(&filters.iter().map(String::as_str).collect::<Vec<_>>());
-            self.live_rules=Some((filters,compiled));
+            self.live_rules=Some((filters.clone(),compiled));
+            self.ensure_series_shells(lang);
+        }else if self.series.len()!=self.series_count || self.frame_count==0 {
+            self.ensure_series_shells(lang);
         }
         let selectors=match &self.live_rules.as_ref().unwrap().1 {
             Ok(v)=>v, Err(error)=>{self.status=error.clone();self.live_cursor=next_cursor;return;}
         };
-        let frames;
-        let (complete, remain) = if header.is_empty() {
-            frames = lines.iter().map(String::as_str).collect::<Vec<_>>();
-            (frames.as_slice(), "")
-        } else {
-            frames = split_frames(&self.live_tail, &header);
-            let Some((last, complete)) = frames.split_last() else {
-                self.live_tail.clear();
-                self.live_cursor = next_cursor;
-                return;
-            };
-            (complete, *last)
-        };
         let base_fi = self.frame_count;
-
-
         let mut updates = vec![Vec::new(); selectors.len()];
-        for (rel, frame) in complete.iter().enumerate() {
-            let x = (base_fi + rel) as f64;
+        let added = self.split.ingest(lines, next_cursor, self.frame_header.trim(), base_fi, |x, frame| {
             let record = Record::new(frame);
             for (si, selector) in selectors.iter().enumerate() {
-                if let Some(value) = selected_number(selector.as_ref(), &record) {
-                    updates[si].push([x, value]);
+                if let Some(value) = sample_value(selector.as_ref(), &record, frame, self.kinds[si]) {
+                    updates[si].push([x as f64, value]);
                 }
             }
+        });
+        if let Some(row) = self.split.skipped.take() {
+            self.gap_notice=Some(if lang==Lang::Zh {format!("第 {row} 行超长帧已跳过")}else{format!("Oversized frame skipped at line {row}")});
         }
-        let added = complete.len();
+        self.live_cursor = next_cursor;
+        if added == 0 {
+            if base_fi == 0 { self.status=tr(lang, "data.status_live_wait"); }
+            return;
+        }
         self.source_lease.clone().mutate_always(|| {
             for (si, points) in updates.into_iter().enumerate() {
                 let s = &mut self.series[si];
@@ -601,12 +599,6 @@ impl DataAnalysisPanel {
             for series in &mut self.series { series.points.seal(); }
             self.frame_count = base_fi + added;
         });
-        const MAX_PARTIAL_FRAME:usize=256*1024;
-        if remain.len()>MAX_PARTIAL_FRAME {
-            self.gap_notice=Some(format!("串口日志第 {next_cursor} 行存在超长未结束帧，已跳过该帧"));
-            self.live_tail.clear();
-        } else {self.live_tail = remain.to_owned();}
-        self.live_cursor = next_cursor;
         self.live_plot_dirty = true;
         self.invalidate_lod();
         if base_fi == 0 {
@@ -1248,7 +1240,7 @@ impl DataAnalysisPanel {
                 continue;
             }
             let val = if let Some(x) = cursor_x {
-                value_at_x(&s.points, x)
+                if live && x >= -0.5 {live_split::exact(&s.points,x.round() as usize)} else if live {None} else {value_at_x(&s.points, x)}
             } else {
                 s.points.last().map(|p| p[1])
             };
@@ -1256,11 +1248,7 @@ impl DataAnalysisPanel {
                 Some(v) => format!("{}{}", format_plain(v), s.unit_override.as_deref().unwrap_or(s.kind.unit())),
                 None => "—".into(),
             };
-            let label = if s.label.is_empty() {
-                format!("{}", i + 1)
-            } else {
-                s.label.clone()
-            };
+            let label = if s.label.is_empty() { format!("{}",i+1) } else { s.label.strip_prefix("key:").unwrap_or(&s.label).to_string() };
             rows.push((i, ui_theme::readable_on(s.color,tokens.surface_bg), label, text));
         }
         if rows.is_empty() {
@@ -1275,7 +1263,7 @@ impl DataAnalysisPanel {
             tr(lang, "data.readout_latest")
         };
 
-        let panel_w = 152.0_f32;
+        let panel_w = (plot_rect.width()-12.).clamp(100., 215.);
         let row_h = 16.0_f32;
         let panel_h = 18.0 + rows.len() as f32 * row_h + 8.0;
         let origin = egui::pos2(
@@ -1319,25 +1307,16 @@ impl DataAnalysisPanel {
                 egui::vec2(8.0, 8.0),
             );
             painter.rect_filled(sw, CornerRadius::same(2), *color);
-            let name = if label.chars().count() > 10 {
-                format!("{}…", label.chars().take(9).collect::<String>())
-            } else {
-                label.clone()
-            };
-            painter.text(
-                egui::pos2(panel.left() + 20.0, y + row_h * 0.5),
-                egui::Align2::LEFT_CENTER,
-                name,
-                egui::FontId::proportional(11.0),
-                tokens.text_primary,
-            );
-            painter.text(
-                egui::pos2(panel.right() - 6.0, y + row_h * 0.5),
-                egui::Align2::RIGHT_CENTER,
-                text,
-                egui::FontId::monospace(11.0),
-                *color,
-            );
+            let value=painter.layout_no_wrap(text.clone(),egui::FontId::monospace(11.),*color);
+            let tx=panel.right()-6.-value.size().x;
+            let clip=painter.with_clip_rect(panel.shrink(3.));
+            clip.galley(egui::pos2(tx,y+(row_h-value.size().y)*0.5),value,*color);
+            let lx=panel.left()+20.;
+            if tx>lx+8. {
+                let name=painter.layout(label.clone(),egui::FontId::proportional(11.),tokens.text_primary,tx-lx-5.);
+                clip.with_clip_rect(egui::Rect::from_min_max(egui::pos2(lx,y),egui::pos2(tx-4.,y+row_h)))
+                    .galley(egui::pos2(lx,y+1.),name,tokens.text_primary);
+            }
             y += row_h;
         }
     }
@@ -1669,6 +1648,8 @@ impl DataAnalysisPanel {
     }
 
     fn start_live_session(&mut self) {
+        self.split.reset();
+        self.live_rules=None;
         self.live_session_id = uuid::Uuid::new_v4().to_string();
         self.cache_quarantined = false;
         self.cache_rebuilding = false;
@@ -1700,7 +1681,7 @@ impl DataAnalysisPanel {
         self.selected = None;
         self.dragging_offset = None;
         self.dragging_scale = None;
-        self.live_tail.clear();
+        self.split.reset();
         self.live_cursor = 0;
         self.live_plot_dirty = false;
         self.live_frames_since_flush = 0;
@@ -1728,7 +1709,7 @@ impl DataAnalysisPanel {
                     (old_points,self.file_text.take(),self.pending_load.take())
                 });
                 drop((old_points,old_text,old_load));
-                self.live_tail.clear();
+                self.split.reset();
                 self.live_cursor = 0;
                 self.live_auto_fit = true;
                 self.live_plot_dirty = false;
@@ -1745,7 +1726,7 @@ impl DataAnalysisPanel {
                 }
                 self.refresh_data_browser();
                 self.live_auto_fit = false;
-                self.live_tail.clear();
+                self.split.reset();
                 self.live_cursor = 0;
                 self.live_plot_dirty = false;
                 let old_load=wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),||self.pending_load.take());drop(old_load);
@@ -1775,7 +1756,7 @@ impl DataAnalysisPanel {
                     self.frame_count=0;old
                 });
                 drop(old);
-                self.live_tail.clear();
+                self.split.reset();
                 self.live_cursor = 0;
                 self.live_auto_fit = true;
                 self.live_plot_dirty = false;
@@ -1833,6 +1814,36 @@ impl DataAnalysisPanel {
         self.browser_scanned_dir = scanned_key;
         if self.extracts{self.extract_browser.reset(Some(data_extract_cache::cache_dir()))}
         else{let root=self.resolve_browser_root();self.browser_folders.reset(root)}
+    }
+
+    pub(crate) fn desktop_open(&mut self, p:&Value, lang:Lang)->Result<Value,String>{
+        let path=PathBuf::from(p["path"].as_str().filter(|s|!s.is_empty()).ok_or("DATA.PATH_REQUIRED")?);
+        if !path.is_absolute() || !is_data_source_ext(&path) || path.to_string_lossy().starts_with(r"\\") {
+            return Err("DATA.EXPECTED_LOCAL_ABSOLUTE_TEXT_FILE".into());
+        }
+        if self.wants_live_serial() || self.is_loading() || self.showing_result {
+            return Err("DATA.BUSY: select file mode and close any displayed result before opening".into());
+        }
+        self.start_open_file(path.clone(),lang);
+        let id=uuid::Uuid::new_v4().to_string();
+        self.api_file_request=Some((id.clone(),self.load_rules_revision,path));
+        self.api_file_loaded=false;
+        Ok(json!({"load_id":id,"pending":true,"poll":"data.open.status"}))
+    }
+
+    pub(crate) fn desktop_open_status(&mut self,p:&Value,lang:Lang)->Result<Value,String>{
+        self.poll_pending_load(lang);
+        let (id,revision,path)=self.api_file_request.as_ref().ok_or("DATA.REQUEST_EXPIRED")?;
+        if p["load_id"].as_str()!=Some(id.as_str())||*revision!=self.load_rules_revision {
+            return Err("DATA.REQUEST_SUPERSEDED".into());
+        }
+        if self.is_loading(){return Ok(json!({"pending":true,"load_id":id}));}
+        if !self.api_file_loaded || self.last_open_path.as_ref()!=Some(path)||self.source!=DataSource::File||self.showing_result {
+            return Err(format!("DATA.LOAD_FAILED_OR_REPLACED: {}",self.status));
+        }
+        let id=id.clone();
+        self.publish_ai_snapshot();
+        Ok(json!({"pending":false,"load_id":id,"quality":self.imported_quality,"frames":self.frame_count}))
     }
 
     fn open_file(&mut self, path: PathBuf, lang: Lang) {
@@ -1951,7 +1962,10 @@ impl DataAnalysisPanel {
             self.load_progress = 100;
             self.load_progress_target = 100;
             match msg {
-                Ok(ok) => self.apply_load_ok(ok, lang),
+                Ok(ok) => {
+                    self.api_file_loaded=self.api_file_request.as_ref().is_some_and(|(_,rev,path)|*rev==self.load_rules_revision&&ok.path.as_ref()==Some(path));
+                    self.apply_load_ok(ok, lang);
+                },
                 Err(e) => {
                     self.load_progress = 0;
                     self.load_progress_target = 0;
@@ -2002,7 +2016,7 @@ impl DataAnalysisPanel {
             if let Some((end,total))=ok.preview{
                 self.imported_quality=Some(json!({"quality_complete":false,"preview_bytes":end,"total":total,"scope":"prefix only"}));
             }else if ok.path.is_none(){self.imported_quality=old_quality.clone();}
-            if let Some(path) = ok.path {self.live_tail.clear();self.live_cursor=0;self.last_open_path = Some(path); }
+            if let Some(path) = ok.path {self.split.reset();self.live_cursor=0;self.last_open_path = Some(path); }
             if let Some(catalog) = ok.field_catalog {
                 self.discovered_fields = catalog.fields;
                 self.field_catalog_truncated = catalog.truncated;
@@ -2119,7 +2133,7 @@ impl DataAnalysisPanel {
             } else {
                 s.mapped.clone()
             };
-            let draw_dots = line.len() <= SKIP_DOTS_ABOVE && (!use_lod || self.wants_live_serial());
+            let draw_dots = line.len() <= 1 || (line.len() <= SKIP_DOTS_ABOVE && (!use_lod || self.wants_live_serial()) && line.len() as f32 * 7. < pixel_w);
             out.push(PlotDrawItem {
                 index: i,
                 label: s.label.clone(),
@@ -2189,9 +2203,9 @@ impl DataAnalysisPanel {
         let header = data_extract_cache::WidaHeader {
             source_key: "serial:live".into(),
             content_fp: self.live_session_id.clone(),
-            header: self.frame_header.clone(),
-            filters: self.rules_filter_vec(),
-            kinds: self.rules_kind_vec(),
+            header: self.split.rules.as_ref().map_or_else(||self.frame_header.clone(), |r|r.0.clone()),
+            filters: self.split.rules.as_ref().map_or_else(||self.rules_filter_vec(), |r|r.1.clone()),
+            kinds: self.split.rules.as_ref().map_or_else(||self.rules_kind_vec(), |r|r.2.iter().map(|k| k.as_config_str().to_string()).collect()),
             frame_count: self.frame_count as u32,
             series: self
                 .series
@@ -2290,6 +2304,7 @@ impl DataAnalysisPanel {
         let next_id=uuid::Uuid::new_v4().to_string();
         wiparse_core::ai::source_lease::SourceLease::mutate_pair_always(&self.source_lease.clone(),&self.data_review_lease.clone(),|| {
             self.live_session_id=next_id;
+            self.split.release();
             self.agent_generation=self.agent_generation.wrapping_add(1);
             self.cache_quarantined=false;
             self.cache_rebuilding=self.frame_count>0;
@@ -2624,6 +2639,7 @@ impl DataAnalysisPanel {
             "series": self.series.iter().map(|s| json!({
                 "label": s.label,
                 "kind": s.kind.as_config_str(),
+                "unit": s.unit_override.as_deref().unwrap_or(s.kind.unit()),
                 "points": s.points.len(),
                 "y_scale": s.y_scale,
                 "y_offset": s.y_offset,
@@ -2979,7 +2995,7 @@ fn load_file_worker(
     }
     let filter_refs: Vec<&str> = filters.iter().map(|s| s.as_str()).collect();
     send_progress(tx, 15);
-    let parsed = match parse_data_file_progress(&text, &header, &filter_refs, tx) { Ok(v) => v, Err(e) => { send_done(Err(e)); return; } };
+    let parsed = match parse_data_file_progress(&text, &header, &filter_refs, &kinds, tx) { Ok(v) => v, Err(e) => { send_done(Err(e)); return; } };
     send_progress(tx, 78);
     let frame_count = parsed.frame_count;
     let mut series: Vec<SeriesDraft> = parsed
@@ -3075,7 +3091,7 @@ fn reparse_text_worker(
         }
     }
     send_progress(tx, 15);
-    let parsed = match parse_data_file_progress(text.as_str(), &header, &filter_refs, tx) { Ok(v) => v, Err(e) => { send_done(Err(e)); return; } };
+    let parsed = match parse_data_file_progress(text.as_str(), &header, &filter_refs, &kinds, tx) { Ok(v) => v, Err(e) => { send_done(Err(e)); return; } };
     send_progress(tx, 78);
     let frame_count = parsed.frame_count;
     let mut series: Vec<SeriesDraft> = parsed
@@ -3145,12 +3161,41 @@ fn selected_number(selector: Option<&Selector>, record: &Record<'_>) -> Option<f
     wiparse_core::extract::number(&selector?.first(record)?)
 }
 
+// Plain power channels use mW. Only an explicit watts suffix warrants scaling.
+// Literal/key selectors normally capture just the number, so inspect the suffix
+// of that exact capture rather than looking for a unit elsewhere in the frame.
+fn sample_value(selector: Option<&Selector>, record: &Record<'_>, frame: &str, kind: DataKind) -> Option<f64> {
+    if kind != DataKind::Power { return selected_number(selector, record); }
+    let selector = selector?;
+    let convert = |raw: &str, suffix: &str| {
+        let text = raw.trim();
+        let (number, scale) = if let Some(prefix) = text.strip_suffix("mW").or_else(||text.strip_suffix("mw")) {
+            (prefix, 1.)
+        } else if let Some(prefix) = text.strip_suffix('W').or_else(||text.strip_suffix('w')) {
+            (prefix, 1000.)
+        } else {
+            let token = suffix.trim_start_matches([' ', '\t']).split(|c:char| !c.is_alphanumeric() && c!='_').next().unwrap_or("");
+            (text, match token { "W"|"w" => 1000., "kW"|"MW"|"uW"|"µW"|"μW" => return None, _ => 1. })
+        };
+        let mw = wiparse_core::extract::number(number)? * scale;
+        mw.is_finite().then_some(mw)
+    };
+    if let Selector::Capture(re, group) = selector {
+        let matched = re.captures(frame)?.get(*group)?;
+        convert(matched.as_str(), &frame[matched.end()..])
+    } else {
+        convert(&selector.first(record)?, "")
+    }
+}
+
 fn parse_data_file_progress(
     text: &str,
     header: &str,
     filters: &[&str],
+    kinds: &[String],
     tx: &Sender<LoadEvent>,
 ) -> Result<ParsedData, String> {
+    let kinds:Vec<_> = kinds.iter().map(|k|DataKind::from_config_str(k)).collect();
     let selectors = compile_filters(filters)?;
     // 15–45%: locate frames; 45–78%: extract series values.
     let frames = split_frames_progress(text, header, tx, 15, 45);
@@ -3161,7 +3206,7 @@ fn parse_data_file_progress(
         let x = fi as f64;
         let record = Record::new(frame);
         for (si, selector) in selectors.iter().enumerate() {
-            if let Some(value) = selected_number(selector.as_ref(), &record) {
+            if let Some(value) = sample_value(selector.as_ref(), &record, frame, kinds.get(si).copied().unwrap_or(DataKind::Scalar)) {
                 series[si].push([x, value]);
             }
         }
@@ -3183,12 +3228,7 @@ struct ParsedData {
 
 fn parse_data_file(text: &str, header: &str, filters: &[&str]) -> ParsedData {
     let (tx, _rx) = unbounded::<LoadEvent>();
-    parse_data_file_progress(text, header, filters, &tx).unwrap()
-}
-
-fn split_frames<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
-    let (tx, _rx) = unbounded::<LoadEvent>();
-    split_frames_progress(text, header, &tx, 0, 0)
+    parse_data_file_progress(text, header, filters, &[], &tx).unwrap()
 }
 
 fn split_frames_progress<'a>(
@@ -3815,6 +3855,18 @@ VOLT 3.4
     }
 
     #[test]
+    fn power_display_contract() {
+        let (tx,_) = unbounded();
+        let parsed = parse_data_file_progress("P=12.5W\nP=12500 mW\nP=12500\nP=0.25 W\nP=-33mw\nP=1e308 W\nP=4kW","",&["key:P"],&["power".into()],&tx).unwrap();
+        assert_eq!(parsed.series[0],vec![[0.,12500.],[1.,12500.],[2.,12500.],[3.,250.],[4.,-33.]]);
+        assert_eq!(agent_display_unit("mW"),Ok((DataKind::Power,1.)));
+        assert_eq!(agent_display_unit("W"),Ok((DataKind::Power,1000.)));
+        assert_eq!(DataKind::Power.short_axis(),"mW");
+        assert_eq!(DataKind::Power.ref_span(),100000.);
+        let v=display_y(12500.,1.,0.,DataKind::Power);
+        assert!((plot_y_to_native(v,1.,0.,DataKind::Power)-12500.).abs()<1e-8);
+    }
+    #[test]
     fn scientific_number() {
         let frame = "GAIN 1.5e-3";
         assert_eq!(extract_first_filter_value(frame, "GAIN"), Some(1.5e-3));
@@ -4045,8 +4097,8 @@ mod ai_dataset_flow_tests {
   let d=dataset();assert_eq!(d.rows.len(),1000);
   let mut panel=DataAnalysisPanel::new(&AppConfig::default());panel.source=DataSource::File;
   let response=panel.agent_present(&d,"query",Lang::Zh).unwrap();assert_eq!(response["records"],1000);assert_eq!(response["series"],3);
-  assert_eq!(panel.series[0].points[999],[0.999,5000.]);assert_eq!(panel.series[1].points[999],[0.999,2000.]);assert_eq!(panel.series[2].points[999],[0.999,10.]);assert_eq!(panel.series[2].kind.unit(),"W");
-  let stats=panel.agent_statistics(&mut None,true);assert_eq!(stats["data"]["series"][2]["sample_count"],1000);assert!((stats["data"]["series"][2]["mean"].as_f64().unwrap()-10.).abs()<1e-10);
+  assert_eq!(panel.series[0].points[999],[0.999,5000.]);assert_eq!(panel.series[1].points[999],[0.999,2000.]);assert_eq!(panel.series[2].points[999],[0.999,10000.]);assert_eq!(panel.series[2].kind.unit(),"mW");assert_eq!(response["display_units"][2],"mW");
+  let stats=panel.agent_statistics(&mut None,true);assert_eq!(stats["data"]["series"][2]["sample_count"],1000);assert!((stats["data"]["series"][2]["mean"].as_f64().unwrap()-10000.).abs()<1e-8);
  }
  #[test]
  fn serial_timeline_plots_four_named_fields_and_reports_absent_values() {

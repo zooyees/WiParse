@@ -1234,18 +1234,7 @@ impl eframe::App for WiParseApp {
         self.serial.tick_ai(ctx, self.lang, self.test_tool.current_project_id(), &self.cfg.ai, self.test_tool.running_plugin_id().is_some());
         self.tick_engineering_agent(ctx);
         // Data Analysis serial-live: pull new live lines after serial drain.
-        if self.data_analysis.wants_live_serial() {
-            let dropped = self.serial.live_dropped();
-            let total = self.serial.live_abs_len();
-            let ready = self.data_analysis.prepare_live_poll(total, dropped, self.serial.analysis_source(), self.lang);
-            let from = self.data_analysis.live_line_cursor();
-            if ready && total > from {
-                let lines = self.serial.live_lines_since(from, (total - from).min(2000));
-                let next = from.max(dropped).saturating_add(lines.len());
-                self.data_analysis
-                    .ingest_live_lines(&lines, next, self.lang);
-            }
-        }
+        let analysis_backlog=self.serial.poll_analysis(&mut self.data_analysis,self.lang);
         for job in self.serial.take_test_instrument_jobs() {
             self.dispatch_test_instrument_job(job);
         }
@@ -1260,7 +1249,7 @@ impl eframe::App for WiParseApp {
             self.serial.route_plan_result(&result, &self.instruments.receipt_source().0);
         }
 
-        let pump_serial = self.serial.has_pending_rx() || self.serial.has_background_io();
+        let pump_serial = analysis_backlog || self.serial.has_pending_rx() || self.serial.has_background_io();
         let pump_instruments = self.active == MainTab::Instruments
             && self.show_instruments
             && self.instruments.live_active();
@@ -1508,7 +1497,7 @@ impl eframe::App for WiParseApp {
             .frame(Frame::NONE.fill(t.canvas_bg).inner_margin(Margin::same(if matches!(self.active,MainTab::Waveform){2}else{4})))
             .show(ctx, |ui| match self.active {
                 MainTab::Serial if self.show_serial => {
-                    self.serial.ui(ui, self.lang, &t);
+                    self.serial.ui_with_data(ui, self.lang, &t, Some(&mut self.data_analysis));
                 }
                 MainTab::Calculator if self.show_calculator => {
                     self.calculator.ui(ui, self.lang, &t);

@@ -75,9 +75,6 @@ def main():
     write(out / 'config.json', {'ai': {'enabled': False, 'protected_api_key': ''}, 'ui': {'language': 'zh', 'theme': 'dark'},
         'apps': {'test_tool': {'plugins_dir': 'test-tools/plugins', 'cli_path': 'bin/WiParse-CLI.exe', 'node_path': 'runtime/node/node.exe',
                              'data_root': '.', 'marketplace': {'enabled': False, 'install_dir': 'marketplace'}}}})
-    write(out / 'mcp/wiparse/cursor.mcp.example.json', {'mcpServers': {'wiparse': {
-        'command': '<WiParse解压目录>/runtime/node/node.exe', 'args': ['<WiParse解压目录>/mcp/wiparse/dist/index.js'],
-        'env': {'WIPARSE_URL': 'http://127.0.0.1:7878'}}}})
     documents = ['DEPLOY_MCP.md', 'DEPLOY_API.md', 'CLI_REFERENCE.md', 'WORKSTATION_CLOSED_LOOP.md', 'AI_INTERFACE.md', 'ROUTER_SKILLS.md',
         'TESTING_HUB_WORKSPACE.md', 'HUB_UI_FIELDS_CONTRACT.md', 'HUB_PROJECT_CONFIG_CONTRACT.md', 'AUTOMATION-SERVICE.md', 'CHANGELOG.md']
     for name in documents:
@@ -126,7 +123,7 @@ def main():
 
 ## MCP
 
-先启动GUI，再运行 mcp/wiparse/setup-mcp.cmd，在目标电脑注册Cursor，之后完全退出并重开Cursor。脚本优先使用包内Node，并按目标机器解压位置生成注册路径；移动目录后需重新注册。包内不包含打包机器的生成注册文件。
+先启动 bin/WiParse.exe。用户级 Cursor 注册可双击 mcp/wiparse/setup-mcp.cmd。项目级注册、只读检查和 ChatGPT 接入见 docs/DEPLOY_MCP.md。脚本优先使用包内Node，并按目标机器解压位置生成注册路径；移动目录后需重新注册。包内不包含打包机器的生成注册文件。
 
 ## 系统与仪器依赖
 
@@ -141,7 +138,7 @@ release-manifest.json列出全部文件SHA256、程序/插件/运行时版本及
     assert plugins, 'No local plugins found'
     for dep in ['test-tools/node_modules/ajv/package.json', 'test-tools/node_modules/ajv-formats/package.json',
                 'mcp/wiparse/node_modules/@modelcontextprotocol/sdk/package.json', 'mcp/wiparse/node_modules/zod/package.json',
-                'mcp/wiparse/dist/index.js', 'mcp/wiparse/dist/http.js']:
+                'mcp/wiparse/dist/index.js', 'mcp/wiparse/dist/http.js', 'mcp/wiparse/dist/policy.js']:
         assert (out / dep).is_file(), dep
     manifest = {'kind': 'full_portable', 'version': accepted['version'], 'platform': 'windows-x64',
         'created_at': datetime.now(timezone.utc).isoformat(), 'mcp_version': mcp_version,

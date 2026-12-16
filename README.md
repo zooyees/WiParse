@@ -2,12 +2,13 @@
 
 **[中文](#中文)** · **[English](#english)**
 
-无线充电（Qi）测试与工位工具。当前版本 **1.2.2**（以工作区 `Cargo.toml` 的 `workspace.package.version` 为准）。
+无线充电（Qi）测试与工位工具。当前版本 **1.2.7**（以工作区 `Cargo.toml` 的 `workspace.package.version` 为准）。
 
-Wireless charging (Qi) lab and station utility. Current version **1.2.2**.
+Wireless charging (Qi) lab and station utility. Current version **1.2.7**.
 
-本轮先交付 `dist/wiparse-1.2.2-preview/bin/WiParse.exe` 效果预览，用户确认后再完整打包 ZIP；[版本说明](docs/releases/1.2.2.md)包含工程配置、矩阵、结果来源与迁移范围。
-全局 AI 接口源码已加入：支持 DeepSeek、千问及自定义兼容服务，设置与内部调用见 [AI 接口说明](docs/AI_INTERFACE.md)。已包含在当前 EXE 预览版本中。
+[1.2.7 安装版 R4 更新记录](docs/releases/1.2.7-r4.md) · [1.2.7 初版](docs/releases/1.2.7.md) · [CLI 与 MCP 部署](docs/DEPLOY_MCP.md)。Windows 安装版请从快捷方式或安装根目录 `WiParse.exe` 启动。便携版从 `bin/WiParse.exe` 启动，配套 Node 和 MCP 依赖已随包提供。
+
+全局 AI 接口支持 DeepSeek、千问及自定义兼容服务，设置与内部调用见 [AI 接口说明](docs/AI_INTERFACE.md)。
 
 
 许可：**Proprietary**。本仓库不是通用示波器软件，也不是面向公网的服务。
@@ -51,12 +52,12 @@ WiParse 面向 **Qi 无线充电研发台、产线工位和闭环测试**：把�
 | 研发台 | 串口实时监控、Qi 协议解析、LiveBrief、仪表联调 |
 | 波形实验室 | 打开 ISF / WFM / CSV，总线解码（含 Qi DDSSS Draft 5、USB PD、SCP、UFCS） |
 | 产线工位 | 计划 JSON + `wait` 上升沿 + 示波器停采 / 截图 / 波形源；目录式部署，无 MSI |
-| 自动化 / Agent | CLI attach、HTTP `/v1/invoke`、Cursor MCP（6 个工具） |
+| 自动化 / Agent | CLI attach、HTTP `/v1/invoke`、Cursor MCP（10 个工具） |
 | 插件化测试 | Testing Hub：`preflight` / `run` / `stop`；本机或远程插件市场 |
 
 #### 运行环境
 
-- **主平台：Windows x64**（MSVC 链接器；日常产物为 `dist\WiParse.exe` / `dist\WiParse-CLI.exe`）。
+- **主平台：Windows x64**（MSVC 链接器；日常产物为 `bin\WiParse.exe` / `bin\WiParse-CLI.exe`）。
 - 仪表：本机需可用的 **VISA**（NI-VISA / TekVISA 等）；支持示波器、直流电源、电子负载、万用表、通用 SCPI，以及 USB 调试探针（J-Link / ST-Link / CMSIS-DAP）、WiParse-dongle（DAP/UART/I2C）与 FT4222 桥。
 - Testing Hub / MCP：需要 **Node.js 18+**。
 - 语言：界面中/英；设置菜单可切换，配置键 `ui.language`。
@@ -79,15 +80,15 @@ WiParse 面向 **Qi 无线充电研发台、产线工位和闭环测试**：把�
         │         └── http://127.0.0.1:7878
         │
         ├── WiParse-CLI.exe      JSON CLI（默认 attach GUI；`--local` 才本进程占设备）
-        ├── mcp/wiparse          MCP（HTTP，6 个工具）
+        ├── mcp/wiparse          MCP（stdio，10 个工具，转发至 GUI HTTP API）
         └── test-tools           Node 插件 runner + 市场客户端
                     └── 可选：本机市场服务 :8787
 ```
 
 | 产物 | 路径 | 作用 |
 |------|------|------|
-| 桌面 GUI | `dist\WiParse.exe`（源码 crate：`wiparse-gui`） | 日常操作界面 + 内嵌 API |
-| JSON CLI | `dist\WiParse-CLI.exe`（源码 crate：`wiparse-cli`，编译名为 `wiparse.exe`） | 自动化、健康检查、解析、工位计划 |
+| 桌面 GUI | `bin\WiParse.exe`（源码 crate：`wiparse-gui`） | 日常操作界面 + 内嵌 API |
+| JSON CLI | `bin\WiParse-CLI.exe`（源码 crate：`wiparse-cli`，编译名为 `wiparse.exe`） | 自动化、健康检查、解析、工位计划 |
 | 核心库 | `crates/wiparse-core` | 配置、路径、Qi 协议、仪表驱动、更新、市场客户端 |
 | 插件 | `test-tools/plugins/` | Testing Hub 配方 |
 | 市场服务 | `services/testing-hub-marketplace` | 目录 / 下载 / Bearer 发布 |
@@ -183,7 +184,7 @@ Node 插件宿主。左侧 **插件 | 市场** 分段：
 #### 5.1 打开 GUI（工位 / 本机已打包）
 
 1. 完全退出旧的 `WiParse.exe`（不要覆盖正在运行的文件）。
-2. 双击安装目录或仓库里的 `dist\WiParse.exe`。
+2. 双击便携目录里的 `bin\WiParse.exe`。
 3. 设置：语言、主题、要显示的面板。
 4. **串口工具**：选端口与波特率 → 开始监控。
 5. **仪表控制**：扫描，需要时点 **连接全部**；在 **设备总览** 查看孪生面板，或点类型卡片进入控制台。
@@ -192,7 +193,7 @@ Node 插件宿主。左侧 **插件 | 市场** 分段：
 健康检查（GUI 必须已开）：
 
 ```powershell
-.\dist\WiParse-CLI.exe api health
+.\bin\WiParse-CLI.exe api health
 # 或
 curl http://127.0.0.1:7878/v1/health
 ```
@@ -201,7 +202,7 @@ curl http://127.0.0.1:7878/v1/health
 
 ```powershell
 $env:WIPARSE_API_BIND = "127.0.0.1:7879"
-.\dist\WiParse.exe
+.\bin\WiParse.exe
 ```
 
 CLI 侧用 `WIPARSE_URL` 或 `--url` 指向同一地址。
@@ -263,7 +264,7 @@ Release 配置：`lto = "fat"`、`codegen-units = 1`、`debug = "line-tables-onl
 
 ```powershell
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
-cd D:\windlink\windlink\WiParse-R
+# 在 WiParse 仓库根目录执行
 cargo build --release -p wiparse-gui -p wiparse-cli
 Copy-Item -Force target\release\wiparse-gui.exe dist\WiParse.exe
 Copy-Item -Force target\release\wiparse.exe     dist\WiParse-CLI.exe
@@ -337,7 +338,7 @@ CLI（GUI 已开）：
 .\dist\WiParse-CLI.exe test pack
 ```
 
-MCP 工具：`wiparse_brief`、`wiparse_select`、`wiparse_test`、`wiparse_send`、`wiparse_report_pack`、`wiparse_ui`。对机安装：解压部署 zip → 先开 GUI → 跑 `mcp\wiparse\setup-mcp.cmd` → **完全退出并重开 Cursor**。
+MCP 工具：`wiparse_catalog`、`wiparse_query`、`wiparse_action`、`wiparse_batch`、`wiparse_brief`、`wiparse_select`、`wiparse_test`、`wiparse_send`、`wiparse_report_pack`、`wiparse_ui`。项目级配置和 ChatGPT 隧道请参阅 [部署指南](docs/DEPLOY_MCP.md)。
 
 落地细节：[`docs/WORKSTATION_CLOSED_LOOP.md`](docs/WORKSTATION_CLOSED_LOOP.md)。
 
@@ -443,14 +444,14 @@ License: **Proprietary**.
 Operator / station script / Cursor
    ├── WiParse.exe      GUI + embedded API :7878
    ├── WiParse-CLI.exe  JSON CLI (attach GUI; --local for in-process I/O)
-   ├── mcp/wiparse      six MCP tools over HTTP
+   ├── mcp/wiparse      ten stdio MCP tools backed by the GUI HTTP API
    └── test-tools       plugin runner + marketplace client
 ```
 
 | Artifact | Path |
 |----------|------|
-| GUI | `dist\WiParse.exe` (`wiparse-gui`) |
-| CLI | `dist\WiParse-CLI.exe` (crate binary `wiparse.exe`) |
+| GUI | `bin\WiParse.exe` (`wiparse-gui`) |
+| CLI | `bin\WiParse-CLI.exe` (crate binary `wiparse.exe`) |
 | Core | `crates/wiparse-core` |
 
 Writable root is the exe directory, or `WIPARSE_PROJECT_ROOT` / `WIPARSE_CONFIG`.
@@ -534,7 +535,7 @@ The engine matches packet **names**, headers, or line regex — ASK 71 is an exa
 
 Examples: [`docs/examples/qi_pt_smoke.json`](docs/examples/qi_pt_smoke.json), [`docs/examples/ask71_waveform_source.json`](docs/examples/ask71_waveform_source.json).
 
-MCP tools: `wiparse_brief`, `wiparse_select`, `wiparse_test`, `wiparse_send`, `wiparse_report_pack`, `wiparse_ui`. Station write-up: [`docs/WORKSTATION_CLOSED_LOOP.md`](docs/WORKSTATION_CLOSED_LOOP.md).
+MCP tools: `wiparse_catalog`, `wiparse_query`, `wiparse_action`, `wiparse_batch`, `wiparse_brief`, `wiparse_select`, `wiparse_test`, `wiparse_send`, `wiparse_report_pack`, `wiparse_ui`. Station write-up: [`docs/WORKSTATION_CLOSED_LOOP.md`](docs/WORKSTATION_CLOSED_LOOP.md).
 
 ### 9. Config and environment
 

@@ -1,4 +1,8 @@
 node_modules/
-dist/
+dist/*
+!dist/policy.js
+!dist/policy.d.ts
+!dist/server.js
+!dist/server.d.ts
 *.log
 cursor.mcp.generated.json

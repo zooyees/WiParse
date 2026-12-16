@@ -1,0 +1,35 @@
+﻿WiParse 1.2.7  |  Windows x64  |  2026-12-16  |  88c5c0ad  |  安装程序 R4
+
+一、安装与启动
+运行 Setup.exe，在当前用户的独立目录安装，推荐默认的 %LOCALAPPDATA%\Programs\WiParse。同名快捷方式自动保留，新的桌面入口改用 WiParse 1.2.7 或带编号的名称。首次安装请留出约 1 GB 可用空间，不要覆盖便携版。安装自动校验主程序、CLI、Service、9 个插件、10 个 MCP 工具及离线依赖。系统无需另装 Node、npm 或配置全局 PATH。只有缺少 VC++ x64 运行库时需要管理员批准。若被要求重启，请重启后再次运行安装程序。
+
+请用桌面或开始菜单中的 WiParse 启动。启动器管理本机自动化服务，服务使用 127.0.0.1:7879，GUI 使用 127.0.0.1:7878。服务仅在启动时按需运行，不作为 Windows 系统服务常驻。退出后启动器尝试关闭自己启动的空闲服务。若仍有任务，完成后使用开始菜单中的“停止 WiParse 服务”。桌面、开始菜单和安装根目录的 WiParse.exe 使用无控制台启动器。直接启动 bin\WiParse.exe 同样自动启动 MCP，但不代管 7879 自动化服务。
+
+开始菜单的“WiParse CLI”提供已设置路径的命令行，运行 WiParse-CLI.exe api health 可查看 GUI 状态。“WiParse 文件夹”打开完整目录。docs\plugins.md 是插件清单，docs\DEPLOY_MCP.md 是 MCP 和 ChatGPT 接入说明。原便携版文件校验脚本用于首次启动前的原始文件，配置变化后会显示差异。
+
+二、AI 助手与 MCP 接入
+安装时可多选 Agent，默认不修改任何客户端。选中后合并到当前 Windows 用户的配置，重启对应客户端并按需确认信任。默认只读，仍可读取日志及报告。完整操作包括测试、设备控制和修改，请保留客户端审批。未选中的旧配置保留原有权限。再次运行安装器选中目标客户端，可调整本安装器管理的权限。建议先退出客户端，避免并发改写。自动配置仅适用于本机 Windows 环境，非 WSL 或远程配置。
+
+  Codex          %USERPROFILE%\.codex\config.toml，支持 CODEX_HOME
+  Claude Code    %USERPROFILE%\.claude.json
+  VS Code        %APPDATA%\Code\User\mcp.json，稳定版默认配置
+  Cursor         %USERPROFILE%\.cursor\mcp.json
+
+启动后由 GUI 自动提供本机只读 MCP。客户端连接时经标准输入输出桥接到本机管道，不另开网络端口。先开 Agent 时只读适配器可独立启动，操作主程序需先打开 WiParse。完整操作独立使用客户端自己的 stdio 进程。退出主程序时后台管道关闭，如客户端未自动重连请在客户端重启 WiParse MCP。可用 wiparse_catalog 检查 desktop_contract、read_only。禁用随 GUI 启动可设 WIPARSE_DISABLE_MCP=1，此项不关闭 GUI API 或独立 stdio。
+
+安装器保留已有的外部同名项，跳过冲突并提示。修改已有客户端文件前在原处备份为 .wiparse-随机编号.bak，备份可能含凭证，请勿外发。卸载仅清理仍匹配的受管项。开始菜单的“Agent 接入示例”提供手动只读配置，适用于其他 stdio 客户端。ChatGPT 网页接入需单独配置和授权，请勿公开 7878 或 7879。
+
+官方接入参考
+https://developers.openai.com/codex/mcp/
+https://code.claude.com/docs/en/mcp
+https://code.visualstudio.com/docs/agent-customization/mcp-servers
+https://developers.openai.com/apps-sdk/deploy/connect-chatgpt/
+
+三、升级、卸载与排障
+请先关闭停留在报错页面的旧安装器。再次打开本安装包会显示原路径及维护选项。保留配置请选择“原位升级或修复”。如果要更换磁盘，选择“卸载旧版，再选择新的安装目录”，旧目录的工程数据不会自动搬到新目录。仅卸载也可在此进行。清理失效登记仅用于原目录确实消失或为空且原盘在线的情况。
+如有程序占用，先保存所有工作并结束测试，再选“是”请求正常关闭窗口和空闲服务。选择“否”可在手动处理后重新检测。只有常规关闭无效才考虑确认强制结束；可能丢失数据。自动化服务不强杀。若 Agent 自动重启 MCP，请先在客户端停止连接。升级前请备份工程。重复安装时保留 config.json、现有配方和 station.json。迁移旧便携工程时保留其原件，可在新界面中重新选择数据根目录。不要复制其他电脑的加密密钥。
+通过 Windows 设置的“已安装的应用”卸载。自建文件和修改过的配置将保留，VC++ 共享运行库不会卸载。安装日志在 %TEMP%\WiParse-Setup.log。符号文件在 symbols。系统需允许 Windows PowerShell 5.1 及本地脚本执行。安装器未签名，请通过随附 SHA-256 校验来源。
+仪器 VISA、USB 驱动和可选 LibFT4222 请按硬件另行安装。无线充电插件为模拟及回放模式，实机运行门禁保持关闭。FPGA 示例仅用于演示。
+
+四、无人值守
+/S 静默安装。可追加 /AGENTS=codex,claude,vscode,cursor（按需以英文逗号分隔）及 /ACCESS=readonly 或 /ACCESS=full，也可追加 /NODESKTOP 。如指定 /D=安装目录，请放在最后，不加引号。返回码 0 表示成功，3010 表示重启后需再次运行，20 表示仍有占用，静默模式不会终止进程，其他非零值请检查日志。若缺少 VC++ 运行库，系统仍可能要求批准。
