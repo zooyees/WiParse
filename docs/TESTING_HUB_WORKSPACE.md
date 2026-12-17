@@ -1,5 +1,7 @@
 # Testing Hub 配置工作区：规格评审、实现及验证
 
+1.2.8 · [模拟插件与报告调试](developer/sdk.md) · [宿主方法](developer/api.md)
+
 日期：2026-10-18。对应 `testing-hub-extension-spec-2026-10-18.md` Draft 0.1。
 
 本次实现通用宿主能力，不把 FPGA、固件下载、示波器采集或 AI 判定逻辑放入 Hub。本次扩展纳入 1.2.0 发行包，保留旧插件参数页面兼容。

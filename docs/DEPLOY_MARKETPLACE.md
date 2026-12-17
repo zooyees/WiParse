@@ -1,5 +1,7 @@
 # Testing Hub 插件市场：资料与阿里云部署
 
+1.2.8 · [本地插件开发和预检](developer/sdk.md)。本地开发无需启用市场。
+
 适用版本 **WiParse 1.1.11+**。服务端实现：`services/testing-hub-marketplace`（Node ≥18，零 npm 依赖）。  
 本机演示仍用 [`services/testing-hub-marketplace/README.md`](../services/testing-hub-marketplace/README.md)。**上公网必须走 HTTPS**，见第 3 节。
 

@@ -1,5 +1,7 @@
 # Hub 工程共享配置协议 v1
 
+1.2.8 · [项目与插件方法](developer/api.md) · [隔离示例](developer/sdk.md)
+
 宿主唯一维护通用存储、事务、API、GUI 与冻结。插件维护业务 schema/UI、迁移计划及冻结值解析。新增能力要求 WiParse >=1.2.2。
 
 ## 声明与存储

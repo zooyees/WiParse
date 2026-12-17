@@ -1,4 +1,6 @@
-# WiParse MCP Server 1.2.7
+# WiParse MCP Server 1.2.8
+
+1.2.8 · [工具定义与调用示例](../../docs/developer/mcp.md) · [Agent 配置](../../docs/developer/agents.md) · [错误恢复](../../docs/developer/errors.md)
 
 通过 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 把 WiParse 暴露给 Agent。
 

@@ -1,6 +1,8 @@
 # 测试工位落地：通用闭环（wait + 示波器停采 / 截图 / 波形源）
 
-适用 **WiParse 1.2.7**。以下命令从便携目录执行。部署前先完成 [CLI、Cursor 与 ChatGPT 只读检查](DEPLOY_MCP.md)。文中计划来自源码的 `docs/examples`，部分预览目录不含示例。设备步骤仅用于已授权的工位。
+1.2.8 · [权限与恢复](developer/errors.md)。设备操作前核实会话和目标。结果未知时禁止自动重放。
+
+适用 **WiParse 1.2.8**。以下命令从便携目录执行。部署前先完成 [CLI、Cursor 与 ChatGPT 只读检查](DEPLOY_MCP.md)。文中计划来自源码的 `docs/examples`，部分预览目录不含示例。设备步骤仅用于已授权的工位。
 
 本文说明 **改了什么**、**怎么用**、**ASK 71 只是示例**。引擎不写死 `0x71`。
 
@@ -160,7 +162,7 @@ MCP：`wiparse_ui` `op=instrument.command` / `instrument.waveform_source`，参�
 
 ## 6. 工位验收清单
 
-1. 关于页 / `.\bin\WiParse-CLI.exe version` 为 **1.2.7**
+1. 关于页 / `.\bin\WiParse-CLI.exe version` 为 **1.2.8**
 2. `config.json` 已设 `waveform_source_dir`，且与 `waveform_browser_dir` 不是同一个需求混用
 3. 示波器已连接；点一次 GUI「读取波形源文件」仍会弹另存为（按钮行为未改）
 4. 跑 `ask71_waveform_source.json`：新出现 ID/ASK71 后示波器停止，PNG 在 evidence，ISF 在配置目录

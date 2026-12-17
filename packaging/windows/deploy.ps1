@@ -97,19 +97,23 @@ function Update-Agents($actionMode){
 function Link-Path($dest,$index){
     if($index -eq 0){return $dest}
     $stem=[IO.Path]::GetFileNameWithoutExtension($dest)
-    $suffix=if($index -eq 1){' 1.2.7'}else{" 1.2.7 ($index)"}
+    $suffix=if($index -eq 1){' 1.2.8'}else{" 1.2.8 ($index)"}
     return Join-Path ([IO.Path]::GetDirectoryName($dest)) ($stem+$suffix+'.lnk')
 }
 function Find-OwnedLink($dest,$target,$argv){
     if(!$prior){return}
-    foreach($idx in 0..30){
-        $path=Link-Path $dest $idx
+    $names=foreach($idx in 0..30){
+        $candidate=Link-Path $dest $idx
+        $candidate
+        if($idx -gt 0){Join-Path (Split-Path $dest -Parent) ([IO.Path]::GetFileName($candidate).Replace(' 1.2.8',' 1.2.7'))}
+    }
+    foreach($path in $names){
         if(![IO.File]::Exists($path)){continue}
         try{
             if([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint){continue}
             if($null -ne $prior.linkHashes){
                 if($prior.linkHashes.$path -ne (Digest $path)){continue}
-            }elseif($idx -ne 0){continue}
+            }elseif($path -ne $dest){continue}
             $link=$wsh.CreateShortcut($path)
             if($link.TargetPath -eq $target -and $link.Arguments -eq $argv){return $path}
         }catch{continue}
@@ -192,8 +196,8 @@ function Register-App {
     if($labMode){[IO.File]::WriteAllText((Join-Path $env:TEMP 'lab-location.txt'),$root,[Text.UnicodeEncoding]::new($false,$false));return}
     $reg=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($key)
     try{
-        $reg.SetValue('DisplayName','WiParse 1.2.7 (x64)')
-        $reg.SetValue('DisplayVersion','1.2.7')
+        $reg.SetValue('DisplayName','WiParse 1.2.8 (x64)')
+        $reg.SetValue('DisplayVersion','1.2.8')
         $reg.SetValue('Publisher','WiParse')
         $reg.SetValue('InstallLocation',$root)
         $reg.SetValue('DisplayIcon',"$root\bin\WiParse.exe,0")
@@ -240,7 +244,7 @@ try{
         $info=Get-Content -Raw -Encoding UTF8 -LiteralPath $retained|ConvertFrom-Json
         $resume=($info.product -eq 'WiParse.Desktop' -and $info.directory -eq $root -and $info.lab -eq $Lab)
     }
-    if($prior -and $prior.setup -gt 4){throw '本机安装器版本较新，请使用同版或更高版本维护。'}
+    if($prior -and $prior.setup -gt 5){throw '本机安装器版本较新，请使用同版或更高版本维护。'}
     if(!$prior -and $Purpose -eq 'remove'){throw 'Not an installer-managed WiParse folder'}
     if(!$prior -and !$resume -and [IO.Directory]::Exists($root) -and [IO.Directory]::GetFileSystemEntries($root).Length){throw 'Non-empty folder. Choose a new folder and keep your portable installation.'}
     if($Action -in 'close','force'){
@@ -279,6 +283,7 @@ try{
         @("$menu\停止 WiParse 服务.lnk","$root\WiParse.exe",'--stop'),
         @("$menu\WiParse CLI.lnk","$env:SystemRoot\System32\cmd.exe",('/D /K set "PATH='+$root+'\bin;'+$root+'\runtime\node;%PATH%"')),
         @("$menu\安装与维护.lnk","$env:SystemRoot\System32\notepad.exe",('"'+$root+'\scripts\安装与维护.txt"')),
+        @("$menu\接口文档中心.lnk","$root\docs\developer\index.html",''),
         @("$menu\WiParse 文件夹.lnk","$env:SystemRoot\explorer.exe",('"'+$root+'"')),
         @("$menu\Agent 接入示例.lnk","$env:SystemRoot\explorer.exe",('"'+$root+'\mcp\clients"')),
         @("$desktopDir\WiParse.lnk","$root\WiParse.exe",'')
@@ -377,7 +382,7 @@ try{
     foreach($sample in $samples){
         $sampleHash[$sample]=Digest "$stage\mcp\clients\$sample"
     }
-    $state=@{product='WiParse.Desktop';directory=$root;lab=$Lab;setup=4;build=$manifest.build_id}
+    $state=@{product='WiParse.Desktop';directory=$root;lab=$Lab;setup=5;build=$manifest.build_id}
     [IO.File]::WriteAllText("$stage\.wiparse-setup.json",($state|ConvertTo-Json),$utf8)
     Assert-AppIdle
     Make-Directory $root

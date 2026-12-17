@@ -1,5 +1,7 @@
 # WiParse Testing Hub 插件规范
 
+1.2.8 · [可运行的最小插件](../docs/developer/sdk.md) · [项目共享配置](../docs/HUB_PROJECT_CONFIG_CONTRACT.md)
+
 **日期** 2026-09-16  
 **宿主** WiParse GUI **1.1.16+**（Testing Hub / `test_tool`；清单字段对齐 **1.1.26**）  
 **运行时** Node.js **>=18**，ESM `.mjs`  

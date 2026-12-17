@@ -53,20 +53,8 @@ pub fn tr(lang: Lang, key: &str) -> String {
         (Lang::En, "about.update_section") => "Online Update",
         (Lang::Zh, "about.notes_section") => "本版更新",
         (Lang::En, "about.notes_section") => "What's New",
-        (Lang::Zh, "about.notes") => "\
-• 全面修正插件表单、波形工具栏和卡片布局重叠\n\
-• 参数表单自动适配窄窗口，修复小高度布局异常\n\
-• 波形分析新增并修正 USB PD、SCP、UFCS 与通用总线解析\n\
-• 修复缩放崩溃、Windows 错误记录以及窄窗口控件重叠\n\
-• 协议标注缩小时自动降密度，发布包附匹配调试符号\n\
-详细记录见 docs/CHANGELOG.md",
-        (Lang::En, "about.notes") => "\
-• Fixed plugin forms, waveform toolbar and card layout overlaps\n\
-• Responsive parameter forms and corrected short-window layout failures\n\
-• Added and corrected USB PD, SCP, UFCS, and common bus decoding\n\
-• Fixed zoom crashes, Windows error capture, and narrow-window overlaps\n\
-• Protocol overlays reduce detail when zoomed out; release symbols included\n\
-Details: docs/CHANGELOG.md",
+        (Lang::Zh, "about.notes") => "• 新增可离线搜索的接口文档中心，支持按方法、参数、权限筛选\n• 附 OpenAPI、JSON Schema、Agent 目录及三种语言调用示例\n• 新增插件开发工具和模拟工程，完善安装与升级说明",
+        (Lang::En, "about.notes") => "• Search API documentation offline by method, argument or access mode\n• OpenAPI, JSON Schema, agent catalog and examples in three languages\n• Plugin SDK, simulated project and updated setup instructions",
         (Lang::Zh, "about.close") => "关闭",
         (Lang::En, "about.close") => "Close",
         (Lang::Zh, "update.check") => "检查更新",

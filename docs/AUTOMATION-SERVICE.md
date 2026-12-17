@@ -1,4 +1,6 @@
-# WiParse 1.1.28 自动测试基础服务
+# WiParse 1.2.8 自动测试基础服务
+
+1.2.8 · [Service OpenAPI](developer/service-openapi.json) · [服务请求](developer/service-invoke.schema.json)。默认端口 7879，独立 Bearer 认证。
 
 2026-10-11。开发验证版，`industrial_approved=false`。本页描述已实现接口，不能代替 `specs/wireless-test/01-wiparse-software-spec.md` 的完整验收。职责和未完成项见 [实施评审](specs/wireless-test/04-software-implementation-review.md)。
 

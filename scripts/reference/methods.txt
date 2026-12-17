@@ -1,0 +1,141 @@
+# 方法|用途|输入要点|成功数据与核对
+system.version|确认桌面版本|无参数|version、api、edition、name
+system.ui.state|获取当前工作台|无参数|活动页、面板及工程状态
+ui.state|查看工作台快照|system.ui.state 的别名|桌面当前状态
+ui.show|切换主页面|tab 采用 serial、data_analysis、instruments、waveform、test_tool、test_report 或 calculator|切页回执，随后可用 ui.state 检查
+ui.panels|调整面板开关|serial、calculator、instruments、waveform 按需传布尔值|更新后的界面状态
+ui.prefs|更改界面偏好|language、theme、debug 按需提供|设置回执，可能持久化
+agent.tasks|查看工程任务或回放事件|limit 限制数量，回放携带 task_id 和 after_seq|任务摘要或该任务后续事件
+events.page|读取有限事件页|since_seq、limit 1–128，续页带 epoch|检查 gap，使用 next_seq 续读，代次变化需重新同步
+serial.ports|枚举串口|无参数，可能触发设备枚举|本机端口列表，不代表已连接
+serial.select|选择串口及速率|port 或 baud 至少一个，先停止监控|port、baud、monitoring，选择不会开始接收
+serial.monitor.start|开始主口接收|port 与 baud 使用已核对的端口和波特率|接收回执，再查 serial.monitor.status
+serial.monitor.stop|停止串口接收|核对目标后调用，可按端口选择|stopped 标记，检查日志保存状态
+serial.monitor.status|查询接收状态|无参数|监控标志、端口及波特率
+serial.status|查询串口状态|serial.monitor.status 的别名|按规范方法名返回状态
+serial.send|向当前串口发送字节|hex 为十六进制字节串，先核对端口|written 与 queued 表示已入队，设备接收须另取回执
+serial.read|读取最近的实时行|max_logs 控制上限，要求正在接收，duration 不提供延时采集|logs、count、monitoring，非完整历史
+serial.inspect|检查串口分析来源|无参数|来源标识、当前保留及已淘汰行数
+serial.view|取得当前日志视图|无参数|保存 view_id、可用行范围和搜索状态
+serial.search|在当前视图中查找|view_id 加 query|检索回执，刷新 serial.view 等待搜索完成
+serial.jump|跳至原始行|view_id 加从 1 开始的绝对 line|定位结果，淘汰或切源时重取视图
+serial.plot|将日志范围绘为曲线|view_id、scope，可选 fields。range 需 first_line 与 last_line；search 先等搜索完成|保存 plot_id 和 view_id，继续 serial.plot.status
+serial.plot.status|读取曲线进度与样本|同一视图的 view_id、plot_id，channel 从 0 开始|pending、appending、通道统计和原始行号样本页
+log.tabs.list|枚举日志标签|无参数|可选的标签及标识
+log.lines.get|按物理行读取日志|tab_id 或 port，from_row 从 0 开始，可带 view_id|按 next_row 继续，核对 dropped、truncated
+log.brief|汇总串口日志|since_row 为起点，可选 detail|增量摘要，不能作为完整日志
+log.files|列出当前允许分析的日志|offset、limit，遵循串口 AI 已选范围|来源 ID 与覆盖信息，无需传文件路径
+log.analyze|按规则扫描本地日志|使用 log.files 的 source_ids，可按关键词、正则和时间线筛选|统计、证据和覆盖标记，complete 为假时不得声称全量
+parse.line|解析一行 Qi 文本|text 为物理行|解析结果，空值需检查原始行
+parse.metrics|解析一行指标数据|text 为指标帧|指标字段或解析结果
+parse.file|按页解析文本文件|path、offset、limit，选择已授权文件|lines_read 和解析页，沿 next_offset 继续，坏行保留物理行号
+session.list|列出历史会话|limit 控制数量，旧库打开可能初始化数据库|历史会话列表
+session.show|查看历史会话|id 来自 session.list|会话及记录数量
+wave.session|读取历史指标曲线|session_id、channels，建议始终传正数 limit 和 offset|points、offset、next_offset，按页合并并核对覆盖
+wave.export|导出历史曲线|session_id、out、format；建议本机 CLI，禁止覆盖已有数据|path、count、format
+wave.channels|查看波形通道|无参数|通道、单位、已缓存测量和等待标志
+wave.measure|测量波形区间|channel 为通道索引，start_s 和 end_s 为秒|指定区间的测量值，检查有效样本数
+wave.timing|计算时序或双通道死区|channel、threshold，可给第二通道及独立门限|时序统计，检查边沿数量和覆盖区间
+wave.decode|启动波形协议解析|kind、signal 及协议要求的通道或门限|保存 generation，再查 wave.decode.status
+wave.decode.status|查询解码进度|只传上次回执的 generation|pending 为假后读取报文
+wave.frames|筛选解码报文|offset、limit 1–20，可按 contains、errors_only 筛选|帧索引和报文页，SCP 数据帧不列 PING
+data.open|在分析页加载本地文本|仅传已授权文件 path|保存 load_id，失败时原视图可能仍在
+data.open.status|核对文本加载结果|仅传 load_id|核对 pending 和成功状态后再提取
+data.inspect|查看数据字段和曲线|offset、limit，续页沿用 snapshot_id|字段与快照元数据，来源改变时重新查询
+data.extract|按选择器提取并统计|fields 为选择器数组。需展示时在有权限的会话传 retain_dataset=true|统计、覆盖信息及保留时的 query_id
+data.present|将提取结果展示到分析页|query_id 取自保留的数据集，可传 expected_fields|核对 series 和实际字段、单位，目标忙时先等加载完成
+data.statistics|启动全范围曲线统计|无参数|若 pending 则保存 cursor，完成后取得各曲线统计
+data.statistics.next|推进统计分片|只传上一片 cursor|pending 和下一片游标或统计结果，同一游标不得并发消费
+report.inspect|枚举当前工程报告|offset、limit 1–20|索引页及关联的运行身份，未绑定时不可推定为本轮
+report.read|分页读取报告|按 report_id 读取，续页使用宿主返回的游标|正文片段、覆盖状态或表格扫描结果
+report.search|检索报告证据|contains、report_ids，续页单独传 cursor|命中行和扫描覆盖范围，不包含图片像素判断
+testing.status|检查集成测试状态|无参数|当前插件、状态及执行上下文
+testing.cases|查看实际用例|offset、limit 1–20|已配置的测试项分页，容量不代表实际数量
+calc.inspect|检查工程计算卡|无参数|卡片输入与当前有效结果
+calc.evaluate|独立计算工程值|card 与 fields，字段按计算卡定义|本地计算结果，不代表物理测量
+calc.apply|应用工程计算参数|card 与 fields，先用 calc.evaluate 核对|更新后的计算卡回执
+convert.expr|计算表达式|expression、angle_mode|计算结果，注意弧度和角度
+convert.radix|转换整数进制|input 为文本，source_base、target_base 为进制|value、source_base、target_base
+test.start|启动闭环测试|plan 为测试计划对象，先核对端口与硬件条件|启动回执，继续 test.status 核对
+test.status|查看闭环测试进度|无参数|本轮状态及步骤信息
+test.abort|中止当前闭环测试|reason 记录原因|中止请求回执，确认终态及设备状态
+test.pack|汇总闭环测试证据|无参数|测试报告资料及证据引用，核实运行身份
+scope.list|枚举示波器资源|无参数，会探测设备|资源及能力信息
+scope.shot|按旧索引获取截图|index 与 out，优先使用 instrument.capture|截图保存信息，索引可能在重连后变化
+scope.wave|按旧索引读取波形|index、channel 和 points，优先使用 instrument.waveform|通道采样信息
+instrument.scan|发起仪器发现|确认允许探测后调用|发现状态，后续通过 instrument.list 查看
+instrument.list|列出仪器|无参数|发现与连接信息，核对地址及身份
+instrument.overview|查看会话和读数|无参数|设备摘要，区分模拟、期望和已确认状态
+instrument.connect|建立仪器会话|resource 为实际地址，kind 须符合识别类型|连接回执，再取设备清单核实身份
+instrument.connect_all|尝试连接发现的仪器|仅在目标集合明确且已授权时使用|批量连接回执，逐台核对
+instrument.disconnect|断开指定仪器|device_id 取自当前会话|断开回执，检查在途任务
+instrument.command|提交仪器指令|device_id 和 command 对象，先确认型号与控制授权|命令回执，用同一回执的 job_session、job_id 追踪
+instrument.measure|请求仪器单次测量|device_id 取自当前会话|测量作业回执，稍后核对读数和单位
+instrument.capture|获取仪器截图|device_id 绑定目标会话|采集作业回执，完成后核对截图归属
+instrument.waveform|采集指定通道波形|device_id、channel、points|作业回执，等待采集完成
+instrument.waveform_source|读取示波器源文件|device_id、dir、filename，建议 overwrite=false|核对作业结果及实际保存路径
+instrument.job.get|追踪仪表命令|job_id 为整数，MCP 必须同时传同一回执的 job_session|核对 state 和内层 ok，跨会话结果按未知处理
+ui.serial.open|打开离线串口日志|path 为已批准的本地文件|打开回执，用 serial.view 核对来源
+ui.serial.close|关闭日志标签|tab_id 来自 log.tabs.list|关闭回执，原视图失效
+ui.serial.clear|清空串口显示|先保留需要的行并确认当前标签|清空回执，旧选区不可复用
+ui.serial.filter|更改日志筛选|query、tab_id|筛选结果与标签状态
+ui.serial.tab|切换日志标签|tab_id 来自当前列表|当前标签，切换后重新读取 view_id
+ui.serial.name|更改日志名称|name 为显示名|当前名称
+ui.serial.browser|设置日志浏览目录|dir 为本地目录|目录选择结果
+ui.wave.open|加载波形文件|path 为波形文件路径|加载请求回执，用 wave.channels 核对
+ui.wave.close|关闭波形|确认当前文档|关闭回执，停止使用旧解码代次
+ui.wave.select|切换波形|index 为文档索引|当前选中的波形信息
+ui.wave.browser|设置波形浏览目录|dir 为本地目录|目录选择结果
+ui.wave.bus|设置总线参数|kind、signal 和具体总线设置|总线配置状态，解码结果另查
+ui.wave.cursor|移动时间光标|x1、x2 单位为秒|光标位置与视图回执
+ui.wave.fit|恢复波形自适应|无参数|视图调整回执
+ui.calc.get|获取计算器面板|无参数|当前卡片与参数
+ui.calc.set|更新计算器表单|card 与 fields 对象|卡片更新结果，重新检查计算状态
+ui.instrument.select|选择仪表详情或总览|device_id 或 overview=true|选中的设备或总览，不代表设备已执行命令
+ui.report.open|在报告页定位文件|path 必须在当前工程下，view 可省略，可选 overlay|打开回执，正文用 report.read
+ui.report.browser|旧版报告目录入口|已停用，改用 ui.project.select 和 ui.report.open|返回迁移提示，不能据此推定打开成功
+ui.project.list|刷新工程清单|可能持久化当前工程选择，属于操作|工程列表与当前工程
+ui.project.select|切换活动工程|id 来自工程列表|新工程身份，原报告游标失效
+ui.project.create|新建工程|id 和 name，不复用已有标识|创建回执和工程信息
+ui.project.add_test|把测试加入工程|id 为已安装插件标识|更新后的测试清单
+ui.project.remove_test|将测试移出工程|id 为已加入的插件标识，先确认目标|移除回执，另查历史报告
+ui.test_tool.browser|选择插件目录|dir 只指向可信插件集|目录更新结果
+ui.test_tool.run|预检或启动插件|id、preflight、params，启动前确认实际执行模式|运行请求回执，须继续检查运行和报告
+ui.test_tool.stop|请求停止插件|确认当前运行归属|停止请求回执，检查实际终态
+ui.test_tool.config.list|列出插件测试配置|plugin，可按 limit 限量|配置行、版本与选择状态
+ui.test_tool.config.get|读取单项配置|plugin、config_id|配置值、schema、revision、sha256，脱敏值不可回写
+ui.test_tool.config.create|新建配置草稿|plugin、config_id|草稿，需单独保存
+ui.test_tool.config.duplicate|复制为新草稿|plugin、config_id、new_id|复制的草稿，保留原件
+ui.test_tool.config.validate|校验配置内容|plugin、value 为候选配置|valid、errors，成功响应仍需检查 valid
+ui.test_tool.config.save|保存测试配置|plugin、config_id、value、expected_revision、expected_sha256，新建时版本为 0 且哈希为空串|新版本与哈希，保存后重新预检
+ui.test_tool.config.archive|归档测试配置|plugin、config_id 和预期版本、哈希|archive_id 与预检失效标记
+ui.test_tool.config.archives|列出归档|plugin|归档项、原标识与时间
+ui.test_tool.config.restore|从归档恢复|plugin、archive_id，先检查标识冲突|恢复后的配置与新版本
+ui.test_tool.config.import|导入配置包|plugin、file、strategy，可先 validate_only；替换需原版本|校验、冲突和导入结果
+ui.test_tool.config.export|导出配置包|plugin、file，可用 ids 选择范围|受控目录的导出回执
+ui.test_tool.config.batch|批量改配置属性|plugin、ids、expected，按需给 enabled 或 tags|批次结果与更新状态
+ui.test_tool.project.get|查看插件共享参数|plugin|共享实例与版本信息
+ui.test_tool.project.validate|校验共享参数|plugin 和候选 value|校验结果及警告
+ui.test_tool.project.save|保存共享参数|plugin、value 和预期版本、哈希|共享实例新版本，相关用例需重新预检
+ui.test_tool.project.migration.preview|预览旧配置迁移|plugin|候选值、冲突与 plan_sha256
+ui.test_tool.project.migration.commit|应用已审阅迁移|plugin、plan_sha256，冲突后重新预览|迁移提交结果及受影响配置
+ui.test_tool.matrix.get|查看测试矩阵|plugin，按需使用 refresh 与 limit|核对 run_id、各项 id、attempt 和 result_ref
+ui.test_tool.result.get|读取指定尝试的结果|plugin、config_id、run_id、attempt 必须来自同一行|available、证据引用及详情，失配重新读矩阵
+ui.test_tool.run.control|控制已启动的测试|plugin、run_id、action，核对运行标识|控制请求回执，继续检查状态
+ui.test_tool.preflight.state|检查预检状态|plugin|预检记录与有效性
+automation.capabilities|查询自动化服务能力|无参数，直连服务使用 system.capabilities|支持能力、协议和实验性限制
+device.capabilities|查询服务可用设备|无参数，会枚举端口|devices 与 verified 状态，枚举不等于验证通过
+device.lease.acquire|申请资源租约|resource、ttl_s 1–3600|保存 lease_token、session_epoch 和有效期，禁止外发令牌
+device.lease.release|释放当前租约|resource、lease_token、session_epoch，需先停止采集|released，活跃资源不能提前释放
+job.get|追踪服务作业|job_id 为服务返回的字符串|作业状态、结果或错误，核对终态
+job.cancel|取消服务作业|job_id，先确认归属|cancel_requested 和状态，请继续查询
+wave.analyze|提交离线波形分析|command_id、path、sha256、channel、analysis、quality，按分析类型提供 options、provenance 或 low_channel|job_id 和 state，按 job.get 追踪
+protocol.decode|提交离线协议解码|command_id、path、sha256、kind、channels、quality，按协议给阈值与预算|解码作业回执，检查窗口、截断和数据质量
+stream.validate|校验离线事件流|command_id、path 和 sha256|作业标识，查询流完整性结果
+uart.capture|启动实验性串口采集|command_id、resource、lease_token、session_epoch、run_dir、duration_ms，可指定 baud|job_id，采集终止后核对文件与质量
+check.evaluate|依据限值评估测量值|measurement 和 limits，明确单位及证据质量|判定和原因，不自行推定产品限值
+time.mapping.fit|拟合设备时钟|提供时钟标识、同步点 pairs、tick_hz、同步方式、不确定度和质量|映射、残差、质量及不确定度
+time.mapping.convert|换算设备时间戳|mapping、tick 字符串、boot_id、capture_session_id|reference_s、uncertainty_s 和 quality
+system.capabilities|读取独立服务能力|服务直连，无参数|能力及支持状态
+job.list|分页列举独立服务作业|after 为上次的 next，limit 1–200，默认 50|按作业标识排序的 jobs 和 next
+capture.correlate_window|对齐多源捕获窗口|reference_clock_id、start_reference_s、end_reference_s、streams|各流对齐结果及完整性，最多 32 流、65536 条记录

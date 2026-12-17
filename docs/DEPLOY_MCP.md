@@ -1,8 +1,10 @@
-# WiParse 1.2.7 · CLI 与 MCP 部署
+# WiParse 1.2.8 · CLI 与 MCP 部署
 
-## Windows 安装版 R4
+1.2.8 · [四款客户端与 ChatGPT](developer/agents.md) · [10 个工具](developer/mcp.md) · [错误处理](developer/errors.md)
 
-在安装向导中按需勾选 Codex、Claude Code、VS Code 或 Cursor。新注册建议选只读。已有同名自定义配置发生冲突时，检查安装日志后手动合并。配置路径和权限说明见[安装与维护](../packaging/windows/安装与维护.txt)。ChatGPT 的接入方式见下文。
+## Windows 安装版 1.2.8
+
+在安装向导中按需勾选 Codex、Claude Code、VS Code 或 Cursor。新注册建议选只读。已有同名自定义配置发生冲突时，检查安装日志后手动合并。配置路径和权限说明见[客户端维护](developer/agents.md)。ChatGPT 的接入方式见下文。
 
 从开始菜单启动 WiParse，等待 GUI 就绪。安装版的只读客户端优先通过本机管道连接，完整操作客户端各自启动 stdio 服务。请在客户端调用 `wiparse_catalog` 核对 `desktop_contract` 和 `read_only`，再用 `wiparse_query` 查询 `system.version`。只读也可能向客户端传递数据，请按工程授权选取内容。
 

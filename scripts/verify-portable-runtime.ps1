@@ -1,4 +1,6 @@
-param([Parameter(Mandatory=$true)][string]$PackageRoot)
+param([Parameter(Mandatory=$true)][string]$PackageRoot,[string]$PythonExe='')
+$python=if($PythonExe){(Get-Command $PythonExe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source}
+$env:WIPARSE_DISABLE_MCP='1'
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath $PackageRoot).Path
 $repo=Split-Path -Parent $PSScriptRoot
@@ -37,6 +39,31 @@ try {
     $node=Join-Path $root 'runtime/node/node.exe'
     & $node (Join-Path $root 'test-tools/runner.mjs') --list *> (Join-Path $audit 'plugins.log')
     if($LASTEXITCODE -ne 0){throw 'Bundled Node plugin discovery failed'}
+    $d=Join-Path $root 'docs/developer'
+    $methods=Get-Content "$d/agent.json" -Raw -Encoding UTF8|ConvertFrom-Json
+    $cap=Invoke-RestMethod "$base/v1/capabilities" -TimeoutSec 5
+    $actual=$cap.data.methods.method|Sort-Object -Unique
+    $expectedMethods=$methods.methods|Where-Object {$_.gui}|ForEach-Object {$_.method}|Sort-Object -Unique
+    if($actual.Count -ne $methods.gui_methods -or (Compare-Object $actual $expectedMethods)){throw 'Capability list mismatch'}
+    $py='skipped'
+    if($python){
+        $py=& $python "$d/examples/read_version.py" $port
+        if($LASTEXITCODE -ne 0 -or $py -ne $expected){throw 'Python example failed'}
+    }
+    $js=& $node "$d/examples/read_version.mjs" $port
+    $posh=& "$d/examples/read_version.ps1" -Port $port
+    if($js -ne $expected -or $posh -ne $expected){throw 'Version mismatch'}
+    $catalog=& $node "$d/examples/catalog.mjs" $port
+    if($LASTEXITCODE -ne 0){throw 'MCP example failed'}
+    $env:WIPARSE_URL=$base
+    foreach($step in 'preflight','run','stop'){
+        & $node "$root/test-tools/runner.mjs" --plugins-root "$d/plugins" --plugin reference-demo --data-root "$audit/demo" --lifecycle $step *> "$audit/$step.log"
+        if($LASTEXITCODE -ne 0){throw "Demo error $step"}
+    }
+    $summary=Get-ChildItem "$audit/demo" -Recurse -Filter summary.md
+    if((Get-Content $summary.FullName -Raw) -notmatch '2750'){throw 'Demo result incomplete'}
+    $catalog=$catalog | ConvertFrom-Json
+    if(!$catalog.readonly -or $catalog.methods -ne $methods.gui_methods -or $catalog.tools -ne $methods.tools.Count){throw "MCP reference mismatch"}
     $ps=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
     & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'mcp/wiparse/setup-mcp.ps1') -VerifyOnly -SkipNpm -Url $base *> (Join-Path $audit 'mcp-setup.log')
     if($LASTEXITCODE -ne 0){throw 'Offline MCP setup failed'}
@@ -46,7 +73,7 @@ try {
     if($registration.mcpServers.wiparse.command -ne $node.Replace('\','/')){throw 'MCP did not use the relocated bundled Node'}
     if($registration.mcpServers.wiparse.args[0] -ne (Join-Path $root 'mcp/wiparse/dist/index.js').Replace('\','/')){throw 'MCP points to the wrong machine/path'}
     if((Get-Content -LiteralPath (Join-Path $audit 'gui.stderr.log') -Raw -ErrorAction SilentlyContinue) -match 'Configuration load failed'){throw 'Portable configuration rejected'}
-    @{ok=$true;root=$root;version=$health.data.version;gui='passed';cli='passed';service='passed';plugin_discovery='passed';mcp_offline_setup='passed';system_node_available=$false;user_cursor_modified=$false;audit=$audit}|ConvertTo-Json
+    @{ok=$true;root=$root;python=$py;catalog=$catalog;demo='passed';version=$health.data.version;gui='passed';cli='passed';service='passed';plugin_discovery='passed';mcp_offline_setup='passed';system_node_available=$false;user_cursor_modified=$false;audit=$audit}|ConvertTo-Json
 } finally {
-    if(-not $gui.HasExited){Stop-Process -Id $gui.Id -Force}
+    if(-not $gui.HasExited){[void]$gui.CloseMainWindow();if(!$gui.WaitForExit(4000)){Stop-Process -Id $gui.Id -Force}}
 }

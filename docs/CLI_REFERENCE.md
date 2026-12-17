@@ -1,5 +1,7 @@
 # WiParse CLI 参考
 
+1.2.8 · [三种语言的调用示例](developer/README.md) · [接口目录](developer/api.md)。从发布根目录使用 bin/WiParse-CLI.exe。
+
 ## Windows 便携目录快速检查
 
 在安装目录打开 PowerShell。`version` 可独立运行，后两条需要先打开 `bin\WiParse.exe`。不要把 GUI 当作 CLI。

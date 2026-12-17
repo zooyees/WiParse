@@ -1,0 +1,15 @@
+{
+  "id":"reference-demo",
+  "name":"Offline power demo",
+  "name_zh":"离线功率示例",
+  "version":"1.0.0",
+  "description":"Synthetic numeric inputs only. Reads no physical devices.",
+  "type":"smoke",
+  "entry":"index.mjs",
+  "report_name":"ReferenceDemo",
+  "capabilities":["preflight","run","stop"],
+  "engines":{"node":">=18","wiparse":">=1.2.8"},
+  "sandbox":{"permissions":["fs.data_root"]},
+  "params":[],
+  "outputs":[{"id":"report","label":"Offline report","view":"report","dir":"{artifacts_dir}/reports","include":["*.md"]}]
+}

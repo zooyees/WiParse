@@ -3,7 +3,6 @@ import argparse
 import hashlib
 import json
 import shutil
-import struct
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,10 +24,8 @@ def write(path, value):
         path.write_text(text, encoding='utf-8')
 
 
-def copy_tree(source, target):
-    shutil.copytree(source, target, ignore=shutil.ignore_patterns(
-        '.git', '.env', '.env.*', '.npmrc', '__pycache__', 'logs',
-        'run.stop', 'run.lock', '_loop_status.json', '_loop_hint.txt', '*.generated.json', '*.bak'))
+from release_inputs import tree as copy_tree, check_inputs, check_artifacts
+from reference.generate import generate
 
 
 def main():
@@ -48,6 +45,13 @@ def main():
         parser.error('pass --current to acknowledge that this script does not verify the supplied release binaries')
     accepted = {'version': version, 'exe_sha256': gui_sha, 'full_gui': 'not verified by this packaging script'}
     assert (args.node_dir / 'LICENSE').is_file() and (args.node_dir / 'node.exe').is_file()
+    if not __debug__:
+        raise RuntimeError('Do not disable release checks')
+    node=args.node_dir.resolve()/'node.exe'
+    check_inputs(node.parent,args.vc_redist)
+    ref=ROOT/'docs/developer'
+    catalog=generate(gui_path,node,ref,check=True)
+    build=json.loads(subprocess.check_output([gui_path,'--print-api-contract']))['build_id']
     out.mkdir(parents=True)
     (out / 'bin').mkdir()
     (out / 'symbols').mkdir()
@@ -71,12 +75,14 @@ def main():
     default['ui']['language'] = 'zh'
     default['apps']['test_tool'].update(plugins_dir='test-tools/plugins', cli_path='bin/WiParse-CLI.exe', node_path='runtime/node/node.exe', data_root='.')
     default['apps']['test_tool']['marketplace']['enabled'] = False
+    default.setdefault('update',{})['enabled']=False
+    default['apps']['test_tool']['marketplace']['install_dir']='marketplace'
     write(out / 'config.default.json', default)
-    write(out / 'config.json', {'ai': {'enabled': False, 'protected_api_key': ''}, 'ui': {'language': 'zh', 'theme': 'dark'},
+    write(out / 'config.json', {'update': {'enabled':False},'ai': {'enabled': False, 'protected_api_key': ''}, 'ui': {'language': 'zh', 'theme': 'dark'},
         'apps': {'test_tool': {'plugins_dir': 'test-tools/plugins', 'cli_path': 'bin/WiParse-CLI.exe', 'node_path': 'runtime/node/node.exe',
                              'data_root': '.', 'marketplace': {'enabled': False, 'install_dir': 'marketplace'}}}})
     documents = ['DEPLOY_MCP.md', 'DEPLOY_API.md', 'CLI_REFERENCE.md', 'WORKSTATION_CLOSED_LOOP.md', 'AI_INTERFACE.md', 'ROUTER_SKILLS.md',
-        'TESTING_HUB_WORKSPACE.md', 'HUB_UI_FIELDS_CONTRACT.md', 'HUB_PROJECT_CONFIG_CONTRACT.md', 'AUTOMATION-SERVICE.md', 'CHANGELOG.md']
+        'TESTING_HUB_WORKSPACE.md', 'HUB_UI_FIELDS_CONTRACT.md', 'HUB_PROJECT_CONFIG_CONTRACT.md', 'AUTOMATION-SERVICE.md', 'CHANGELOG.md','DEPLOY_MARKETPLACE.md','UPDATE.md','release-notes.md']
     for name in documents:
         target = out / 'docs' / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -91,10 +97,22 @@ def main():
         shutil.copy2(ROOT / 'docs' / rel, out / 'docs' / rel)
     copy_tree(ROOT / 'docs/specs/wireless-test', out / 'docs/specs/wireless-test')
     copy_tree(ROOT / 'docs/examples', out / 'docs/examples')
-    notes = f'# WiParse {accepted["version"]} 便携目录\n\n'
-    notes += '此目录的构建与验证范围以 release-manifest.json 和随附验证记录为准；旧验证记录不证明本次二进制已验收。\n'
-    write(out / 'docs/release-notes.md', notes)
-    for name in ['generate-fpga-hub-demo.mjs', 'sync-ftdi-dlls.ps1']:
+    for folder in ['docs/licenses','test-tools/examples']:
+        copy_tree(ROOT/folder,out/folder)
+    for rel in ['docs/releases/'+version+'.md', 'docs/releases/1.2.7-r4.md','docs/releases/1.2.7.md',
+                'docs/reviews/wiparse-mcp-upgrade-2026-12-16.md','services/testing-hub-marketplace/README.md',
+                'services/testing-hub-marketplace/deploy/env.example','services/testing-hub-marketplace/deploy/nginx-marketplace.conf',
+                'services/testing-hub-marketplace/deploy/wiparse-marketplace.service']:
+        (out/rel).parent.mkdir(exist_ok=True,parents=True)
+        shutil.copy2(ROOT/rel,out/rel)
+    dest=out/'docs/developer'
+    for name in ['README.md','agents.md','sdk.md','sdk.mjs','examples/catalog.mjs','examples/read_version.py',
+                 'examples/read_version.mjs','examples/read_version.ps1','plugins/reference-demo/plugin.json','plugins/reference-demo/index.mjs']:
+        (dest/name).parent.mkdir(exist_ok=True,parents=True)
+        shutil.copy2(ref/name,dest/name)
+    generate(out/'bin/WiParse.exe',node,dest)
+    generate(gui_path,node,dest,check=True)
+    for name in ['generate-fpga-hub-demo.mjs', 'sync-ftdi-dlls.ps1','Verify-WiParse.ps1']:
         target = out / 'scripts' / name
         target.parent.mkdir(exist_ok=True)
         shutil.copy2(ROOT / 'scripts' / name, target)
@@ -102,6 +120,8 @@ def main():
     write(out / 'README-更新与使用.md', f'''# WiParse {accepted['version']} Windows x64 便携目录
 
 包含 GUI、CLI、Service、已编译 MCP、本地插件、离线 npm 依赖、Node.js 运行时和许可证、VC++ x64 离线安装程序、示例配方、文档及调试符号。具体版本和文件以 release-manifest.json 为准；模拟示例不代表真实设备验收。无线充电插件 live 执行仍受阻，详见 docs/ROUTER_SKILLS.md。
+
+[离线接口中心](docs/developer/index.html) · [版本说明](docs/release-notes.md) · [插件清单](docs/plugins.md) · [Agent 配置](docs/developer/agents.md)
 
 ## 新目录使用
 
@@ -123,7 +143,7 @@ def main():
 
 ## MCP
 
-先启动 bin/WiParse.exe。用户级 Cursor 注册可双击 mcp/wiparse/setup-mcp.cmd。项目级注册、只读检查和 ChatGPT 接入见 docs/DEPLOY_MCP.md。脚本优先使用包内Node，并按目标机器解压位置生成注册路径；移动目录后需重新注册。包内不包含打包机器的生成注册文件。
+先启动 bin/WiParse.exe。四款客户端可按 docs/developer/agents.md 手动接入。项目级注册、只读检查和 ChatGPT 接入见 docs/DEPLOY_MCP.md。脚本优先使用包内Node，并按目标机器解压位置生成注册路径；移动目录后需重新注册。包内不包含打包机器的生成注册文件。
 
 ## 系统与仪器依赖
 
@@ -140,7 +160,12 @@ release-manifest.json列出全部文件SHA256、程序/插件/运行时版本及
                 'mcp/wiparse/node_modules/@modelcontextprotocol/sdk/package.json', 'mcp/wiparse/node_modules/zod/package.json',
                 'mcp/wiparse/dist/index.js', 'mcp/wiparse/dist/http.js', 'mcp/wiparse/dist/policy.js']:
         assert (out / dep).is_file(), dep
-    manifest = {'kind': 'full_portable', 'version': accepted['version'], 'platform': 'windows-x64',
+    assert mcp_version==version and len(plugins)==9
+    symbols=check_artifacts(out)
+    subprocess.run([out/'runtime/node/node.exe',ROOT/'scripts/reference/verify.mjs',out],check=True)
+    manifest = {'build_id':build,'symbols':symbols,'binary_sha256':{name:sha(out/'bin'/name) for name in symbols},
+        'mcp_tools':len(catalog['tools']),'desktop_contract':catalog['desktop_contract'],
+        'gui_methods':catalog['gui_methods'],'service_methods':catalog['service_methods'],'kind': 'full_portable', 'version': accepted['version'], 'platform': 'windows-x64',
         'created_at': datetime.now(timezone.utc).isoformat(), 'mcp_version': mcp_version,
         'plugins': [{'id': p['id'], 'version': p['version']} for p in plugins],
         'node_version': subprocess.check_output([str(args.node_dir / 'node.exe'), '--version'], text=True).strip(),

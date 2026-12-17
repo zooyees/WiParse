@@ -5,8 +5,8 @@ using System.Windows.Forms;
 using System.Reflection;
 
 [assembly: AssemblyTitle("WiParse")]
-[assembly: AssemblyFileVersion("1.2.7.4")]
-[assembly: AssemblyVersion("1.2.7.4")]
+[assembly: AssemblyFileVersion("1.2.8.0")]
+[assembly: AssemblyVersion("1.2.8.0")]
 class Launcher {
     [STAThread]
     static int Main(string[] args) {

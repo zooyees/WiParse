@@ -1,5 +1,7 @@
 # WiParse 全局 AI 接口
 
+1.2.8 · [宿主方法及权限](developer/api.md) · [机器可读目录](developer/agent.json)。软件内部 AI 与外部 MCP 连接分别授权。
+
 实现日期：2026-10-18。纳入 WiParse 1.2.0 发行包。
 
 ## 使用

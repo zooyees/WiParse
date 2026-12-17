@@ -7,19 +7,19 @@ RequestExecutionLevel user
 !include "x64.nsh"
 !include "WinVer.nsh"
 !include "nsDialogs.nsh"
-!define WORK "..\..\target\setup-r4"
+!define WORK "..\..\target\setup-128"
 !define REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\WiParse.Desktop"
 !define MUI_ICON "${WORK}\WiParse.ico"
 !define MUI_UNICON "${WORK}\WiParse.ico"
 !define MUI_ABORTWARNING
-Name "WiParse 1.2.7"
+Name "WiParse 1.2.8"
 OutFile "${WORK}\WiParse-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\WiParse"
-BrandingText "WiParse    /    1.2.7    /    x64    /    Setup R4"
-VIProductVersion "1.2.7.4"
+BrandingText "WiParse    /    1.2.8    /    x64    /    Setup 1.2.8"
+VIProductVersion "1.2.8.0"
 VIAddVersionKey "ProductName" "WiParse"
-VIAddVersionKey "ProductVersion" "1.2.7"
-VIAddVersionKey "FileVersion" "1.2.7.4"
+VIAddVersionKey "ProductVersion" "1.2.8"
+VIAddVersionKey "FileVersion" "1.2.8.0"
 VIAddVersionKey "FileDescription" "WiParse Windows x64 安装程序"
 VIAddVersionKey "LegalCopyright" "WiParse"
 SetCompressor zlib
@@ -53,7 +53,7 @@ Var Choice
 Var Current
 Var Forget
 Var Dialog
-!define MUI_WELCOMEPAGE_TITLE "安装 WiParse 1.2.7"
+!define MUI_WELCOMEPAGE_TITLE "安装 WiParse 1.2.8"
 !define MUI_WELCOMEPAGE_TEXT "为当前用户安装 Windows x64 版 WiParse。$\r$\n$\r$\n包含桌面程序、CLI、自动化服务、9 个测试插件、MCP 和离线运行库。$\r$\n$\r$\n如已安装，可在下一步维护或卸载。请先保存工作并结束测试，安装器可协助关闭占用程序。若需要安装 VC++ 运行库，Windows 会请求管理员授权。$\r$\n$\r$\n请使用独立的安装目录，勿覆盖便携版。"
 !insertmacro MUI_PAGE_WELCOME
 Page custom Maintenance MaintenanceLeave

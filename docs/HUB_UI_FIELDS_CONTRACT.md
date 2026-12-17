@@ -1,5 +1,7 @@
 # Testing Hub 通用表单声明
 
+1.2.8 · [开发示例](developer/sdk.md) · [插件清单规范](../test-tools/PLUGIN_SPEC.md)
+
 本协议是 `wiparse.config-ui/1` 的兼容扩展，由宿主实现，插件只声明业务语义。字段均可选；不识别的必需控件必须阻断配置工作区，不能伪装成功。
 
 ```json

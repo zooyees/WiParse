@@ -1,0 +1,99 @@
+# method field:type optional?:type. Only confirmed types and required constraints, allow extensions.
+system.version
+ui.show tab:s
+ui.serial.open path:s
+ui.wave.open path:s
+ui.report.open path:s view?:s overlay?:b
+agent.tasks task_id?:s limit?:i after_seq?:i
+events.page since_seq?:i limit?:i epoch?:s
+serial.monitor.start port?:s baud?:i
+serial.monitor.stop port?:s
+serial.select port?:s baud?:i
+serial.send hex:s
+serial.read max_logs?:i
+serial.search view_id:i query:s
+serial.jump view_id:i line:i
+serial.plot view_id:i scope:s first_line?:i last_line?:i fields?:a
+serial.plot.status view_id:i plot_id?:s channel?:i offset?:i limit?:i
+log.lines.get from_row?:i limit?:i view_id?:i port?:s
+log.brief since_row?:i detail?:s
+log.files offset?:i limit?:i
+log.analyze contains?:a exclude?:a source_ids?:a require_all?:b case_sensitive?:b pattern?:s
+parse.line text:s
+parse.metrics text:s
+parse.file path:s limit?:i offset?:i
+session.show id:i
+session.list limit?:i
+wave.session session_id:i channels?:s from?:n to?:n limit?:i offset?:i
+wave.export session_id:i out:s format?:s channels?:s
+wave.measure channel:i start_s?:n end_s?:n
+wave.timing channel:i threshold:n start_s?:n end_s?:n other_channel?:i other_threshold?:n stage?:s
+wave.decode kind:s signal?:i threshold?:n baud?:n ui_us?:n scl?:i sda?:i clk?:i mosi?:i miso?:i cs?:i ws?:i sd?:i
+wave.decode.status generation:i
+wave.frames offset?:i limit?:i contains?:s errors_only?:b
+data.open path:s
+data.open.status load_id:*
+data.inspect snapshot_id?:s offset?:i limit?:i
+data.extract fields:a header?:s timestamp?:o skip_first_record?:b retain_dataset?:b units?:a
+data.present query_id:s expected_fields?:a
+data.statistics.next cursor:s
+report.inspect offset?:i limit?:i
+report.read report_id?:s cursor?:s start_line?:i start_byte?:i scan?:o attachment?:s
+report.search contains?:s report_ids?:a cursor?:s limit?:i
+testing.cases offset?:i limit?:i
+calc.evaluate card:s fields:o
+calc.apply card:s fields:o
+convert.expr expression:s angle_mode?:s
+convert.radix input:s source_base?:i target_base?:i
+test.start plan:o port?:s baud?:i
+test.abort reason?:s
+instrument.connect resource:s kind?:s
+instrument.disconnect device_id:i
+instrument.command device_id:i command:*
+instrument.capture device_id:i
+instrument.waveform device_id:i channel?:i points?:i
+instrument.waveform_source device_id:i dir?:s filename?:s overwrite?:b
+instrument.job.get job_id:i job_session?:s
+ui.test_tool.config.list plugin?:s limit?:i
+ui.test_tool.config.get plugin?:s config_id:s
+ui.test_tool.config.create plugin?:s config_id:s
+ui.test_tool.config.duplicate plugin?:s config_id:s new_id:s
+ui.test_tool.config.validate plugin?:s value:o
+ui.test_tool.config.save plugin?:s config_id:s value:o expected_revision:i expected_sha256:s operation?:s
+ui.test_tool.config.archive plugin?:s config_id:s expected_revision:i expected_sha256:s
+ui.test_tool.config.restore plugin?:s archive_id:s
+ui.test_tool.config.import plugin?:s file:s strategy?:s validate_only?:b expected?:o
+ui.test_tool.config.export plugin?:s file:s ids?:a
+ui.test_tool.config.batch plugin?:s ids:a expected:o enabled?:b tags?:a
+ui.test_tool.project.validate plugin?:s value:o
+ui.test_tool.project.save plugin?:s value:o expected_revision:i expected_sha256:s
+ui.test_tool.project.migration.commit plugin?:s plan_sha256:s
+ui.test_tool.matrix.get plugin?:s refresh?:b limit?:i
+ui.test_tool.result.get plugin?:s config_id:s run_id:s attempt:i
+ui.test_tool.run.control plugin?:s action:s run_id:s
+device.lease.acquire resource:s ttl_s?:i
+device.lease.release resource:s lease_token:s session_epoch:s
+job.get job_id:s
+job.cancel job_id:s
+job.list after?:s limit?:i
+wave.analyze command_id:s path:s sha256:s deadline_ms?:i channel?:i analysis?:s low_channel?:i options?:o quality?:o provenance?:o
+protocol.decode command_id:s path:s sha256:s deadline_ms?:i kind:s channels?:* threshold_v?:n baud?:n scp_ui_us?:n window?:o quality?:o byte_budget?:i
+stream.validate command_id:s path:s sha256:s deadline_ms?:i
+uart.capture command_id:s resource:s lease_token:s session_epoch:s run_dir:s duration_ms:i baud?:i deadline_ms?:i
+check.evaluate measurement:o limits:o
+time.mapping.fit clock_id:s reference_clock_id:s boot_id:s capture_session_id:s tick_hz:i sync_method:s pairs:a sync_uncertainty_s:n max_residual_s:n quality:o
+time.mapping.convert mapping:o tick:s boot_id:s capture_session_id:s
+capture.correlate_window reference_clock_id:s start_reference_s:n end_reference_s:n streams:a
+instrument.measure device_id:i
+ui.serial.tab tab_id:i
+ui.serial.filter query:s tab_id?:i
+ui.serial.name name:s
+ui.serial.browser dir:s
+ui.wave.select index:i
+ui.wave.browser dir:s
+ui.test_tool.run id:s preflight?:b params?:o
+ui.test_tool.browser dir:s
+ui.project.select id:s
+ui.project.create id:s name?:s
+ui.project.add_test id:s
+ui.project.remove_test id:s

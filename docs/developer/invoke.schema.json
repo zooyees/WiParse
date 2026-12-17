@@ -1,0 +1,4284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "agent.tasks",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "task_id": {
+              "type": "string"
+            },
+            "limit": {
+              "type": "integer",
+              "examples": [
+                32
+              ]
+            },
+            "after_seq": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "agent.tasks",
+      "description": "查看工程任务或回放事件。limit 限制数量，回放携带 task_id 和 after_seq"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "automation.capabilities",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "automation.capabilities",
+      "description": "查询自动化服务能力。无参数，直连服务使用 system.capabilities"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "calc.apply",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "card": {
+              "type": "string"
+            },
+            "fields": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "card",
+            "fields"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "calc.apply",
+      "description": "应用工程计算参数。card 与 fields，先用 calc.evaluate 核对"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "calc.evaluate",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "card": {
+              "type": "string"
+            },
+            "fields": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "card",
+            "fields"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "calc.evaluate",
+      "description": "独立计算工程值。card 与 fields，字段按计算卡定义"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "calc.inspect",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "calc.inspect",
+      "description": "检查工程计算卡。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "check.evaluate",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "measurement": {
+              "type": "object"
+            },
+            "limits": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "measurement",
+            "limits"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "check.evaluate",
+      "description": "依据限值评估测量值。measurement 和 limits，明确单位及证据质量"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "convert.expr",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "expression": {
+              "type": "string",
+              "examples": [
+                "0xFF+1"
+              ]
+            },
+            "angle_mode": {
+              "type": "string",
+              "examples": [
+                "radians"
+              ]
+            }
+          },
+          "required": [
+            "expression"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "convert.expr",
+      "description": "计算表达式。expression、angle_mode"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "convert.radix",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "input": {
+              "type": "string",
+              "examples": [
+                "255"
+              ]
+            },
+            "source_base": {
+              "type": "integer",
+              "examples": [
+                10
+              ]
+            },
+            "target_base": {
+              "type": "integer",
+              "examples": [
+                16
+              ]
+            }
+          },
+          "required": [
+            "input"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "convert.radix",
+      "description": "转换整数进制。input 为文本，source_base、target_base 为进制"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "data.extract",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "fields": {
+              "type": "array"
+            },
+            "header": {
+              "type": "string"
+            },
+            "timestamp": {
+              "type": "object"
+            },
+            "skip_first_record": {
+              "type": "boolean"
+            },
+            "retain_dataset": {
+              "type": "boolean"
+            },
+            "units": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "fields"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "data.extract",
+      "description": "按选择器提取并统计。fields 为选择器数组。需展示时在有权限的会话传 retain_dataset=true"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "data.inspect",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "snapshot_id": {
+              "type": "string"
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "data.inspect",
+      "description": "查看数据字段和曲线。offset、limit，续页沿用 snapshot_id"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "data.open",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "data.open",
+      "description": "在分析页加载本地文本。仅传已授权文件 path"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "data.open.status",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "load_id": {}
+          },
+          "required": [
+            "load_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "data.open.status",
+      "description": "核对文本加载结果。仅传 load_id"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "data.present",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "query_id": {
+              "type": "string"
+            },
+            "expected_fields": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "query_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "data.present",
+      "description": "将提取结果展示到分析页。query_id 取自保留的数据集，可传 expected_fields"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "data.statistics",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "data.statistics",
+      "description": "启动全范围曲线统计。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "data.statistics.next",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "cursor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cursor"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "data.statistics.next",
+      "description": "推进统计分片。只传上一片 cursor"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "device.capabilities",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "device.capabilities",
+      "description": "查询服务可用设备。无参数，会枚举端口"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "device.lease.acquire",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "resource": {
+              "type": "string",
+              "examples": [
+                "COM3"
+              ]
+            },
+            "ttl_s": {
+              "type": "integer",
+              "examples": [
+                60
+              ],
+              "minimum": 1,
+              "maximum": 3600
+            }
+          },
+          "required": [
+            "resource"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "device.lease.acquire",
+      "description": "申请资源租约。resource、ttl_s 1–3600"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "device.lease.release",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "resource": {
+              "type": "string"
+            },
+            "lease_token": {
+              "type": "string"
+            },
+            "session_epoch": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "resource",
+            "lease_token",
+            "session_epoch"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "device.lease.release",
+      "description": "释放当前租约。resource、lease_token、session_epoch，需先停止采集"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "events.page",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "since_seq": {
+              "type": "integer",
+              "examples": [
+                0
+              ]
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 128,
+              "examples": [
+                32
+              ]
+            },
+            "epoch": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "events.page",
+      "description": "读取有限事件页。since_seq、limit 1–128，续页带 epoch"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.capture",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "device_id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            }
+          },
+          "required": [
+            "device_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "instrument.capture",
+      "description": "获取仪器截图。device_id 绑定目标会话"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.command",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "device_id": {
+              "type": "integer",
+              "examples": [
+                1,
+                2,
+                3
+              ]
+            },
+            "command": {
+              "examples": [
+                {
+                  "RawQuery": "*IDN?"
+                },
+                "ProbeStatus",
+                "ProbeRegs",
+                "ProbeErase",
+                "BridgeInfo",
+                "DongleInfo",
+                "DongleI2cScan",
+                {
+                  "ProbeFlash": {
+                    "path": "firmware.hex",
+                    "verify": true
+                  }
+                },
+                {
+                  "ProbeMemRead": {
+                    "address": "08000000",
+                    "len": 64
+                  }
+                },
+                {
+                  "ProbeSpeed": {
+                    "khz": 4000
+                  }
+                },
+                {
+                  "ProbeRttStart": {
+                    "up_channel": 0
+                  }
+                },
+                {
+                  "BridgeSpi": {
+                    "clock_hz": 1000000,
+                    "mode": 0,
+                    "read_len": 4,
+                    "write_hex": "9F"
+                  }
+                },
+                {
+                  "BridgeI2c": {
+                    "addr": "50",
+                    "read_len": 2,
+                    "write_hex": "00"
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "device_id",
+            "command"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "instrument.command",
+      "description": "提交仪器指令。device_id 和 command 对象，先确认型号与控制授权"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.connect",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "resource": {
+              "type": "string",
+              "examples": [
+                "TCPIP0::..."
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "examples": [
+                "oscilloscope"
+              ]
+            }
+          },
+          "required": [
+            "resource"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "instrument.connect",
+      "description": "建立仪器会话。resource 为实际地址，kind 须符合识别类型"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.connect_all",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "instrument.connect_all",
+      "description": "尝试连接发现的仪器。仅在目标集合明确且已授权时使用"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.disconnect",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "device_id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            }
+          },
+          "required": [
+            "device_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "instrument.disconnect",
+      "description": "断开指定仪器。device_id 取自当前会话"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.job.get",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "job_id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            },
+            "job_session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "job_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "instrument.job.get",
+      "description": "追踪仪表命令。job_id 为整数，MCP 必须同时传同一回执的 job_session"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.list",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "instrument.list",
+      "description": "列出仪器。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.measure",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "device_id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            }
+          },
+          "required": [
+            "device_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "instrument.measure",
+      "description": "请求仪器单次测量。device_id 取自当前会话"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.overview",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "instrument.overview",
+      "description": "查看会话和读数。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.scan",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "instrument.scan",
+      "description": "发起仪器发现。确认允许探测后调用"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.waveform",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "device_id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            },
+            "channel": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            },
+            "points": {
+              "type": "integer",
+              "examples": [
+                1000
+              ]
+            }
+          },
+          "required": [
+            "device_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "instrument.waveform",
+      "description": "采集指定通道波形。device_id、channel、points"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "instrument.waveform_source",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "device_id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            },
+            "dir": {
+              "type": "string",
+              "examples": [
+                "D:/isf"
+              ]
+            },
+            "filename": {
+              "type": "string",
+              "examples": [
+                "wave.isf"
+              ]
+            },
+            "overwrite": {
+              "type": "boolean",
+              "examples": [
+                false
+              ]
+            }
+          },
+          "required": [
+            "device_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "instrument.waveform_source",
+      "description": "读取示波器源文件。device_id、dir、filename，建议 overwrite=false"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "job.cancel",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "job_id": {
+              "type": "string",
+              "examples": [
+                "uuid"
+              ]
+            }
+          },
+          "required": [
+            "job_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "job.cancel",
+      "description": "取消服务作业。job_id，先确认归属"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "job.get",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "job_id": {
+              "type": "string",
+              "examples": [
+                "uuid"
+              ]
+            }
+          },
+          "required": [
+            "job_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "job.get",
+      "description": "追踪服务作业。job_id 为服务返回的字符串"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "log.analyze",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "contains": {
+              "type": "array"
+            },
+            "exclude": {
+              "type": "array"
+            },
+            "source_ids": {
+              "type": "array"
+            },
+            "require_all": {
+              "type": "boolean"
+            },
+            "case_sensitive": {
+              "type": "boolean"
+            },
+            "pattern": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "log.analyze",
+      "description": "按规则扫描本地日志。使用 log.files 的 source_ids，可按关键词、正则和时间线筛选"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "log.brief",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "since_row": {
+              "type": "integer",
+              "examples": [
+                0
+              ]
+            },
+            "detail": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "log.brief",
+      "description": "汇总串口日志。since_row 为起点，可选 detail"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "log.files",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "log.files",
+      "description": "列出当前允许分析的日志。offset、limit，遵循串口 AI 已选范围"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "log.lines.get",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "from_row": {
+              "type": "integer",
+              "examples": [
+                0
+              ]
+            },
+            "limit": {
+              "type": "integer",
+              "examples": [
+                100
+              ]
+            },
+            "view_id": {
+              "type": "integer"
+            },
+            "port": {
+              "type": "string",
+              "examples": [
+                "COM3"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "log.lines.get",
+      "description": "按物理行读取日志。tab_id 或 port，from_row 从 0 开始，可带 view_id"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "log.tabs.list",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "log.tabs.list",
+      "description": "枚举日志标签。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "parse.file",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "examples": [
+                "log.txt"
+              ]
+            },
+            "limit": {
+              "type": "integer",
+              "examples": [
+                500
+              ]
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "parse.file",
+      "description": "按页解析文本文件。path、offset、limit，选择已授权文件"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "parse.line",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string",
+              "examples": [
+                "..."
+              ]
+            }
+          },
+          "required": [
+            "text"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "parse.line",
+      "description": "解析一行 Qi 文本。text 为物理行"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "parse.metrics",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string",
+              "examples": [
+                "AA55:...:EDED"
+              ]
+            }
+          },
+          "required": [
+            "text"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "parse.metrics",
+      "description": "解析一行指标数据。text 为指标帧"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "protocol.decode",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "deadline_ms": {
+              "type": "integer"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "channels": {},
+            "threshold_v": {
+              "type": "number"
+            },
+            "baud": {
+              "type": "number"
+            },
+            "scp_ui_us": {
+              "type": "number"
+            },
+            "window": {
+              "type": "object"
+            },
+            "quality": {
+              "type": "object"
+            },
+            "byte_budget": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "command_id",
+            "path",
+            "sha256",
+            "kind"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "protocol.decode",
+      "description": "提交离线协议解码。command_id、path、sha256、kind、channels、quality，按协议给阈值与预算"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "report.inspect",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "report.inspect",
+      "description": "枚举当前工程报告。offset、limit 1–20"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "report.read",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "report_id": {
+              "type": "string"
+            },
+            "cursor": {
+              "type": "string"
+            },
+            "start_line": {
+              "type": "integer"
+            },
+            "start_byte": {
+              "type": "integer"
+            },
+            "scan": {
+              "type": "object"
+            },
+            "attachment": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "report.read",
+      "description": "分页读取报告。按 report_id 读取，续页使用宿主返回的游标"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "report.search",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "contains": {
+              "type": "string"
+            },
+            "report_ids": {
+              "type": "array"
+            },
+            "cursor": {
+              "type": "string"
+            },
+            "limit": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "report.search",
+      "description": "检索报告证据。contains、report_ids，续页单独传 cursor"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "scope.list",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "scope.list",
+      "description": "枚举示波器资源。无参数，会探测设备"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "scope.shot",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "index": {
+              "examples": [
+                0
+              ]
+            },
+            "out": {
+              "examples": [
+                "shot.png"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "scope.shot",
+      "description": "按旧索引获取截图。index 与 out，优先使用 instrument.capture"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "scope.wave",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "examples": [
+                "CH1"
+              ]
+            },
+            "index": {
+              "examples": [
+                0
+              ]
+            },
+            "points": {
+              "examples": [
+                10000
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "scope.wave",
+      "description": "按旧索引读取波形。index、channel 和 points，优先使用 instrument.waveform"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.inspect",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.inspect",
+      "description": "检查串口分析来源。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.jump",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "view_id": {
+              "type": "integer"
+            },
+            "line": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "view_id",
+            "line"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "serial.jump",
+      "description": "跳至原始行。view_id 加从 1 开始的绝对 line"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.monitor.start",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "port": {
+              "type": "string",
+              "examples": [
+                "COM3"
+              ]
+            },
+            "baud": {
+              "type": "integer",
+              "examples": [
+                2000000
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.monitor.start",
+      "description": "开始主口接收。port 与 baud 使用已核对的端口和波特率"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.monitor.status",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.monitor.status",
+      "description": "查询接收状态。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.monitor.stop",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "port": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.monitor.stop",
+      "description": "停止串口接收。核对目标后调用，可按端口选择"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.plot",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "view_id": {
+              "type": "integer"
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "all",
+                "range",
+                "search",
+                "selection"
+              ]
+            },
+            "first_line": {
+              "type": "integer"
+            },
+            "last_line": {
+              "type": "integer"
+            },
+            "fields": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "rule": {
+                    "type": "string"
+                  },
+                  "unit": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "rule"
+                ]
+              }
+            }
+          },
+          "required": [
+            "view_id",
+            "scope"
+          ],
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "range"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "first_line",
+              "last_line"
+            ]
+          }
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "serial.plot",
+      "description": "将日志范围绘为曲线。view_id、scope，可选 fields。range 需 first_line 与 last_line；search 先等搜索完成"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.plot.status",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "view_id": {
+              "type": "integer"
+            },
+            "plot_id": {
+              "type": "string"
+            },
+            "channel": {
+              "type": "integer"
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "view_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "serial.plot.status",
+      "description": "读取曲线进度与样本。同一视图的 view_id、plot_id，channel 从 0 开始"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.ports",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.ports",
+      "description": "枚举串口。无参数，可能触发设备枚举"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.read",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "max_logs": {
+              "type": "integer",
+              "examples": [
+                100
+              ]
+            },
+            "duration": {
+              "examples": [
+                2
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.read",
+      "description": "读取最近的实时行。max_logs 控制上限，要求正在接收，duration 不提供延时采集"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.search",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "view_id": {
+              "type": "integer"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "view_id",
+            "query"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "serial.search",
+      "description": "在当前视图中查找。view_id 加 query"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.select",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "port": {
+              "type": "string",
+              "examples": [
+                "COM4"
+              ]
+            },
+            "baud": {
+              "type": "integer",
+              "examples": [
+                200000
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.select",
+      "description": "选择串口及速率。port 或 baud 至少一个，先停止监控"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.send",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "hex": {
+              "type": "string",
+              "examples": [
+                "AA55"
+              ]
+            }
+          },
+          "required": [
+            "hex"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "serial.send",
+      "description": "向当前串口发送字节。hex 为十六进制字节串，先核对端口"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.status",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.status",
+      "description": "查询串口状态。serial.monitor.status 的别名"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "serial.view",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "serial.view",
+      "description": "取得当前日志视图。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "session.list",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "type": "integer",
+              "examples": [
+                20
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "session.list",
+      "description": "列出历史会话。limit 控制数量，旧库打开可能初始化数据库"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "session.show",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "session.show",
+      "description": "查看历史会话。id 来自 session.list"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "stream.validate",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "deadline_ms": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "command_id",
+            "path",
+            "sha256"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "stream.validate",
+      "description": "校验离线事件流。command_id、path 和 sha256"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "system.ui.state",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "system.ui.state",
+      "description": "获取当前工作台。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "system.version",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "system.version",
+      "description": "确认桌面版本。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "test.abort",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string",
+              "examples": [
+                "user"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "test.abort",
+      "description": "中止当前闭环测试。reason 记录原因"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "test.pack",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "test.pack",
+      "description": "汇总闭环测试证据。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "test.start",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plan": {
+              "type": "object",
+              "examples": [
+                {
+                  "id": "qi_pt_smoke",
+                  "steps": [
+                    {
+                      "wait": {
+                        "phase": "pt",
+                        "timeout_s": 8
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "port": {
+              "type": "string"
+            },
+            "baud": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "plan"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "test.start",
+      "description": "启动闭环测试。plan 为测试计划对象，先核对端口与硬件条件"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "test.status",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "test.status",
+      "description": "查看闭环测试进度。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "testing.cases",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "testing.cases",
+      "description": "查看实际用例。offset、limit 1–20"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "testing.status",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "testing.status",
+      "description": "检查集成测试状态。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "time.mapping.convert",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "mapping": {
+              "type": "object"
+            },
+            "tick": {
+              "type": "string"
+            },
+            "boot_id": {
+              "type": "string"
+            },
+            "capture_session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "mapping",
+            "tick",
+            "boot_id",
+            "capture_session_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "time.mapping.convert",
+      "description": "换算设备时间戳。mapping、tick 字符串、boot_id、capture_session_id"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "time.mapping.fit",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "clock_id": {
+              "type": "string"
+            },
+            "reference_clock_id": {
+              "type": "string"
+            },
+            "boot_id": {
+              "type": "string"
+            },
+            "capture_session_id": {
+              "type": "string"
+            },
+            "tick_hz": {
+              "type": "integer"
+            },
+            "sync_method": {
+              "type": "string"
+            },
+            "pairs": {
+              "type": "array"
+            },
+            "sync_uncertainty_s": {
+              "type": "number"
+            },
+            "max_residual_s": {
+              "type": "number"
+            },
+            "quality": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "clock_id",
+            "reference_clock_id",
+            "boot_id",
+            "capture_session_id",
+            "tick_hz",
+            "sync_method",
+            "pairs",
+            "sync_uncertainty_s",
+            "max_residual_s",
+            "quality"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "time.mapping.fit",
+      "description": "拟合设备时钟。提供时钟标识、同步点 pairs、tick_hz、同步方式、不确定度和质量"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "uart.capture",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            },
+            "lease_token": {
+              "type": "string"
+            },
+            "session_epoch": {
+              "type": "string"
+            },
+            "run_dir": {
+              "type": "string"
+            },
+            "duration_ms": {
+              "type": "integer"
+            },
+            "baud": {
+              "type": "integer"
+            },
+            "deadline_ms": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "command_id",
+            "resource",
+            "lease_token",
+            "session_epoch",
+            "run_dir",
+            "duration_ms"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "uart.capture",
+      "description": "启动实验性串口采集。command_id、resource、lease_token、session_epoch、run_dir、duration_ms，可指定 baud"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.calc.get",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.calc.get",
+      "description": "获取计算器面板。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.calc.set",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "card": {
+              "examples": [
+                "lc"
+              ]
+            },
+            "fields": {
+              "examples": [
+                {
+                  "capacitance": "100",
+                  "inductance": "10"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.calc.set",
+      "description": "更新计算器表单。card 与 fields 对象"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.instrument.select",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "device_id": {
+              "examples": [
+                1
+              ]
+            },
+            "overview": {
+              "examples": [
+                true
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.instrument.select",
+      "description": "选择仪表详情或总览。device_id 或 overview=true"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.panels",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "calculator": {
+              "examples": [
+                true
+              ]
+            },
+            "instruments": {
+              "examples": [
+                true
+              ]
+            },
+            "serial": {
+              "examples": [
+                true
+              ]
+            },
+            "waveform": {
+              "examples": [
+                true
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.panels",
+      "description": "调整面板开关。serial、calculator、instruments、waveform 按需传布尔值"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.prefs",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "debug": {
+              "examples": [
+                false
+              ]
+            },
+            "language": {
+              "examples": [
+                "zh"
+              ]
+            },
+            "theme": {
+              "examples": [
+                "dark"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.prefs",
+      "description": "更改界面偏好。language、theme、debug 按需提供"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.project.add_test",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "examples": [
+                "example-smoke"
+              ]
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.project.add_test",
+      "description": "把测试加入工程。id 为已安装插件标识"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.project.create",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "examples": [
+                "lot-1"
+              ]
+            },
+            "name": {
+              "type": "string",
+              "examples": [
+                "Lot 1"
+              ]
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.project.create",
+      "description": "新建工程。id 和 name，不复用已有标识"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.project.list",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.project.list",
+      "description": "刷新工程清单。可能持久化当前工程选择，属于操作"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.project.remove_test",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "examples": [
+                "example-smoke"
+              ]
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.project.remove_test",
+      "description": "将测试移出工程。id 为已加入的插件标识，先确认目标"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.project.select",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "examples": [
+                "default"
+              ]
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.project.select",
+      "description": "切换活动工程。id 来自工程列表"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.report.browser",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.report.browser",
+      "description": "旧版报告目录入口。已停用，改用 ui.project.select 和 ui.report.open"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.report.open",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "examples": [
+                "D:/data/projects/default/tests/example-smoke/runs/x/artifacts/logs/hub.log"
+              ]
+            },
+            "view": {
+              "type": "string"
+            },
+            "overlay": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.report.open",
+      "description": "在报告页定位文件。path 必须在当前工程下，view 可省略，可选 overlay"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.serial.browser",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "dir": {
+              "type": "string",
+              "examples": [
+                "D:/logs"
+              ]
+            }
+          },
+          "required": [
+            "dir"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.serial.browser",
+      "description": "设置日志浏览目录。dir 为本地目录"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.serial.clear",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.serial.clear",
+      "description": "清空串口显示。先保留需要的行并确认当前标签"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.serial.close",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "tab_id": {
+              "examples": [
+                1
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.serial.close",
+      "description": "关闭日志标签。tab_id 来自 log.tabs.list"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.serial.filter",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "examples": [
+                "ASK"
+              ]
+            },
+            "tab_id": {
+              "type": "integer",
+              "examples": [
+                0
+              ]
+            }
+          },
+          "required": [
+            "query"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.serial.filter",
+      "description": "更改日志筛选。query、tab_id"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.serial.name",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "examples": [
+                "Live Packet Log"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.serial.name",
+      "description": "更改日志名称。name 为显示名"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.serial.open",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "examples": [
+                "log.txt"
+              ]
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.serial.open",
+      "description": "打开离线串口日志。path 为已批准的本地文件"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.serial.tab",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "tab_id": {
+              "type": "integer",
+              "examples": [
+                0
+              ]
+            }
+          },
+          "required": [
+            "tab_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.serial.tab",
+      "description": "切换日志标签。tab_id 来自当前列表"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.show",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "tab": {
+              "type": "string",
+              "examples": [
+                "serial"
+              ]
+            }
+          },
+          "required": [
+            "tab"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.show",
+      "description": "切换主页面。tab 采用 serial、data_analysis、instruments、waveform、test_tool、test_report 或 calculator"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.state",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.state",
+      "description": "查看工作台快照。system.ui.state 的别名"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.browser",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "dir": {
+              "type": "string",
+              "examples": [
+                "plugins"
+              ]
+            }
+          },
+          "required": [
+            "dir"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.browser",
+      "description": "选择插件目录。dir 只指向可信插件集"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.archive",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "config_id": {
+              "type": "string"
+            },
+            "expected_revision": {
+              "type": "integer"
+            },
+            "expected_sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "config_id",
+            "expected_revision",
+            "expected_sha256"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.archive",
+      "description": "归档测试配置。plugin、config_id 和预期版本、哈希"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.archives",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.test_tool.config.archives",
+      "description": "列出归档。plugin"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.batch",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "ids": {
+              "type": "array"
+            },
+            "expected": {
+              "type": "object"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "tags": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "ids",
+            "expected"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.batch",
+      "description": "批量改配置属性。plugin、ids、expected，按需给 enabled 或 tags"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.create",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "config_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "config_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.create",
+      "description": "新建配置草稿。plugin、config_id"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.duplicate",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "config_id": {
+              "type": "string"
+            },
+            "new_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "config_id",
+            "new_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.duplicate",
+      "description": "复制为新草稿。plugin、config_id、new_id"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.export",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "file": {
+              "type": "string"
+            },
+            "ids": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "file"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.export",
+      "description": "导出配置包。plugin、file，可用 ids 选择范围"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.get",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "config_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "config_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.get",
+      "description": "读取单项配置。plugin、config_id"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.import",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "file": {
+              "type": "string"
+            },
+            "strategy": {
+              "type": "string"
+            },
+            "validate_only": {
+              "type": "boolean"
+            },
+            "expected": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "file"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.import",
+      "description": "导入配置包。plugin、file、strategy，可先 validate_only；替换需原版本"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.list",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "limit": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.test_tool.config.list",
+      "description": "列出插件测试配置。plugin，可按 limit 限量"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.restore",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "archive_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "archive_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.restore",
+      "description": "从归档恢复。plugin、archive_id，先检查标识冲突"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.save",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "config_id": {
+              "type": "string"
+            },
+            "value": {
+              "type": "object"
+            },
+            "expected_revision": {
+              "type": "integer"
+            },
+            "expected_sha256": {
+              "type": "string"
+            },
+            "operation": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "config_id",
+            "value",
+            "expected_revision",
+            "expected_sha256"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.save",
+      "description": "保存测试配置。plugin、config_id、value、expected_revision、expected_sha256，新建时版本为 0 且哈希为空串"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.config.validate",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "value": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "value"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.config.validate",
+      "description": "校验配置内容。plugin、value 为候选配置"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.matrix.get",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "refresh": {
+              "type": "boolean"
+            },
+            "limit": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.test_tool.matrix.get",
+      "description": "查看测试矩阵。plugin，按需使用 refresh 与 limit"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.preflight.state",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.test_tool.preflight.state",
+      "description": "检查预检状态。plugin"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.project.get",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.test_tool.project.get",
+      "description": "查看插件共享参数。plugin"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.project.migration.commit",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "plan_sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "plan_sha256"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.project.migration.commit",
+      "description": "应用已审阅迁移。plugin、plan_sha256，冲突后重新预览"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.project.migration.preview",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.test_tool.project.migration.preview",
+      "description": "预览旧配置迁移。plugin"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.project.save",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "value": {
+              "type": "object"
+            },
+            "expected_revision": {
+              "type": "integer"
+            },
+            "expected_sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "value",
+            "expected_revision",
+            "expected_sha256"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.project.save",
+      "description": "保存共享参数。plugin、value 和预期版本、哈希"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.project.validate",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "value": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "value"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.project.validate",
+      "description": "校验共享参数。plugin 和候选 value"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.result.get",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "config_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "attempt": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "config_id",
+            "run_id",
+            "attempt"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.result.get",
+      "description": "读取指定尝试的结果。plugin、config_id、run_id、attempt 必须来自同一行"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.run",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "examples": [
+                "plugin-id"
+              ]
+            },
+            "preflight": {
+              "type": "boolean",
+              "examples": [
+                true
+              ]
+            },
+            "params": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.run",
+      "description": "预检或启动插件。id、preflight、params，启动前确认实际执行模式"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.run.control",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "string",
+              "examples": [
+                "hub-workspace-demo"
+              ]
+            },
+            "action": {
+              "type": "string",
+              "examples": [
+                "pause"
+              ]
+            },
+            "run_id": {
+              "type": "string",
+              "examples": [
+                "current-run-id"
+              ]
+            }
+          },
+          "required": [
+            "action",
+            "run_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.test_tool.run.control",
+      "description": "控制已启动的测试。plugin、run_id、action，核对运行标识"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.test_tool.stop",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.test_tool.stop",
+      "description": "请求停止插件。确认当前运行归属"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.wave.browser",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "dir": {
+              "type": "string",
+              "examples": [
+                "D:/waves"
+              ]
+            }
+          },
+          "required": [
+            "dir"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.wave.browser",
+      "description": "设置波形浏览目录。dir 为本地目录"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.wave.bus",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "examples": [
+                "ddsss"
+              ]
+            },
+            "sequence": {
+              "examples": [
+                "seqa"
+              ]
+            },
+            "signal": {
+              "examples": [
+                0
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.wave.bus",
+      "description": "设置总线参数。kind、signal 和具体总线设置"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.wave.close",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.wave.close",
+      "description": "关闭波形。确认当前文档"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.wave.cursor",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "x1": {
+              "examples": [
+                0
+              ]
+            },
+            "x2": {
+              "examples": [
+                0.001
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.wave.cursor",
+      "description": "移动时间光标。x1、x2 单位为秒"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.wave.fit",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "ui.wave.fit",
+      "description": "恢复波形自适应。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.wave.open",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "examples": [
+                "wave.csv"
+              ]
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.wave.open",
+      "description": "加载波形文件。path 为波形文件路径"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "ui.wave.select",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "index": {
+              "type": "integer",
+              "examples": [
+                0
+              ]
+            }
+          },
+          "required": [
+            "index"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "ui.wave.select",
+      "description": "切换波形。index 为文档索引"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.analyze",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "command_id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "deadline_ms": {
+              "type": "integer"
+            },
+            "channel": {
+              "type": "integer"
+            },
+            "analysis": {
+              "type": "string"
+            },
+            "low_channel": {
+              "type": "integer"
+            },
+            "options": {
+              "type": "object"
+            },
+            "quality": {
+              "type": "object"
+            },
+            "provenance": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "command_id",
+            "path",
+            "sha256"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "wave.analyze",
+      "description": "提交离线波形分析。command_id、path、sha256、channel、analysis、quality，按分析类型提供 options、provenance 或 low_channel"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.channels",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "wave.channels",
+      "description": "查看波形通道。无参数"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.decode",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "signal": {
+              "type": "integer"
+            },
+            "threshold": {
+              "type": "number"
+            },
+            "baud": {
+              "type": "number"
+            },
+            "ui_us": {
+              "type": "number"
+            },
+            "scl": {
+              "type": "integer"
+            },
+            "sda": {
+              "type": "integer"
+            },
+            "clk": {
+              "type": "integer"
+            },
+            "mosi": {
+              "type": "integer"
+            },
+            "miso": {
+              "type": "integer"
+            },
+            "cs": {
+              "type": "integer"
+            },
+            "ws": {
+              "type": "integer"
+            },
+            "sd": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "wave.decode",
+      "description": "启动波形协议解析。kind、signal 及协议要求的通道或门限"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.decode.status",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "generation": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "generation"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "wave.decode.status",
+      "description": "查询解码进度。只传上次回执的 generation"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.export",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            },
+            "out": {
+              "type": "string",
+              "examples": [
+                "wave.csv"
+              ]
+            },
+            "format": {
+              "type": "string",
+              "examples": [
+                "csv"
+              ]
+            },
+            "channels": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "session_id",
+            "out"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "wave.export",
+      "description": "导出历史曲线。session_id、out、format；建议本机 CLI，禁止覆盖已有数据"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.frames",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "contains": {
+              "type": "string"
+            },
+            "errors_only": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "wave.frames",
+      "description": "筛选解码报文。offset、limit 1–20，可按 contains、errors_only 筛选"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.measure",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "integer"
+            },
+            "start_s": {
+              "type": "number"
+            },
+            "end_s": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "channel"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "wave.measure",
+      "description": "测量波形区间。channel 为通道索引，start_s 和 end_s 为秒"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.session",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "integer",
+              "examples": [
+                1
+              ]
+            },
+            "channels": {
+              "type": "string",
+              "examples": [
+                "v_in,i_in"
+              ]
+            },
+            "from": {
+              "type": "number"
+            },
+            "to": {
+              "type": "number"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "examples": [
+                500
+              ]
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "examples": [
+                0
+              ]
+            },
+            "format": {
+              "examples": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "session_id"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "wave.session",
+      "description": "读取历史指标曲线。session_id、channels，建议始终传正数 limit 和 offset"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "wave.timing",
+          "type": "string"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "integer"
+            },
+            "threshold": {
+              "type": "number"
+            },
+            "start_s": {
+              "type": "number"
+            },
+            "end_s": {
+              "type": "number"
+            },
+            "other_channel": {
+              "type": "integer"
+            },
+            "other_threshold": {
+              "type": "number"
+            },
+            "stage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel",
+            "threshold"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "wave.timing",
+      "description": "计算时序或双通道死区。channel、threshold，可给第二通道及独立门限"
+    }
+  ]
+}

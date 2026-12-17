@@ -1,0 +1,891 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "WiParse Automation Service",
+    "version": "1.2.8",
+    "description": "请求定义列出已确认字段及常用约束。example 仅用于说明。动态字段、设备条件及权限判定以宿主为准。"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:7879"
+    }
+  ],
+  "paths": {
+    "/v1/invoke": {
+      "post": {
+        "operationId": "invoke",
+        "summary": "按 method 分派。先核对目标和权限，动作超时后禁止自动重放",
+        "responses": {
+          "200": {
+            "description": "检查 ok 及业务状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "const": true
+                        },
+                        "data": {}
+                      },
+                      "required": [
+                        "ok",
+                        "data"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "ok",
+                        "error"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效 Bearer 凭据",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "capture.correlate_window",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "reference_clock_id": {
+                            "type": "string"
+                          },
+                          "start_reference_s": {
+                            "type": "number"
+                          },
+                          "end_reference_s": {
+                            "type": "number"
+                          },
+                          "streams": {
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "reference_clock_id",
+                          "start_reference_s",
+                          "end_reference_s",
+                          "streams"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "capture.correlate_window",
+                    "description": "对齐多源捕获窗口。reference_clock_id、start_reference_s、end_reference_s、streams"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "check.evaluate",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "measurement": {
+                            "type": "object"
+                          },
+                          "limits": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "measurement",
+                          "limits"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "check.evaluate",
+                    "description": "依据限值评估测量值。measurement 和 limits，明确单位及证据质量"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "device.capabilities",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {}
+                      }
+                    },
+                    "required": [
+                      "method"
+                    ],
+                    "title": "device.capabilities",
+                    "description": "查询服务可用设备。无参数，会枚举端口"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "device.lease.acquire",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "resource": {
+                            "type": "string",
+                            "examples": [
+                              "COM3"
+                            ]
+                          },
+                          "ttl_s": {
+                            "type": "integer",
+                            "examples": [
+                              60
+                            ],
+                            "minimum": 1,
+                            "maximum": 3600
+                          }
+                        },
+                        "required": [
+                          "resource"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "device.lease.acquire",
+                    "description": "申请资源租约。resource、ttl_s 1–3600"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "device.lease.release",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "resource": {
+                            "type": "string"
+                          },
+                          "lease_token": {
+                            "type": "string"
+                          },
+                          "session_epoch": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "resource",
+                          "lease_token",
+                          "session_epoch"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "device.lease.release",
+                    "description": "释放当前租约。resource、lease_token、session_epoch，需先停止采集"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "job.cancel",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "job_id": {
+                            "type": "string",
+                            "examples": [
+                              "uuid"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "job_id"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "job.cancel",
+                    "description": "取消服务作业。job_id，先确认归属"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "job.get",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "job_id": {
+                            "type": "string",
+                            "examples": [
+                              "uuid"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "job_id"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "job.get",
+                    "description": "追踪服务作业。job_id 为服务返回的字符串"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "job.list",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "after": {
+                            "type": "string"
+                          },
+                          "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200
+                          }
+                        }
+                      }
+                    },
+                    "required": [
+                      "method"
+                    ],
+                    "title": "job.list",
+                    "description": "分页列举独立服务作业。after 为上次的 next，limit 1–200，默认 50"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "protocol.decode",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "command_id": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "sha256": {
+                            "type": "string"
+                          },
+                          "deadline_ms": {
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "type": "string"
+                          },
+                          "channels": {},
+                          "threshold_v": {
+                            "type": "number"
+                          },
+                          "baud": {
+                            "type": "number"
+                          },
+                          "scp_ui_us": {
+                            "type": "number"
+                          },
+                          "window": {
+                            "type": "object"
+                          },
+                          "quality": {
+                            "type": "object"
+                          },
+                          "byte_budget": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "command_id",
+                          "path",
+                          "sha256",
+                          "kind"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "protocol.decode",
+                    "description": "提交离线协议解码。command_id、path、sha256、kind、channels、quality，按协议给阈值与预算"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "stream.validate",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "command_id": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "sha256": {
+                            "type": "string"
+                          },
+                          "deadline_ms": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "command_id",
+                          "path",
+                          "sha256"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "stream.validate",
+                    "description": "校验离线事件流。command_id、path 和 sha256"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "system.capabilities",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {}
+                      }
+                    },
+                    "required": [
+                      "method"
+                    ],
+                    "title": "system.capabilities",
+                    "description": "读取独立服务能力。服务直连，无参数"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "time.mapping.convert",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "mapping": {
+                            "type": "object"
+                          },
+                          "tick": {
+                            "type": "string"
+                          },
+                          "boot_id": {
+                            "type": "string"
+                          },
+                          "capture_session_id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "mapping",
+                          "tick",
+                          "boot_id",
+                          "capture_session_id"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "time.mapping.convert",
+                    "description": "换算设备时间戳。mapping、tick 字符串、boot_id、capture_session_id"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "time.mapping.fit",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "clock_id": {
+                            "type": "string"
+                          },
+                          "reference_clock_id": {
+                            "type": "string"
+                          },
+                          "boot_id": {
+                            "type": "string"
+                          },
+                          "capture_session_id": {
+                            "type": "string"
+                          },
+                          "tick_hz": {
+                            "type": "integer"
+                          },
+                          "sync_method": {
+                            "type": "string"
+                          },
+                          "pairs": {
+                            "type": "array"
+                          },
+                          "sync_uncertainty_s": {
+                            "type": "number"
+                          },
+                          "max_residual_s": {
+                            "type": "number"
+                          },
+                          "quality": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "clock_id",
+                          "reference_clock_id",
+                          "boot_id",
+                          "capture_session_id",
+                          "tick_hz",
+                          "sync_method",
+                          "pairs",
+                          "sync_uncertainty_s",
+                          "max_residual_s",
+                          "quality"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "time.mapping.fit",
+                    "description": "拟合设备时钟。提供时钟标识、同步点 pairs、tick_hz、同步方式、不确定度和质量"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "uart.capture",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "command_id": {
+                            "type": "string"
+                          },
+                          "resource": {
+                            "type": "string"
+                          },
+                          "lease_token": {
+                            "type": "string"
+                          },
+                          "session_epoch": {
+                            "type": "string"
+                          },
+                          "run_dir": {
+                            "type": "string"
+                          },
+                          "duration_ms": {
+                            "type": "integer"
+                          },
+                          "baud": {
+                            "type": "integer"
+                          },
+                          "deadline_ms": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "command_id",
+                          "resource",
+                          "lease_token",
+                          "session_epoch",
+                          "run_dir",
+                          "duration_ms"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "uart.capture",
+                    "description": "启动实验性串口采集。command_id、resource、lease_token、session_epoch、run_dir、duration_ms，可指定 baud"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "const": "wave.analyze",
+                        "type": "string"
+                      },
+                      "params": {
+                        "type": "object",
+                        "properties": {
+                          "command_id": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "sha256": {
+                            "type": "string"
+                          },
+                          "deadline_ms": {
+                            "type": "integer"
+                          },
+                          "channel": {
+                            "type": "integer"
+                          },
+                          "analysis": {
+                            "type": "string"
+                          },
+                          "low_channel": {
+                            "type": "integer"
+                          },
+                          "options": {
+                            "type": "object"
+                          },
+                          "quality": {
+                            "type": "object"
+                          },
+                          "provenance": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "command_id",
+                          "path",
+                          "sha256"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "params"
+                    ],
+                    "title": "wave.analyze",
+                    "description": "提交离线波形分析。command_id、path、sha256、channel、analysis、quality，按分析类型提供 options、provenance 或 low_channel"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "x-wiparse-results": {
+          "capture.correlate_window": {
+            "description": "各流对齐结果及完整性，最多 32 流、65536 条记录"
+          },
+          "check.evaluate": {
+            "description": "判定和原因，不自行推定产品限值"
+          },
+          "device.capabilities": {
+            "description": "devices 与 verified 状态，枚举不等于验证通过"
+          },
+          "device.lease.acquire": {
+            "description": "保存 lease_token、session_epoch 和有效期，禁止外发令牌",
+            "type": "object",
+            "properties": {
+              "resource": {
+                "type": "string"
+              },
+              "ttl_s": {
+                "type": "integer"
+              },
+              "lease_token": {
+                "type": "string"
+              }
+            }
+          },
+          "device.lease.release": {
+            "description": "released，活跃资源不能提前释放",
+            "type": "object",
+            "properties": {
+              "released": {
+                "type": "boolean"
+              }
+            }
+          },
+          "job.cancel": {
+            "description": "cancel_requested 和状态，请继续查询"
+          },
+          "job.get": {
+            "description": "作业状态、结果或错误，核对终态"
+          },
+          "job.list": {
+            "description": "按作业标识排序的 jobs 和 next",
+            "type": "object",
+            "properties": {
+              "jobs": {
+                "type": "array"
+              },
+              "next": {}
+            }
+          },
+          "protocol.decode": {
+            "description": "解码作业回执，检查窗口、截断和数据质量",
+            "type": "object",
+            "properties": {
+              "job_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          },
+          "stream.validate": {
+            "description": "作业标识，查询流完整性结果",
+            "type": "object",
+            "properties": {
+              "job_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          },
+          "system.capabilities": {
+            "description": "能力及支持状态"
+          },
+          "time.mapping.convert": {
+            "description": "reference_s、uncertainty_s 和 quality",
+            "type": "object",
+            "properties": {
+              "reference_s": {
+                "type": "number"
+              },
+              "uncertainty_s": {
+                "type": "number"
+              }
+            }
+          },
+          "time.mapping.fit": {
+            "description": "映射、残差、质量及不确定度"
+          },
+          "uart.capture": {
+            "description": "job_id，采集终止后核对文件与质量",
+            "type": "object",
+            "properties": {
+              "job_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          },
+          "wave.analyze": {
+            "description": "job_id 和 state，按 job.get 追踪",
+            "type": "object",
+            "properties": {
+              "job_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "查询服务状态",
+        "responses": {
+          "200": {
+            "description": "检查 ok 及业务状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "const": true
+                        },
+                        "data": {}
+                      },
+                      "required": [
+                        "ok",
+                        "data"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "ok",
+                        "error"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效 Bearer 凭据",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/stop": {
+      "post": {
+        "operationId": "stop",
+        "summary": "仅在确认空闲后关闭服务",
+        "responses": {
+          "200": {
+            "description": "检查 ok 及业务状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "const": true
+                        },
+                        "data": {}
+                      },
+                      "required": [
+                        "ok",
+                        "data"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "ok",
+                        "error"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效 Bearer 凭据",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "localBearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "security": [
+    {
+      "localBearer": []
+    }
+  ]
+}

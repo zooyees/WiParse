@@ -1,11 +1,13 @@
-# WiParse 1.2.7 本机 API 部署
+# WiParse 1.2.8 本机 API 部署
+
+1.2.8 · [方法与返回值](developer/api.md) · [桌面 OpenAPI](developer/openapi.json) · [错误恢复](developer/errors.md)
 
 - **长驻进程**：`WiParse.exe` 独占串口 / 仪器，画面走进程内通道（不经网络）。
 - **嵌入式 API**：默认 `http://127.0.0.1:7878`
 - **CLI**：默认 attach `WIPARSE_URL` / `--url` / `http://127.0.0.1:7878`；GUI 未运行则报连接错误，不会悄悄打开本机串口。`--local` 才在本进程独占设备。
 - **MCP**：`WIPARSE_URL` + `wiparse_catalog` / `wiparse_query` / `wiparse_action` / `wiparse_batch` / `wiparse_brief` / `wiparse_select` / `wiparse_test` / `wiparse_send` / `wiparse_report_pack` / `wiparse_ui`（客户端通过 stdio 启动 Node，Node 通过本机 HTTP 访问 GUI）。
 
-不单独部署 daemon。
+桌面 API 内嵌于 GUI。独立自动化服务另见 [Service](AUTOMATION-SERVICE.md)。
 
 ---
 

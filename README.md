@@ -2,11 +2,11 @@
 
 **[中文](#中文)** · **[English](#english)**
 
-无线充电（Qi）测试与工位工具。当前版本 **1.2.7**（以工作区 `Cargo.toml` 的 `workspace.package.version` 为准）。
+无线充电（Qi）测试与工位工具。当前版本 **1.2.8**（以工作区 `Cargo.toml` 的 `workspace.package.version` 为准）。
 
-Wireless charging (Qi) lab and station utility. Current version **1.2.7**.
+Wireless charging (Qi) lab and station utility. Current version **1.2.8**.
 
-[1.2.7 安装版 R4 更新记录](docs/releases/1.2.7-r4.md) · [1.2.7 初版](docs/releases/1.2.7.md) · [CLI 与 MCP 部署](docs/DEPLOY_MCP.md)。Windows 安装版请从快捷方式或安装根目录 `WiParse.exe` 启动。便携版从 `bin/WiParse.exe` 启动，配套 Node 和 MCP 依赖已随包提供。
+[1.2.8 发布说明](docs/releases/1.2.8.md) · [开发者中心](docs/developer/README.md) · [API](docs/developer/api.md) · [插件 SDK](docs/developer/sdk.md) · [1.2.7 安装版 R4 更新记录](docs/releases/1.2.7-r4.md) · [1.2.7 初版](docs/releases/1.2.7.md) · [CLI 与 MCP 部署](docs/DEPLOY_MCP.md)。Windows 安装版请从快捷方式或安装根目录 `WiParse.exe` 启动。便携版从 `bin/WiParse.exe` 启动，配套 Node 和 MCP 依赖已随包提供。
 
 全局 AI 接口支持 DeepSeek、千问及自定义兼容服务，设置与内部调用见 [AI 接口说明](docs/AI_INTERFACE.md)。
 

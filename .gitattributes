@@ -23,3 +23,6 @@ scripts/*-portable-release.py text eol=crlf
 third_party/winit/** -text
 third_party/winit/src/platform_impl/windows/event_loop.rs text eol=crlf
 third_party/winit/src/platform_impl/windows/window.rs text eol=crlf
+
+docs/developer/** -text whitespace=cr-at-eol
+scripts/reference/** -text whitespace=cr-at-eol

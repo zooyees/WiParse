@@ -104,6 +104,18 @@ fn build_summary() -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    // Release tooling uses redirected stdout. Do not initialise user state, devices or HTTP.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--print-api-contract")) {
+        let output = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "build_id": env!("WIPARSE_BUILD_ID"),
+            "capabilities": backend::capabilities_json(),
+        });
+        if serde_json::to_writer(std::io::stdout().lock(), &output).is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     instrument_control::wave_dialog::handle_helper_invocation();
     error_log::init();

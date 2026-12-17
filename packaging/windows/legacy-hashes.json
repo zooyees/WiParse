@@ -4,15 +4,58 @@
     "17cb976814d9887acb1b5904d8aed3fb5b28ead68f1ef540c648d588fccd46cb"
   ],
   "WiParse.exe": [
-    "6da5dc7761673b798a9f44a9715e5656b122850bc1d26b7ee722264f813a786a"
+    "6da5dc7761673b798a9f44a9715e5656b122850bc1d26b7ee722264f813a786a",
+    "ca52795f5cf4ac58969ccc9b51dd43e17d291ae2c3dd55568bf2f76363f3b84f"
+  ],
+  "bin/WiParse-CLI.exe": [
+    "9db1ab44113c224b1f01369741d634dfe5e7c77f7cf6a3963ad2db6725ff87ac"
+  ],
+  "bin/WiParse-Service.exe": [
+    "c390806788323fb7507caf543400e6a1865eabb961b75f88ca5c461b31806553"
   ],
   "bin/WiParse.exe": [
     "693921d9757fade0b599ff8562959ff37ec84cba338503ddc18333dd11f26bd0",
     "f78530daffc20ca0221969fcc75be0b1b1e21b76c6c18024142008b9d4f39ee3"
   ],
+  "docs/AI_INTERFACE.md": [
+    "7281bcb31675e5161ca286c77ab5ab9f24fbc54670916fa070d45b4c920b6599"
+  ],
+  "docs/AUTOMATION-SERVICE.md": [
+    "bded9323634fe05c30d5578b3b43c58065b387ca8a9beac14732d1f3a60d15a1"
+  ],
+  "docs/CHANGELOG.md": [
+    "927868b112c3fcf39e178f0e3b22611b4b079a128f8947bebbcba9120037baf6"
+  ],
+  "docs/CLI_REFERENCE.md": [
+    "f89c32c45dab8617cb276ea7bfa121962f29593f50f80e1123650bb7c028f333"
+  ],
+  "docs/DEPLOY_API.md": [
+    "7434c5b00efed1273d683404bc310727e6a61fab2e7d0ea41485c5c1516e1dcd"
+  ],
+  "docs/DEPLOY_MCP.md": [
+    "ba4e86bd1f504ecb7e5671324385ef31a45be7b6fed1d4d32fb9866305008cfe"
+  ],
+  "docs/HUB_PROJECT_CONFIG_CONTRACT.md": [
+    "ab67262fd442c86d6e3ebe72dff1bf77178390ddd00bb3c0b2c6a63e0d9433fb"
+  ],
+  "docs/HUB_UI_FIELDS_CONTRACT.md": [
+    "3f9f35e591ab08a1ca3bd87df3b87e1b194a531b6e78661d8dbc4fc859703fd4"
+  ],
+  "docs/ROUTER_SKILLS.md": [
+    "cc278bc6b0d0106a2580d873738ec50816bb06e2c1ecfc96aae16c01156b0469"
+  ],
+  "docs/TESTING_HUB_WORKSPACE.md": [
+    "e4c656b39e44fd6c0fc0f7f9ae103aca83669fa9c2d36bb7b412b45ed76c5dd2"
+  ],
+  "docs/WORKSTATION_CLOSED_LOOP.md": [
+    "4d2192dd771e7a287af22525e187db4f434d7f936d24defda61539ad5666198f"
+  ],
   "docs/release-notes.md": [
     "15d0e8d3258af84aa4b5ad965383315db8994a010a36a0461eff93d9ce0b8494",
     "7c7c8b1dfe0ed8ee63e6468373b199737a095eed5ea08b4ad7ee42920674e4bf"
+  ],
+  "mcp/wiparse/README.md": [
+    "aeda4b1db7ba4490d074451dcc063b366066b78a8dfb8637c643b7c273ef674e"
   ],
   "mcp/wiparse/dist/index.js": [
     "7ba40768b2175ad54bf3a4e02e8f018f9051f8540869e83d64e07eecf90af464",
@@ -24,6 +67,12 @@
   "mcp/wiparse/dist/server.js": [
     "9cf815fe760c0b0e6a53376dc8928f8873c2a3535ec329c82bf0a789fdfb8dac"
   ],
+  "mcp/wiparse/package-lock.json": [
+    "c63956800b4327b78c7a7af3e2b82e65cc9d567ff38360dcb8302f0b1f9ce323"
+  ],
+  "mcp/wiparse/package.json": [
+    "b169c42852b451525382375ae38fa436b9738ea752afc2ceeed190277bc590d2"
+  ],
   "mcp/wiparse/src/index.ts": [
     "4b643998f04017bf8299cb2021ba1ab01457faa9d58d7ced12ffe8c611ad9837"
   ],
@@ -32,7 +81,8 @@
   ],
   "release-manifest.json": [
     "22d38e91f6abff6b6581a5ce8e9421494f6e4987c6199cf064cafb9c2e4696f7",
-    "d683a35c18679d8218a899347c8fa50a9eeb4547f7db0120b52179f3bcc13999"
+    "d683a35c18679d8218a899347c8fa50a9eeb4547f7db0120b52179f3bcc13999",
+    "3bbdceb32c10da35a818c9b4f0774ee3a8a5d1ce8672ffcd019f65b954213aa1"
   ],
   "scripts/WiParse-Launch.ps1": [
     "f5da9cfc04daad9a5dc0c323a6991e470494d59bbc1e160e8dffa8fb04ac8b29",
@@ -46,10 +96,26 @@
   ],
   "scripts/安装与维护.txt": [
     "47e64ff7f56cf54270fb7dd8591ecfce239bcbeefa40e2d35ddd64ee6445475b",
-    "799cb1ff382716910fde456e7c80d1397329acdf4989d763ad37af39ae53c0f0"
+    "799cb1ff382716910fde456e7c80d1397329acdf4989d763ad37af39ae53c0f0",
+    "4b421c078522f9ef13fbaeded9ce2759faf21522586b5fc39e8d7cc7979d1831"
+  ],
+  "symbols/wiparse.pdb": [
+    "e60353e408b151984044bf28eaeb32039f1d38d26947658b6267fbf2b90da055"
   ],
   "symbols/wiparse_gui.pdb": [
     "b8ef43c67123058545047ae517f6988c4d0c5312a75886b71e4d51615b8cb36c",
     "1126d5aff07a113d4bcc56a4d30aaff802b16b68f064bb726a6f2a7f710a7e00"
+  ],
+  "symbols/wiparse_service.pdb": [
+    "5ef534aae5d3efefa87b84ceade3cc21a364e2a438e6d68f49adcaa456552666"
+  ],
+  "test-tools/PLUGIN_SPEC.md": [
+    "6840c781a86a23c0c837257806f9f1a54d988bf93b34f67e7826884dd2f288fc"
+  ],
+  "test-tools/README.md": [
+    "8a54bc70927135a72dcae530a663ff8bb1d92272403f1a57c57cbc7481de00ca"
+  ],
+  "test-tools/package-lock.json": [
+    "167f9a04780aad341fcbc3e873ad2b3c27d1ce586ed4f6d88cbf2f1db884e324"
   ]
 }

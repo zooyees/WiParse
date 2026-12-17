@@ -884,6 +884,19 @@ impl WiParseApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.monospace(env!("WIPARSE_BUILD_ID"));
                     ui.collapsing(if self.lang==Lang::Zh{"数据目录和插件版本"}else{"Data and plugin versions"},|ui|{ui.label(self.test_tool.data_root_path().display().to_string());ui.label(self.test_tool.plugin_versions());ui.label(crate::error_log::app_log_path().display().to_string());ui.label(crate::error_log::previous_summary());});
+                    let docs = if self.lang == Lang::Zh { "接口文档中心" } else { "API reference" };
+                    if ui.button(docs).clicked() {
+                        let opened = std::env::current_exe().ok().and_then(|exe| {
+                            let bin = exe.parent()?;
+                            let root = if bin.file_name()? == "bin" { bin.parent()? } else { bin };
+                            Some(root.join("docs/developer/index.html"))
+                        }).is_some_and(|p| p.is_file() && crate::test_report::open_path_external(&p));
+                        ui.data_mut(|d| d.insert_temp(ui.id().with("docs_missing"), !opened));
+                    }
+                    if ui.data(|d| d.get_temp::<bool>(ui.id().with("docs_missing"))).unwrap_or(false) {
+                        ui.label(if self.lang == Lang::Zh { "请从完整安装目录打开 docs/developer/index.html" }
+                                 else { "Open docs/developer/index.html in the full installation" });
+                    }
                     if ui.button(if self.lang == Lang::Zh { "复制诊断摘要" } else { "Copy diagnostics" }).clicked() {
                         let versions=self.test_tool.plugin_versions();
                         let public=versions.split(", ").take(64).map(|v|{

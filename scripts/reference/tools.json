@@ -1,0 +1,12 @@
+{
+  "wiparse_catalog":["发现接口","按 filter 筛选并沿 next_offset 翻页。更新主程序后传 refresh。","返回 host_methods、read_only 和带 tool、batch、reason 的方法页。",{"filter":"serial","limit":8}],
+  "wiparse_query":["单项查询","method 必须标记为查询。只读连接禁止部分历史库查询及保留数据集。","返回方法数据或失败信封，核对 pending、complete 和游标。",{"method":"system.version","params":{}}],
+  "wiparse_action":["执行已授权操作","确认用户授权、对象身份与参数。示例会切换页面。","返回业务回执。超时先核对状态，禁止自动重发。",{"method":"ui.show","params":{"tab":"serial"}}],
+  "wiparse_batch":["批量查询","仅接受 batch=true 的独立查询，一批 1–8 项，并行上限 3。","按序返回 data.results，部分失败仍应保留成功项，非原子快照。",{"calls":[{"method":"system.version"},{"method":"ui.state"}]}],
+  "wiparse_brief":["日志摘要","since_row 从 0 开始，detail 可选 qi、m、alerts。","log.brief 的摘要，不能替代全量历史。",{"since_row":0,"detail":"alerts"}],
+  "wiparse_select":["设置串口","port、baud 至少一个，先停止监控，不会自动打开。","返回 serial.select 回执。",{"baud":115200}],
+  "wiparse_send":["发送串口数据","仅在已授权且端口身份已核对时使用，示例字节禁止直接发送到未知设备。","queued 或 written 不代表设备确认。",{"hex":"AA55"}],
+  "wiparse_test":["闭环测试","start 需 plan，可传 port、baud。abort 可传 reason。先确认测试对象，status 可查询。","按 action 返回启动、进度、中止或报告资料。",{"action":"status"}],
+  "wiparse_report_pack":["汇总测试证据","确认本次测试已完成及归属，按操作权限调用。","返回 test.pack 的报告数据与引用。",{}],
+  "wiparse_ui":["工作台控制","按 op 枚举选择操作，params 对照对应方法，show 可单独传 tab。实际权限按目标方法检查。","返回对应 UI 或仪表方法回执。",{"op":"state"}]
+}

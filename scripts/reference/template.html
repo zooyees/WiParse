@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>WiParse · 接口文档中心</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f7fa;--panel:white;--ink:#182331;--sub:#52637a;--line:#dce3ed;--link:#125ca9;--soft:#e4efff;--tag:#076451}
+@media(prefers-color-scheme:dark){:root{--bg:#13171c;--panel:#1b2027;--ink:#e6edf6;--sub:#adbdcf;--line:#363e49;--link:#8ec6ff;--soft:#213b57;--tag:#7fe2cc}}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--bg);font:15px/1.65 "Segoe UI","Microsoft YaHei UI",sans-serif}
+header,nav,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:13px 22px;border-bottom:1px solid var(--line);background:var(--panel)}strong{font-size:18px}header b{color:var(--link)}nav{margin-left:auto;font-size:14px}a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+main{display:grid;grid-template-columns:clamp(295px,30vw,400px) minmax(0,1fr);max-width:1520px;margin:auto}aside{padding:16px;display:flex;flex-direction:column;gap:9px;border-right:1px solid var(--line)}
+aside,article{height:calc(100vh - 58px);overflow:auto}article{padding:24px clamp(18px,4vw,62px) 60px;background:var(--panel);overflow-wrap:anywhere}
+input,button,select{font:inherit;border-radius:7px;border:1px solid var(--line);color:inherit;background:var(--panel);padding:6px 10px;max-width:100%}select{flex:1;font-size:14px;min-width:110px}button{cursor:pointer}button:hover,.active{color:var(--link);background:var(--soft)}
+#list{overflow:auto;min-height:0}#list button{display:block;background:transparent;text-align:left;width:100%;border:1px solid transparent;padding:7px 10px;overflow-wrap:anywhere}
+#list button.active,#list button:hover{background:var(--soft);border-color:var(--line)}small,#count{color:var(--sub);font-size:13px}
+h1{font-size:clamp(20px,2.35vw,32px);line-height:1.2;margin:16px 0 8px;letter-spacing:-.03em}h2{font-size:17px;margin:20px 0 6px}p{margin:6px 0}code,pre{font:14px/1.6 Consolas,monospace}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:14px;margin:6px 0}
+.tag{color:var(--tag);font-weight:600;font-size:13px}details{margin:15px 0}summary{cursor:pointer;color:var(--link)}
+@media(max-width:780px){main{display:block}aside{height:355px;border:0}article{height:auto}nav{margin:0}header{gap:6px}aside,article{padding:14px}}
+</style></head><body>
+<header><strong><b>WiParse</b>　接口文档中心</strong><small id="version"></small><nav>
+<a href="README.md">接入指南</a><a href="agents.md">Agent 配置</a><a href="sdk.md">插件开发</a><a href="openapi.json">OpenAPI</a><a href="service-openapi.json">Service</a><a href="agent.json">能力目录</a></nav></header>
+<main><aside><input type="search" id="q" aria-label="搜索方法、用途、参数或错误码" placeholder="搜索方法、用途、参数或错误码">
+<div class="row"><select id="kind" aria-label="接口分类"><option value="">全部分类</option><option>桌面 API</option><option>Service</option><option>MCP 工具</option><option>错误码</option></select>
+<select id="access" aria-label="权限筛选"><option value="">全部权限</option><option>只读可用</option><option>操作</option><option>可批量</option><option>MCP 受限</option></select></div>
+<small id="count" aria-live="polite"></small><div id="list"></div></aside><article id="view" aria-live="polite"></article></main>
+<script>
+const db=/*CATALOG*/;
+const $=id=>document.getElementById(id), view=$('view'), list=$('list');
+$('version').textContent='v'+db.version+' · 离线参考';
+const all=db.methods.map(m=>({...m,id:m.method,kind:[...(m.gui?['桌面 API']:[]),...(m.service?['Service']:[])],
+ access:[...(m.readonly_tool?['只读可用']:[]),...(m.tool==='wiparse_action'?['操作']:[]),...(m.batch?['可批量']:[]),...(!m.tool?['MCP 受限']:[])]}))
+ .concat(db.tools.map(t=>({...t,id:t.name,kind:['MCP 工具'],access:[]})),Object.entries(db.errors).map(([id,input])=>({id,input,title:'错误处理',kind:['错误码'],access:[]})));
+for(const x of all)x.key=JSON.stringify(x).toLowerCase();
+function add(p,tag,s,cls=''){const n=document.createElement(tag);n.textContent=s;n.className=cls;p.append(n);return n}
+let selected=location.hash.slice(1)||'system.version';
+function show(m,click=false){
+ view.replaceChildren();
+ if(!m){add(view,'h2','未找到匹配项');add(view,'p','请缩短关键词或清除筛选条件。');return}
+ selected=m.id;for(const b of list.children)b.classList.toggle('active',b.dataset.id===m.id);
+ add(view,'div',[...m.kind,...m.access].join('　·　'),'tag');add(view,'h1',m.id);add(view,'strong',m.title);
+ if(m.method){add(view,'p','POST /v1/invoke　'+(m.gui?'GUI 7878　':'')+(m.service?'Service 7879 · Bearer':''));
+ add(view,'p',m.tool?'MCP　'+m.tool:(m.reason||'仅限服务直连'));
+ if(m.service_required)add(view,'p','此操作依赖独立自动化服务。');
+ if(m.readonly_reason)add(view,'small','只读连接　'+m.readonly_reason)}
+ add(view,'h2',m.returns?'输入与条件':'处理建议');add(view,'p',m.input);
+ if(m.returns){add(view,'h2','返回与确认');add(view,'p',m.returns)}
+ if(m.host_schema)add(view,'pre',m.host_schema);
+ if(m.example||m.examples?.length){add(view,'h2',m.example?'工具参数示例':'宿主示例片段');
+ add(view,'small','仅供查阅，可能省略必需字段。请核对目标、实际会话和权限。');
+ const examples=m.example?[{name:m.name,arguments:m.example}]:m.examples.map(params=>({method:m.method,params}));
+ for(const e of examples)add(view,'pre',JSON.stringify(e,null,2))}
+ if(m.params||m.inputSchema){add(view,'h2','参数结构');add(view,'small','已确认的约束和示例值。动态字段与最终校验以宿主为准。');add(view,'pre',JSON.stringify(m.params||m.inputSchema,null,2))}
+ if(m.result){let d=add(view,'details','');add(d,'summary','返回数据结构');add(d,'pre',JSON.stringify(m.result,null,2))}
+ add(view,'p','本页不发请求。操作结果未知时先查回执，禁止自动重放。','tag');
+ view.scrollTop=0;
+ if(click){location.hash=m.id;if(matchMedia('(max-width:780px)').matches)view.scrollIntoView()}
+}
+function filter(){
+ const words=$('q').value.toLowerCase().trim().split(/\s+/);
+ const rows=all.filter(m=>words.every(s=>m.key.includes(s))&&(!$('kind').value||m.kind.includes($('kind').value))&&(!$('access').value||m.access.includes($('access').value)));
+ $('count').textContent=rows.length+' 项匹配 · '+db.gui_methods+' 个桌面方法 / '+db.tools.length+' 个工具';
+ list.replaceChildren();for(const x of rows){const b=add(list,'button','');b.dataset.id=x.id;add(b,'code',x.id);add(b,'div',x.title);b.onclick=()=>show(x,true)}
+ show(rows.find(x=>x.id===selected)||rows[0]);const b=list.querySelector('.active');if(b)list.scrollTop=b.offsetTop-list.offsetTop;
+}
+for(const id of ['q','kind','access'])$(id).oninput=filter;
+window.onhashchange=()=>{if(location.hash.slice(1)!==selected){selected=location.hash.slice(1);for(const id of ['q','kind','access'])$(id).value='';filter()}};
+filter();
+</script></body></html>

@@ -1,7 +1,7 @@
 ﻿[workspace]
 [package]
 name="check-codex"
-version="1.2.7"
+version="1.2.8"
 edition="2021"
 [dependencies]
 toml_edit = "=0.25.13"
