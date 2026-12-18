@@ -38,8 +38,8 @@ use wiparse_core::probe::ProbeSession;
 use wiparse_core::usb::{parse_usb_resource, UsbIface};
 use wiparse_core::wave_display::{build_overview_envelope, envelope_bounds, ScopeEnvelopeColumn};
 use wiparse_core::waveform_file::{
-    host_waveform_metrics, join_tek_isf_channels, load_waveform_bytes, load_waveform_bytes_all,
-    save_waveform_file, sniff_waveform_ext, waveforms_to_spreadsheet_csv,
+    host_waveform_metrics, join_tek_isf_channels, load_bytes_with_budget, DEFAULT_AXIS_BYTES,
+    save_waveform_file, sniff_waveform_ext,
 };
 
 enum Job {
@@ -132,6 +132,8 @@ enum Event {
         id: u64,
         trace: WaveformTrace,
         plot: CachedWavePlot,
+        original_points: usize,
+        payload: Box<serde_json::value::RawValue>,
     },
     /// Raw waveform source file bytes from the instrument (ready for Save As or auto-save).
     WaveformSource {
@@ -288,6 +290,7 @@ mod ai_job_history_tests {
 
 /// Prebuilt plot series — rebuilt only when a new waveform arrives.
 struct CachedWavePlot {
+    original_points: usize,
     channel: String,
     columns: Arc<Vec<ScopeEnvelopeColumn>>,
     /// Precomputed plot bounds (display columns only).
@@ -860,7 +863,7 @@ impl InstrumentControlPanel {
         self.busy_label = label.into();
     }
 
-    pub(crate) fn capture_in_progress(&self) -> bool { self.export.busy() || !self.admission.pending.is_empty() || self.waveform_source_job.is_some() || self.pending_waveform_save.is_some() || self.save_recovery.is_some() }
+    pub(crate) fn capture_in_progress(&self) -> bool { self.export.busy() || !self.admission.previews.is_empty() || !self.admission.pending.is_empty() || self.waveform_source_job.is_some() || self.pending_waveform_save.is_some() || self.save_recovery.is_some() }
 
     fn run_pending_waveform_save(&mut self) {
         let Some(pending) = self.pending_waveform_save.take() else { return; };
@@ -1489,10 +1492,9 @@ impl InstrumentControlPanel {
             None => return err("instrument.waveform", "missing device_id"),
         };
         let Some(channel)=params.get("channel").map_or(Some(1),|v|v.as_u64().and_then(|c|u8::try_from(c).ok())) else{return err("instrument.waveform","Invalid channel")};
-        let points = params
-            .get("points")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1000) as usize;
+        let Ok((requested, points)) = preview_points(params) else {
+            return err("instrument.waveform", "points must be a positive integer; use instrument.waveform_source for raw data");
+        };
         match self.try_job(Job::Waveform {
             id,
             channel,
@@ -1500,7 +1502,8 @@ impl InstrumentControlPanel {
         }) {
             Ok(()) => ok(
                 "instrument.waveform",
-                serde_json::json!({ "accepted": true, "device_id": id, "channel": channel }),
+                serde_json::json!({ "accepted": true, "device_id": id, "channel": channel,
+                    "requested_points": requested, "points": points, "preview": true }),
             ),
             Err(e) => err("instrument.waveform", &e.to_string()),
         }
@@ -1756,9 +1759,13 @@ impl InstrumentControlPanel {
                     );
                 }
             }
-            Event::Waveform { id, trace, plot } => {
+            Event::Waveform { id, trace, plot, original_points, .. } => {
                 self.admission.previews.remove(&id);
-                self.status = format!("{}: {} points", trace.channel, trace.x.len());
+                self.status = if original_points > trace.x.len() {
+                    format!("{}: {}/{} points · 预览 / Preview", trace.channel, trace.x.len(), original_points)
+                } else {
+                    format!("{}: {} points", trace.channel, trace.x.len())
+                };
                 self.wave_plots.insert(id, plot);
                 self.waveforms.insert(id, trace);
             }
@@ -1825,6 +1832,9 @@ impl InstrumentControlPanel {
                         bytes.len() / 1024,
                         bytes.len() / 1024
                     );
+                    if bytes.is_empty() && effective_ext == "csv" && channels.len() > 1 {
+                        self.status = format!("{ch_summary} · {raw_n} pts · 保存时生成 CSV / CSV streamed on save");
+                    }
                     // WaveAxis is Arc-backed: share CH1 samples, retain all channels only until save finishes.
                     if let Some(plot) = plot {
                         self.wave_plots.insert(id, plot);
@@ -2772,18 +2782,18 @@ impl InstrumentControlPanel {
             {
                 let channel = self.devices[index].controls.scope_channel;
                 self.status = text(lang, "正在读取屏幕波形…", "Reading on-screen waveform…").into();
-                let _ = self.try_job(Job::Waveform {
-                    id,
-                    channel,
-                    points: 0,
-                });
+                if let Err(e) = self.try_job(Job::Waveform { id, channel, points: 0 }) {
+                    self.status = e.to_string();
+                }
             }
-            let has_trace = self.waveforms.contains_key(&id);
+            let preview_only = self.wave_plots.get(&id).is_some_and(|p| p.original_points > p.stats.count);
+            let has_trace = self.waveforms.contains_key(&id) && !preview_only;
             if ui
                 .add_enabled(
                     has_trace,
                     egui::Button::new(text(lang, "导出…", "Export…")).min_size(SCOPE_BTN_WIDE),
                 )
+                .on_disabled_hover_text(text(lang, "请先读取完整波形，再导出", "Read the full trace before exporting"))
                 .clicked()
             {
                 if let Some(trace) = self.waveforms.get(&id) {
@@ -2838,7 +2848,11 @@ impl InstrumentControlPanel {
             ui.add_space(4.0);
             // Prefer a short CHx label; Tek WFID strings are long ("Ch1, AC coupling…").
             let label = short_wave_channel_label(&trace.channel);
-            let stats_line = format!(
+            let stats_line = if plot.original_points > stats.count {
+                format!("{label} · {} {}/{} · {}",
+                    text(lang, "抽稀预览", "Preview"), stats.count, plot.original_points,
+                    text(lang, "导出前请读取完整波形", "Read full trace to export"))
+            } else { format!(
                 "{label}  points={}  Δt={}{}  min={:.4}{}  max={:.4}{}  pp={:.4}{}",
                 stats.count,
                 format_scope_dt(stats.dt),
@@ -2849,7 +2863,7 @@ impl InstrumentControlPanel {
                 trace.y_unit,
                 stats.pp,
                 trace.y_unit,
-            );
+            ) };
             ui.add(
                 egui::Label::new(
                     RichText::new(stats_line)
@@ -3380,8 +3394,11 @@ fn worker_main(jobs:Receiver<Job>,events:Sender<Event>,pipeline:Sender<PipelineJ
                         .into(),
                 });
                 if let Some(LiveSession::Scpi(device)) = devices.get_mut(&id) {
+                    tracing::info!(id, ?job_id, "scope source read started");
                     match device.capture_scope_waveform_sources_displayed() {
                         Ok(parts) => {
+                            tracing::info!(id, ?job_id, channels = parts.len(),
+                                bytes = parts.iter().map(|(_, raw, _)| raw.len()).sum::<usize>(), "scope source transfer complete");
                             let request = SourceRequest { id, job_id, auto_dir, auto_filename, overwrite, cancel, secure_destination };
                             if pipeline.try_send(PipelineJob::Source { request, parts }).is_err() {
                                 send_error_job(&events, Some(id), job_id, "Waveform processing queue is busy; retry after the current task completes");
@@ -3396,12 +3413,25 @@ fn worker_main(jobs:Receiver<Job>,events:Sender<Event>,pipeline:Sender<PipelineJ
             Job::Waveform {
                 id,
                 channel,
-                points: _,
+                points,
             } => {
                 if let Some(LiveSession::Scpi(device)) = devices.get_mut(&id) {
-                    match device.read_scope_source_waveform(channel) {
-                        Ok(trace) => {
-                            if pipeline.try_send(PipelineJob::Preview { id, trace }).is_err() {
+                    let started = Instant::now();
+                    tracing::info!(id, channel, points, "scope waveform read started");
+                    // Only a manual GUI acquisition uses the full-resolution sentinel.
+                    let result = if points == 0 {
+                        device.read_scope_source_waveform(channel).map(|trace| {
+                            let count = trace.x.len();
+                            (trace, count)
+                        })
+                    } else {
+                        device.read_scope_preview(channel, points)
+                    };
+                    match result {
+                        Ok((trace, original_points)) => {
+                            tracing::info!(id, channel, original_points, returned = trace.x.len(),
+                                elapsed_ms = started.elapsed().as_millis() as u64, "scope waveform decoded");
+                            if pipeline.try_send(PipelineJob::Preview { id, trace, original_points }).is_err() {
                                 operation_error(&events, Op::Preview, Some(id), None, "Waveform processing queue is busy");
                             }
                         }
@@ -3613,6 +3643,9 @@ fn save_pending_waveform_source_with_policy(
         .unwrap_or(&pending.effective_ext)
         .to_ascii_lowercase();
 
+    if pending.conversion_incomplete {
+        return Err("INCOMPLETE_CHANNELS: refusing incomplete spreadsheet".into());
+    }
     let multi = pending.traces.len() > 1 || pending.channel_files.len() > 1;
     let native = ext == pending.effective_ext && !pending.bytes.is_empty();
     let output = if !multi || native || matches!(ext.as_str(), "csv" | "txt") {
@@ -3810,6 +3843,7 @@ fn build_cached_wave_plot(trace: &WaveformTrace) -> CachedWavePlot {
     let columns = build_overview_envelope(&trace.x, &trace.y);
     let bounds = envelope_bounds(columns.as_slice());
     CachedWavePlot {
+        original_points: trace.x.len(),
         channel: trace.channel.clone(),
         columns,
         bounds,
@@ -7068,6 +7102,13 @@ fn short_resource(resource: &str) -> String {
     }
 }
 
+fn preview_points(params: &serde_json::Value) -> Result<(u64, usize), ()> {
+    use wiparse_core::instrument::drivers::MAX_PREVIEW_POINTS;
+    let requested = params.get("points").filter(|v| !v.is_null()).map_or(Some(1000), |v| v.as_u64())
+        .filter(|&n| n > 0).ok_or(())?;
+    Ok((requested, requested.min(MAX_PREVIEW_POINTS as u64) as usize))
+}
+
 fn publish_instrument_event(bus: &crate::backend::EventBus, event: &Event, job_session: &str) {
     match event {
         Event::Resources(resources) => {
@@ -7156,12 +7197,8 @@ fn publish_instrument_event(bus: &crate::backend::EventBus, event: &Event, job_s
                 None,
             );
         }
-        Event::Waveform { id, trace, .. } => {
-            let mut data = serde_json::to_value(trace).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(obj) = data.as_object_mut() {
-                obj.insert("device_id".into(), serde_json::json!(id));
-            }
-            bus.publish("instrument.waveform", data, None);
+        Event::Waveform { payload, .. } => {
+            bus.publish_payload("instrument.waveform", payload, None);
         }
         Event::WaveformSource {
             id,
@@ -7181,6 +7218,7 @@ fn publish_instrument_event(bus: &crate::backend::EventBus, event: &Event, job_s
                     "job_session": job_session,
                     "job_id": job_id,
                     "bytes": bytes.len(),
+                    "deferred_csv": bytes.is_empty() && suggested_name.ends_with(".csv") && !traces.is_empty(),
                     "suggested_name": suggested_name,
                     "points": traces.first().map(|t| t.x.len()),
                     "channels": channels,

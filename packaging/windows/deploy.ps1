@@ -244,7 +244,7 @@ try{
         $info=Get-Content -Raw -Encoding UTF8 -LiteralPath $retained|ConvertFrom-Json
         $resume=($info.product -eq 'WiParse.Desktop' -and $info.directory -eq $root -and $info.lab -eq $Lab)
     }
-    if($prior -and $prior.setup -gt 5){throw '本机安装器版本较新，请使用同版或更高版本维护。'}
+    if($prior -and $prior.setup -gt 9){throw '本机安装器版本较新，请使用同版或更高版本维护。'}
     if(!$prior -and $Purpose -eq 'remove'){throw 'Not an installer-managed WiParse folder'}
     if(!$prior -and !$resume -and [IO.Directory]::Exists($root) -and [IO.Directory]::GetFileSystemEntries($root).Length){throw 'Non-empty folder. Choose a new folder and keep your portable installation.'}
     if($Action -in 'close','force'){
@@ -382,7 +382,7 @@ try{
     foreach($sample in $samples){
         $sampleHash[$sample]=Digest "$stage\mcp\clients\$sample"
     }
-    $state=@{product='WiParse.Desktop';directory=$root;lab=$Lab;setup=5;build=$manifest.build_id}
+    $state=@{product='WiParse.Desktop';directory=$root;lab=$Lab;setup=9;build=$manifest.build_id}
     [IO.File]::WriteAllText("$stage\.wiparse-setup.json",($state|ConvertTo-Json),$utf8)
     Assert-AppIdle
     Make-Directory $root

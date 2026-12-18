@@ -1,0 +1,85 @@
+archive.log
+{"ok": true, "sha256": "12833b3a240cd69009ad9c485f529c782318eab0a2274280447a420782bce21d", "bytes": 132259878, "file_count": 3293, "plugins": 9, "fpga_cases": 20, "crc_and_all_file_hashes_verified": true}
+
+core-1.log
+test instrument::drivers::scope_preview_tests::scope_preview_large_capture_preserves_spikes_and_positions ... raw=10000000 returned=1000 axis_bytes=16000 elapsed_ms=143
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 408 filtered out; finished in 0.21s
+
+core-2.log
+test instrument::drivers::scope_preview_tests::scope_preview_large_capture_preserves_spikes_and_positions ... raw=10000000 returned=1000 axis_bytes=16000 elapsed_ms=134
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 404 filtered out; finished in 0.19s
+
+event-final.log
+test backend::events::scope_preview_slow_readers_share_lines_and_hit_byte_limits ... history_bytes=7991207 retained=17 slow_queued=26 fast=40
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 711 filtered out; finished in 1.05s
+
+gui-1.log
+test backend::events::scope_preview_slow_readers_share_lines_and_hit_byte_limits ... history_bytes=7991207 retained=17 slow_queued=26 fast=40
+test instrument_control::secure_output::tests::exclusive_creation_keeps_existing_evidence_and_holds_directory_identity ... FAILED
+test instrument_control::secure_output::tests::preserves_native_bytes_and_rejects_path_like_extensions ... FAILED
+junction creation failed
+test instrument_control::secure_output::tests::project_reparse_point_cannot_redirect_automatic_evidence ... FAILED
+test instrument_control::waveform_pipeline::tests::scope_preview_manual_export_preserved_event_fits_mcp_page ... manual_points=1000000 event_bytes=333301 returned=10000
+test instrument_control::waveform_pipeline::tests::secure_multichannel_csv_reports_derivation_and_rejects_partial_conversion ... FAILED
+test result: FAILED. 47 passed; 4 failed; 2 ignored; 0 measured; 681 filtered out; finished in 1.40s
+
+gui-2.log
+test instrument_control::waveform_pipeline::tests::scope_preview_manual_export_preserved_event_fits_mcp_page ... manual_points=1000000 event_bytes=333301 returned=10000
+test serial_tool::split_checks::scope_preview_during_serial_analysis ... demo_source_saved_bytes=18689
+demo_previews=30 serial_lines=12400 elapsed_ms=544
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 709 filtered out; finished in 4.48s
+
+mixed-1.log
+test serial_tool::split_checks::scope_preview_during_serial_analysis ... demo_previews=30 serial_lines=12000 elapsed_ms=385
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 733 filtered out; finished in 0.40s
+
+package.log
+1.2.8 137 GUI 15 Service 10 MCP 54 errors
+1.2.8 137 GUI 15 Service 10 MCP 54 errors
+1.2.8 137 GUI 15 Service 10 MCP 54 errors
+WiParse.exe b5290b64-a442-4925-a300-1faf949bcb43 1
+WiParse-CLI.exe 4e69d107-fd33-4443-825a-23511461a949 1
+WiParse-Service.exe cf435941-3be4-4419-af40-151ed1cf64ab 1
+
+pointer.log
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 730 filtered out; finished in 1.80s
+
+reference.log
+1.2.8 137 GUI 15 Service 10 MCP 54 errors
+
+release.log
+    Finished `release` profile [optimized + debuginfo] target(s) in 9m 16s
+
+runtime-1.log
+MCP simulated serial plot started at line 25
+MCP demo [requested,limit,raw,returned] [[64,64,512,64],[1000,1000,512,512],[1000000,10000,512,512]]
+MCP demo source bytes 18689 verified in isolated folder
+MCP simulated serial sent 95 analyzed 95 last sample [[95,5094]]
+Release serial.plot 1121 lines -> Vin sample 67 = 5332 mV at line 332
+  "plugin_discovery": "passed",
+  "cli": "passed",
+  "service": "passed",
+  "mcp_offline_setup": "passed",
+  "gui": "passed",
+  "ok": true,
+
+secure-1.log
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 729 filtered out; finished in 0.05s
+
+secure-2.log
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 729 filtered out; finished in 0.05s
+
+setup.log
+    Finished `release` profile [optimized] target(s) in 4.42s
+Total size:                140048744 / 143372353 bytes (97.6%)
+ff0bdac53698171a33ccf11cb8a9636691ccea3f9f5d4a11d9d5531b7f6c4906  WiParse-1.2.8-20261218-x64-Setup-R4.exe
+
+upgrade-1.log
+setup=8 build=88a2fc473702/release/ece15417f7ffa47b
+setup=9 build=88a2fc473702/release/42c2fd86fd4088b2
+readonly .codex\config.toml
+readonly .cursor\mcp.json
+readonly .claude.json
+readonly Code\User\mcp.json
+PASS checked 3297 immutable files, start link and config preserved
+PASS installer 1.2.8.4 and new Release GUI

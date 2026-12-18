@@ -3007,7 +3007,7 @@ impl SerialToolPanel {
             let close=ui_theme::scope_in_allocated_rect(ui,egui::UiBuilder::new()
                 .id_salt("serial-live-chart").max_rect(chart.shrink(7.))
                 .layout(egui::Layout::top_down(egui::Align::Min)),|ui|
-                self.tabs.get(self.active_tab).is_none_or(|page|self.tab_plot.ui(
+                self.tabs.get_mut(self.active_tab).is_none_or(|page|self.tab_plot.ui(
                     ui,lang,t,page,panel,self.active_tab==0,self.analysis_source,click))).inner;
             toggle_split|=close;
             let handle=egui::Rect::from_min_max(if vertical{log_rect.left_bottom()}else{log_rect.right_top()},

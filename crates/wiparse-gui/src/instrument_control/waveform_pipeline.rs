@@ -19,6 +19,7 @@ pub(super) enum PipelineJob {
     Preview {
         id: u64,
         trace: WaveformTrace,
+        original_points: usize,
     },
     Save {
         pending: PendingWaveformSave,
@@ -39,13 +40,39 @@ pub(super) enum SaveSelection {
     Secure { destination: secure_output::Destination },
 }
 
+#[derive(serde::Serialize)]
+struct PreviewPayload<'a> {
+    device_id: u64,
+    original_points: usize,
+    returned_points: usize,
+    downsampled: bool,
+    #[serde(flatten)]
+    trace: &'a WaveformTrace,
+}
+
+// Serialize once on the pipeline worker. Never expand raw axes into a
+// serde_json::Value per sample or re-encode every number on the UI thread.
+fn preview_event(id: u64, trace: WaveformTrace, original_points: usize) -> Result<Event, String> {
+    let mut plot = build_cached_wave_plot(&trace);
+    plot.original_points = original_points;
+    let preview = trace.event_preview();
+    let returned_points = preview.x.len();
+    let payload = serde_json::value::to_raw_value(&PreviewPayload {
+        device_id: id, original_points, returned_points,
+        downsampled: returned_points < original_points, trace: &preview,
+    }).map_err(|e| e.to_string())?;
+    Ok(Event::Waveform { id, trace, plot, original_points, payload })
+}
+
 pub(super) fn worker(jobs: Receiver<PipelineJob>, events: Sender<Event>) {
     while let Ok(job) = jobs.recv() {
         match job {
             PipelineJob::Source { request, parts } => process_source(request, parts, &events),
-            PipelineJob::Preview { id, trace } => {
-                let plot = build_cached_wave_plot(&trace);
-                let _ = events.send(Event::Waveform { id, trace, plot });
+            PipelineJob::Preview { id, trace, original_points } => {
+                match preview_event(id, trace, original_points) {
+                    Ok(event) => { let _ = events.send(event); }
+                    Err(err) => operation_error(&events, Op::Preview, Some(id), None, err),
+                }
             }
             PipelineJob::Save { pending, selection } => save_source(pending, selection, &events),
         }
@@ -69,6 +96,14 @@ fn save_source(pending: PendingWaveformSave, selection: SaveSelection, events: &
             SaveSelection::Secure { destination } => {
                 if pending.conversion_incomplete {
                     return Err("AI.EVIDENCE_INCOMPLETE_CHANNELS: multi-channel conversion omitted unreadable channels".into());
+                }
+                if pending.source_representation == "derived_csv" && !pending.traces.is_empty() {
+                    return destination.write_stream("csv", pending.cancel.as_deref(), |file| {
+                        use std::io::Write;
+                        let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+                        wiparse_core::waveform_file::write_spreadsheet_csv(&mut writer, &pending.traces)?;
+                        writer.flush()
+                    }).map(|path| Some(vec![path]));
                 }
                 if pending.bytes.is_empty() { return Err("AI.EVIDENCE_NO_WAVEFORM_BYTES".into()); }
                 if pending.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
@@ -157,11 +192,13 @@ fn save_source(pending: PendingWaveformSave, selection: SaveSelection, events: &
         result.as_ref().ok().and_then(|saved| saved.as_ref()).and_then(|saved| saved.first())
             .and_then(|path| path.file_name()).map(|name| PathBuf::from("ai-evidence").join(name))
     } else { None };
+    let bytes = result.as_ref().ok().and_then(|r| r.as_ref()).and_then(|paths| paths.first())
+        .and_then(|path| path.metadata().ok()).map_or(pending.bytes.len(), |m| m.len() as usize);
     let _ = events.send(Event::WaveformSaved {
         id: pending.id,
         job_id: pending.job_id,
         result,
-        bytes: pending.bytes.len(),
+        bytes,
         metrics: pending.metrics,
         update_save_dir,
         project_relative,
@@ -250,10 +287,10 @@ fn process_source(
         if all_isf { channel_files.clear(); }
         let traces = if single {
             let (ch0, raw0, ext0) = &channel_files[0];
-            match load_waveform_bytes_all(raw0, ext0, &format!("CH{ch0}")).or_else(|first| {
+            match load_bytes_with_budget(raw0, ext0, &format!("CH{ch0}"), DEFAULT_AXIS_BYTES).or_else(|first| {
                 match sniff_waveform_ext(raw0) {
                     Some(sniffed) if sniffed != *ext0 => {
-                        load_waveform_bytes_all(raw0, sniffed, &format!("CH{ch0}"))
+                        load_bytes_with_budget(raw0, sniffed, &format!("CH{ch0}"), DEFAULT_AXIS_BYTES)
                     }
                     _ => Err(first),
                 }
@@ -265,7 +302,7 @@ fn process_source(
                 }
             }
         } else if all_isf {
-            match load_waveform_bytes_all(&bytes, "isf", "CH1") {
+            match load_bytes_with_budget(&bytes, "isf", "CH1", DEFAULT_AXIS_BYTES) {
                 Ok(t) => t,
                 Err(e) => {
                     errors.push(e.to_string());
@@ -274,29 +311,31 @@ fn process_source(
             }
         } else {
             let mut t = Vec::new();
-            for (ch, b, e) in &channel_files {
-                match load_waveform_bytes(b, e, &format!("CH{ch}")).or_else(|first| {
-                    match sniff_waveform_ext(b) {
-                        Some(sniffed) if sniffed != *e => {
-                            load_waveform_bytes(b, sniffed, &format!("CH{ch}"))
+            let mut remaining = DEFAULT_AXIS_BYTES;
+            for (ch, b, e) in channel_files.drain(..) {
+                let load = |ext: &str| load_bytes_with_budget(&b, ext, &format!("CH{ch}"), remaining);
+                match load(&e).or_else(|first| {
+                    match sniff_waveform_ext(&b) {
+                        Some(sniffed) if sniffed != e => {
+                            load(sniffed)
                         }
                         _ => Err(first),
                     }
                 }) {
-                    Ok(tr) => t.push(tr),
+                    Ok(mut parsed) => {
+                        let tr = parsed.remove(0);
+                        remaining = remaining.saturating_sub(tr.x.len().saturating_mul(16));
+                        t.push(tr);
+                    }
                     Err(e) => errors.push(format!("CH{ch}: {e}")),
                 }
             }
             t
         };
 
-        let (bytes, suggested_name) = if channel_files.len() == 1 {
+        // Derived spreadsheets can dwarf the raw input. Stream at save time.
+        let (bytes, suggested_name) = if single {
             (std::mem::take(&mut channel_files[0].1), suggested_name)
-        } else if !all_isf && !traces.is_empty() {
-            (
-                waveforms_to_spreadsheet_csv(&traces),
-                format!("waveform_{ch_tag}.csv"),
-            )
         } else {
             (bytes, suggested_name)
         };

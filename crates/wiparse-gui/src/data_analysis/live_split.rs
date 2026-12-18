@@ -29,6 +29,7 @@ pub(super) struct Split {
     reveal: bool,
     full: bool,
     strict: bool,
+    detail_scale: bool,
     by_unit: bool,
     pinned: Option<usize>,
     press: Option<usize>,
@@ -48,6 +49,7 @@ impl Split {
             epoch: self.epoch.wrapping_add(1),
             full: true,
             strict: self.strict,
+            detail_scale: self.detail_scale,
             by_unit: self.by_unit,
             ..Default::default()
         };
@@ -198,6 +200,27 @@ impl Split {
             .filter(|f| f.x <= x)
             .map(|f| Span { x, end_x: x, ..*f })
     }
+    // Only a display lookup. Keep the selected frame, physical row and raw gaps
+    // intact. Never borrow across a known acquisition loss.
+    pub(super) fn readout(&self, points: &HistoryPoints, x: usize) -> Option<(usize, f64)> {
+        let last = points.last()?;
+        if last[0] <= x as f64 && last[1].is_finite()
+            && self.breaks.last().is_none_or(|&b| b <= last[0] as usize)
+        {
+            return Some((last[0] as usize, last[1]));
+        }
+        let idx = lower(points, x as f64);
+        let cut = self.breaks.partition_point(|&b| b <= x);
+        let start = cut.checked_sub(1).map_or(0, |i| self.breaks[i]);
+        let end = self.breaks.get(cut).copied().unwrap_or(usize::MAX);
+        let prev = idx.checked_sub(1).and_then(|i| points.get(i));
+        [prev, points.get(idx)]
+            .into_iter()
+            .flatten()
+            .filter(|p| p[1].is_finite() && (start..end).contains(&(p[0] as usize)))
+            .map(|p| (p[0] as usize, p[1]))
+            .min_by_key(|&(frame, _)| (frame.abs_diff(x), frame))
+    }
     fn joins(&self, points: &HistoryPoints, a: f64, b: f64) -> bool {
         let idx = self.breaks.partition_point(|&v| v <= a as usize);
         !self.breaks.get(idx).is_some_and(|&v| v <= b as usize)
@@ -250,6 +273,7 @@ fn lower(points: &HistoryPoints, x: f64) -> usize {
     lo
 }
 
+#[cfg(test)]
 pub(super) fn exact(points: &HistoryPoints, x: usize) -> Option<f64> {
     let x = x as f64;
     let lo = lower(points, x);
@@ -270,6 +294,30 @@ fn channel_name(s: &DataSeries) -> &str {
 fn unit(s: &DataSeries) -> &str {
     s.unit_override.as_deref().unwrap_or(s.kind.unit())
 }
+// A narrow voltage or current band should not fill the lane just because
+// the next sample differs by one ADC count. This changes only the viewport.
+fn display_bounds(low: f64, high: f64, kind: DataKind, detail: bool) -> (f64, f64) {
+    let (a, b) = track_bounds(low, high);
+    if detail || !matches!(kind, DataKind::Voltage | DataKind::Current | DataKind::Power) {
+        return (a, b);
+    }
+    let mid = low * 0.5 + high * 0.5;
+    let min_span = mid.abs() * 0.1;
+    if b - a >= min_span || !min_span.is_finite() || min_span <= 0. {
+        return (a, b);
+    }
+    // Quantize the centre, leave spare room for rounding and preserve extrema.
+    let step = 10f64.powf(min_span.log10().floor() - 1.);
+    let half = (min_span / (2. * step)).ceil() * step;
+    let center = (mid / step).round() * step;
+    let bounds = (center - half, center + half);
+    if bounds.0.is_finite() && bounds.1.is_finite() && bounds.0 <= low && bounds.1 >= high && bounds.0 < bounds.1 {
+        bounds
+    } else {
+        (a, b)
+    }
+}
+
 fn track_bounds(low: f64, high: f64) -> (f64, f64) {
     let span = high - low;
     let pad = if span > 0. {
@@ -317,6 +365,57 @@ fn compact_axis(v: f64) -> String {
         plain
     }
 }
+#[derive(Clone, Copy)]
+struct Track {
+    plot: Rect,
+    low: f64,
+    high: f64,
+}
+impl Track {
+    fn y(self, value: f64) -> f32 {
+        let (a, b) = (self.low, self.high);
+        let pos = if (b - a).is_finite() {
+            (b - value) / (b - a)
+        } else {
+            (b * 0.5 - value * 0.5) / (b * 0.5 - a * 0.5)
+        };
+        self.plot.top() + pos.clamp(-10., 11.) as f32 * self.plot.height()
+    }
+}
+
+// Within a short pointer tolerance select the closest trace, then the nearest
+// real sample in X. A break has no segment. Empty space keeps exact frame picking.
+fn nearest_trace(
+    split: &Split, points: &HistoryPoints, track: Track, p: egui::Pos2,
+    target: f64, px: &impl Fn(f64) -> f32, best: &mut Option<(f32, usize)>,
+) {
+    let idx = lower(points, target);
+    let left = idx.checked_sub(1).and_then(|k| points.get(k));
+    let right = points.get(idx);
+    let project = |v: &[f64; 2]| pos2(px(v[0]), track.y(v[1]));
+    let mut consider = |distance: f32, x: f64| {
+        if distance <= 8. && best.is_none_or(|(d, _)| distance < d) {
+            *best = Some((distance, x as usize));
+        }
+    };
+    for sample in [left, right].into_iter().flatten() {
+        let point = project(sample);
+        if track.plot.contains(point) {
+            consider(p.distance(point), sample[0]);
+        }
+    }
+    if let (Some(a), Some(b)) = (left, right) {
+        if !split.joins(points, a[0], b[0]) { return; }
+        let (u, v) = (project(a), project(b));
+        let line = v - u;
+        let t = ((p - u).dot(line) / line.length_sq().max(f32::EPSILON)).clamp(0., 1.);
+        let x = if target - a[0] <= b[0] - target { a[0] } else { b[0] };
+        if track.plot.x_range().contains(px(x)) {
+            consider(p.distance(u + line * t), x);
+        }
+    }
+}
+
 fn frame_at(pointer: f32, graph: Rect, range: (f64, f64), n: usize) -> usize {
     (range.0 + (pointer - graph.left()) as f64 / graph.width() as f64 * (range.1 - range.0))
         .round()
@@ -351,20 +450,22 @@ impl DataAnalysisPanel {
         self.split.selected.map(|s| s.0).or_else(|| {
             self.split
                 .span_at(self.split.pinned?)
-                .map(|f| f.first.max(self.split.floor))
+                .filter(|f| f.first >= self.split.floor)
+                .map(|f| f.first)
         })
     }
     pub(crate) fn release_split(&mut self) {
         self.split.release();
         self.split.full = true;
     }
-    pub(crate) fn paint_split(
+    pub(super) fn paint_split(
         &mut self,
         ui: &mut egui::Ui,
         lang: Lang,
         t: &Tokens,
         source: (u64, usize),
         click: Option<usize>,
+        page: &mut crate::log_tab::LogTabPage,
     ) -> bool {
         let zh = lang == Lang::Zh;
         let tr = |a: &'static str, b: &'static str| if zh { a } else { b };
@@ -372,6 +473,7 @@ impl DataAnalysisPanel {
         let mut close = false;
         let mut zoom = 1.;
         let mut step = 0i8;
+        let mut jump = false;
         let mut x_slot = None;
         let mut row_slot = None;
         let wide = ui.available_width() >= if zh { 520. } else { 630. };
@@ -384,7 +486,11 @@ impl DataAnalysisPanel {
             if full.clicked(){self.split.release();self.split.full=true;}
             let follow=ui.selectable_label(auto && !self.split.full,tr("跟随最新","Follow")).on_hover_text(tr("跟随最近 80 帧","Follow the last 80 frames"));
             #[cfg(test)] ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("split-follow"),follow.rect));
-            if follow.clicked(){self.split.release();}
+            if follow.clicked(){
+                self.split.release();
+                page.resume_plot_follow();
+                ui.ctx().request_repaint();
+            }
             if !compact {
                 ui.separator();
                 if ui.button("−").on_hover_text(tr("缩小横轴","Zoom out")).clicked(){zoom=2.;}
@@ -399,6 +505,9 @@ impl DataAnalysisPanel {
                         self.split.vertical.fill(None);self.split.track_page=0;
                     }
                     ui.checkbox(&mut self.split.strict,tr("缺值断线","Break at missing samples"));
+                    if ui.checkbox(&mut self.split.detail_scale,tr("放大小幅波动","Magnify small changes"))
+                        .on_hover_text(tr("按可见数据紧贴缩放纵轴，不改变采样。","Fit tightly to the visible range. Samples stay unchanged."))
+                        .changed() { self.split.vertical.fill(None); }
                     if ui.button(tr("恢复纵轴自适应","Fit vertical axes")).clicked(){self.split.vertical.fill(None);}
                     if compact {ui.horizontal(|ui|{
                         if ui.button("X−").clicked(){zoom=2.;}
@@ -412,7 +521,7 @@ impl DataAnalysisPanel {
                     }
                     ui.separator();
                     ui.set_max_width(255.);
-                    ui.small(tr("趋势线连接有效样本，未采样处不补值。单击锁定，双击全程。滚轮缩放，拖动平移，按住 Shift 调整单轨纵轴。","Lines join samples, never fill values. Click to pin, double-click to fit. Wheel to zoom, drag to pan. Hold Shift to adjust a track vertically."));
+                    ui.small(tr("趋势线连接有效样本，空心点和 ~ 表示最近采样。单击曲线定位原文，双击全程。滚轮缩放，拖动平移，按住 Shift 调整单轨纵轴。","Hollow dots and ~ show the nearest sample. Click a trace to reveal its log line, double-click to fit. Wheel to zoom, drag to pan. Hold Shift to adjust a track vertically."));
                 });
                 if wide {
                     let overlay=ui.selectable_label(self.split.by_unit,tr("同单位叠加","Overlay units"));
@@ -429,6 +538,7 @@ impl DataAnalysisPanel {
         {
             self.split.selected = None;
             self.split.pinned = None;
+            self.split.press = None;
             ui.label(tr(
                 "正在切换来源或规则，请检查数据分析页",
                 "Check source and rules in Data Analysis",
@@ -509,11 +619,11 @@ impl DataAnalysisPanel {
                     ui.allocate_exact_size(vec2(19. + digits * 8.5, 22.), Sense::hover())
                         .0,
                 );
-                if ui
-                    .add_enabled(x + 1 < n, egui::Button::new("›"))
-                    .on_hover_text(tr("下一帧", "Next frame"))
-                    .clicked()
-                {
+                let next = ui.add_enabled(x + 1 < n, egui::Button::new("›"))
+                    .on_hover_text(tr("下一帧", "Next frame"));
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("split-next"), next.rect));
+                if next.clicked() {
                     step = 1;
                 }
                 let line_digits = self.live_cursor.to_string().len().max(2) as f32;
@@ -582,8 +692,12 @@ impl DataAnalysisPanel {
                 }
             }
         });
-        if let Some(x) = x.filter(|_| step != 0) {
-            self.split.pin(x.saturating_add_signed(step as isize));
+        if let Some(prev) = x.filter(|_| step != 0) {
+            let target = prev.saturating_add_signed(step as isize);
+            self.split.pin(target);
+            x = Some(target);
+            range = self.split.viewport(n, x);
+            jump = true;
             ui.ctx().request_repaint();
         }
 
@@ -656,7 +770,21 @@ impl DataAnalysisPanel {
                 ui.label(if self.split.rows.is_some(){tr("未匹配到数值，请重新选择字段或范围","No numeric samples. Check fields and range.")}else{tr("等待匹配的串口数据", "Waiting for matching samples")})
             });
         } else {
-            (read, preview) = self.split_plot(ui, t, x, range, zh);
+            let (frame, show, clicked) = self.split_plot(ui, t, x, range, zh);
+            read = frame;
+            preview = show;
+            jump |= clicked;
+        }
+        // Only a deliberate navigation gesture moves the other pane. Repainting,
+        // appending, hovering and log -> plot selection must never scroll it.
+        let (first, end) = page.plot_bounds();
+        let available = |f| self.split.span_at(f)
+            .filter(|span| span.first >= first && span.first >= self.split.floor && span.last < end);
+        if jump {
+            if let Some(span) = self.split.pinned.and_then(available) {
+                page.reveal_plot_row(span.first);
+                ui.ctx().request_repaint();
+            }
         }
         if let Some(f) = read {
             if let Some(rect) = x_slot {
@@ -673,7 +801,7 @@ impl DataAnalysisPanel {
                 );
             }
             if let Some(rect) = row_slot {
-                let label = if let Some(hit) = self.split.span_at(f) {
+                let label = if let Some(hit) = available(f) {
                     let line = if hit.first == hit.last {
                         (hit.first + 1).to_string()
                     } else {
@@ -681,14 +809,14 @@ impl DataAnalysisPanel {
                     };
                     format!("{} {line}", tr("行", "Line"))
                 } else {
-                    tr("历史", "History").into()
+                    tr("已过期", "Expired").into()
                 };
                 ui.painter_at(rect).text(
                     rect.left_center(),
                     Align2::LEFT_CENTER,
                     label,
                     FontId::proportional(12.),
-                    t.text_muted,
+                    if available(f).is_none() { t.warning } else { t.text_muted },
                 );
             }
         }
@@ -725,12 +853,7 @@ impl DataAnalysisPanel {
                 color,
             );
             let name = channel_name(s);
-            let last = s.points.last();
-            let sample = if preview {
-                read.and_then(|f| exact(&s.points, f).map(|v| (f, v)))
-            } else {
-                last.map(|p| (p[0] as usize, p[1]))
-            };
+            let sample = read.and_then(|f| self.split.readout(&s.points, f));
             let raw = sample.map_or_else(|| "—".into(), |(_, v)| format_plain(v));
             let suffix = unit(s);
             let age = sample.is_some_and(|(f, _)| Some(f) != read);
@@ -751,6 +874,10 @@ impl DataAnalysisPanel {
             if age {
                 val.insert(0, '~');
             }
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(("split-card-readout", i)), (sample, val.clone()))
+            });
             let value = painter.text(
                 pos2(u.left() - 5., y),
                 Align2::RIGHT_CENTER,
@@ -772,8 +899,11 @@ impl DataAnalysisPanel {
                 painter.galley(pos2(left, y - galley.size().y * 0.5), galley, fg);
             }
             let detail = sample.map_or_else(
-                || tr("本帧未采样", "Not sampled").into(),
-                |(f, v)| format!("X {f}   {v} {suffix}"),
+                || tr("无可用采样", "No available sample").into(),
+                |(f, v)| {
+                    let origin = if age { tr("最近采样 · ", "Nearest sample · ") } else { "" };
+                    format!("{origin}X {f}   {v} {suffix}")
+                },
             );
             r.on_hover_text(format!(
                 "CH{}   {}\n{}\n{}",
@@ -781,8 +911,8 @@ impl DataAnalysisPanel {
                 s.label,
                 detail,
                 tr(
-                    "点击显示或隐藏 · ~ 表示上次采样",
-                    "Click to toggle · ~ previous sample"
+                    "点击显示或隐藏 · ~ 表示最近采样",
+                    "Click to toggle · ~ nearest sample"
                 )
             ));
         }
@@ -795,7 +925,7 @@ impl DataAnalysisPanel {
         x: Option<usize>,
         range: (f64, f64),
         zh: bool,
-    ) -> (Option<usize>, bool) {
+    ) -> (Option<usize>, bool, bool) {
         let mut tracks: Vec<Vec<usize>> = Vec::new();
         for (i, s) in self.series.iter().enumerate() {
             if self.split.hidden[i] || s.points.is_empty() {
@@ -846,7 +976,7 @@ impl DataAnalysisPanel {
             Sense::click_and_drag(),
         );
         if rect.height() < 48. || rect.width() < 155. {
-            return (x, true);
+            return (x, true, false);
         }
         let graph = Rect::from_min_max(
             rect.min + vec2(if rect.width() < 430. { 68. } else { 79. }, 5.),
@@ -870,7 +1000,7 @@ impl DataAnalysisPanel {
                 font,
                 t.text_muted,
             );
-            return (x, true);
+            return (x, true, false);
         }
         let n = self.frame_count;
         let w = graph.width() as f64;
@@ -915,38 +1045,9 @@ impl DataAnalysisPanel {
             ui.ctx().request_repaint();
         }
         let px = |v: f64| graph.left() + ((v - lo) * w / (hi - lo)) as f32;
-        if pressed {
-            self.split.press = pointer.map(|p| frame_at(p.x, graph, (lo, hi), n));
-        }
-        if r.dragged() {
-            self.split.press = None;
-        }
-        if r.double_clicked() || r.secondary_clicked() {
-            self.split.release();
-            self.split.full = true;
-            ui.ctx().request_repaint();
-        } else if r.clicked() && pointer.is_some() {
-            if let Some(f) = self.split.press.take() {
-                self.split.pin(f);
-                self.split.viewport(n, Some(f));
-                ui.ctx().request_repaint();
-            }
-        }
-        if released {
-            self.split.press = None;
-        }
-        let hover = pointer
-            .filter(|_| !r.dragged())
-            .map(|p| frame_at(p.x, graph, (lo, hi), n));
-        let locked = self.split.selected.is_some() || self.split.pinned.is_some();
-        let read = if locked {
-            self.split.pinned.or(x)
-        } else if self.split.window.is_some() {
-            hover.or_else(|| Some((hi.floor().max(0.) as usize).min(n - 1)))
-        } else {
-            hover.or(x)
-        };
-        let cursor = read.filter(|&f| (lo..=hi).contains(&(f as f64)));
+        // Project only visible channels. Hit testing uses the original points,
+        // never the decimated vertices, even on a multi-million-line file.
+        let mut lanes = Vec::with_capacity(self.series.len());
         let hover_ink = t.accent;
         let grid = t
             .plot_border
@@ -1012,7 +1113,6 @@ impl DataAnalysisPanel {
             );
             let axis_p = paint.with_clip_rect(axis);
             let layer = paint.with_clip_rect(plot);
-            let marks = paint.with_clip_rect(plot.expand2(vec2(4.8, 0.)));
             if k > 0 {
                 paint.hline(rect.x_range(), top, Stroke::new(1.0_f32, t.plot_border));
             }
@@ -1049,7 +1149,7 @@ impl DataAnalysisPanel {
             }
             let mut bounds = self.split.vertical[id].unwrap_or_else(|| {
                 if low.is_finite() {
-                    track_bounds(low, high)
+                    display_bounds(low, high, self.series[id].kind, self.split.detail_scale)
                 } else {
                     (0., 1.)
                 }
@@ -1084,14 +1184,8 @@ impl DataAnalysisPanel {
                 }
             }
             let (a, b) = bounds;
-            let py = |v: f64| {
-                let y = if (b - a).is_finite() {
-                    (b - v) / (b - a)
-                } else {
-                    (b * 0.5 - v * 0.5) / (b * 0.5 - a * 0.5)
-                };
-                plot.top() + y.clamp(-10., 11.) as f32 * plot.height()
-            };
+            let track = Track { plot, low: a, high: b };
+            let py = |v| track.y(v);
             let group_color = if group.len() == 1 {
                 ink(&self.series[id], t)
             } else {
@@ -1218,20 +1312,73 @@ impl DataAnalysisPanel {
                     prev = Some(xx);
                 }
                 draw(&mut path);
-                if let Some(f) = cursor {
-                    if let Some(v) = exact(&s.points, f) {
-                        let point = pos2(px(f as f64), py(v));
-                        if plot.contains(point) {
-                            marks.circle_filled(point, 4.6, t.plot_bg);
-                            marks.circle_filled(point, 3.1, color);
-                            #[cfg(test)]
-                            if self.split.probe.is_none() {
-                                self.split.probe = Some((
-                                    f,
-                                    point,
-                                    self.series.iter().map(|s| exact(&s.points, f)).collect(),
-                                ));
-                            }
+                lanes.push((i, track));
+            }
+        }
+        let hover = pointer.filter(|_| !r.dragged()).map(|p| {
+            let frame = frame_at(p.x, graph, (lo, hi), n);
+            let target = lo + (p.x - graph.left()) as f64 / w * (hi - lo);
+            let mut best = None;
+            for &(i, track) in &lanes {
+                if track.plot.contains(p) {
+                    nearest_trace(&self.split, &self.series[i].points, track, p, target, &px, &mut best);
+                }
+            }
+            best.map_or(frame, |(_, sample)| sample)
+        });
+        let mut clicked = false;
+        if pressed {
+            self.split.press = hover;
+        }
+        if r.dragged() || (!pressed && !released && !ui.input(|i| i.pointer.primary_down())) {
+            self.split.press = None;
+        }
+        if r.double_clicked() || r.secondary_clicked() {
+            self.split.release();
+            self.split.full = true;
+            ui.ctx().request_repaint();
+        } else if r.clicked() && pointer.is_some() {
+            if let Some(f) = self.split.press.take() {
+                clicked = true;
+                self.split.pin(f);
+                self.split.viewport(n, Some(f));
+                ui.ctx().request_repaint();
+            }
+        }
+        if released {
+            self.split.press = None;
+        }
+        let locked = self.split.selected.is_some() || self.split.pinned.is_some();
+        let read = if locked {
+            self.split.pinned.or(x)
+        } else if self.split.window.is_some() {
+            hover.or_else(|| Some((hi.floor().max(0.) as usize).min(n - 1)))
+        } else {
+            hover.or(x)
+        };
+        let cursor = read.filter(|&f| (lo..=hi).contains(&(f as f64)));
+        for (i, track) in lanes {
+            let s = &self.series[i];
+            let plot = track.plot;
+            let color = ink(s, t);
+            let marks = paint.with_clip_rect(plot.expand2(vec2(4.8, 0.)));
+            if let Some(f) = cursor {
+                if let Some((origin, v)) = self.split.readout(&s.points, f) {
+                    let point = pos2(px(origin as f64), track.y(v));
+                    if plot.contains(point) {
+                        marks.circle_filled(point, 4.6, t.plot_bg);
+                        if origin != f {
+                            marks.circle_stroke(point, 3.3, Stroke::new(1.6_f32, color));
+                            continue;
+                        }
+                        marks.circle_filled(point, 3.1, color);
+                        #[cfg(test)]
+                        if self.split.probe.is_none() {
+                            self.split.probe = Some((
+                                f,
+                                point,
+                                self.series.iter().map(|s| exact(&s.points, f)).collect(),
+                            ));
                         }
                     }
                 }
@@ -1264,17 +1411,17 @@ impl DataAnalysisPanel {
                 );
                 paint.text(pos, Align2::CENTER_CENTER, label, font, t.accent_text);
             }
-            if locked && Some(hx) != x {
+            if locked && Some(hx) != read {
                 r.clone().on_hover_ui_at_pointer(|ui| {
                     ui.strong(format!("X {hx}"));
                     for (i, s) in self.series.iter().enumerate() {
                         if !self.split.hidden[i] {
-                            ui.label(format!(
-                                "CH{}  {} {}",
-                                i + 1,
-                                exact(&s.points, hx).map_or_else(|| "—".into(), |v| v.to_string()),
-                                unit(s)
-                            ));
+                            let value = match self.split.readout(&s.points, hx) {
+                                Some((f, v)) if f != hx => format!("~{v} {}  (X {f})", unit(s)),
+                                Some((_, v)) => format!("{v} {}", unit(s)),
+                                None => "—".to_owned(),
+                            };
+                            ui.label(format!("CH{}  {value}", i + 1));
                         }
                     }
                 });
@@ -1283,6 +1430,7 @@ impl DataAnalysisPanel {
         (
             read,
             locked || hover.is_some() || self.split.window.is_some(),
+            clicked,
         )
     }
 }
@@ -1336,6 +1484,72 @@ mod checks {
         assert_eq!(b.series[0].points.len(), 2);
         assert!(!b.split.joins(&b.series[0].points, 0., 1.));
     }
+    #[test]
+    fn nearest_readout_uses_raw_points_in_the_same_acquisition() {
+        let mut split = Split::default();
+        let mut samples = HistoryPoints::default();
+        assert_eq!(split.readout(&samples, 4756), None);
+        samples.push([4750., 0.]);
+        samples.push([4760., 17000.]);
+        for strict in [true, false] {
+            split.strict = strict;
+            for x in [0, 4750, 4755] {
+                assert_eq!(split.readout(&samples, x), Some((4750, 0.)));
+            }
+            for x in [4756, 4760, 6050] {
+                assert_eq!(split.readout(&samples, x), Some((4760, 17000.)));
+            }
+            assert_eq!(exact(&samples, 4756), None);
+        }
+        split.breaks = vec![4752, 4757];
+        assert_eq!(split.readout(&samples, 4751), Some((4750, 0.)));
+        assert_eq!(split.readout(&samples, 4752), None);
+        assert_eq!(split.readout(&samples, 4756), None);
+        assert_eq!(split.readout(&samples, 4757), Some((4760, 17000.)));
+        assert_eq!(samples.len(), 2);
+    }
+    #[test]
+    fn trace_snap_uses_real_samples_and_respects_gaps() {
+        let mut points = HistoryPoints::default();
+        points.push([10., 0.]);
+        points.push([30., 10.]);
+        let track = Track {
+            plot: Rect::from_min_max(pos2(0., 0.), pos2(400., 100.)),
+            low: 0., high: 10.,
+        };
+        let mut split = Split::default();
+        let pick = |s: &Split, y| {
+            let mut best = None;
+            nearest_trace(s, &points, track, pos2(170., y), 17., &|x| x as f32 * 10., &mut best);
+            best.map(|(_, f)| f)
+        };
+        assert_eq!(pick(&split, 65.), Some(10));
+        assert_eq!(pick(&split, 10.), None);
+        split.strict = true;
+        assert_eq!(pick(&split, 65.), None);
+        split.strict = false;
+        split.breaks.push(21);
+        assert_eq!(pick(&split, 65.), None);
+    }
+
+    #[test]
+    fn stable_axes_retain_detail_option_and_real_steps() {
+        for (lo, hi, kind) in [
+            (19830., 19923., DataKind::Voltage),
+            (1386., 1396., DataKind::Current),
+            (-19923., -19830., DataKind::Voltage),
+            (15570., 15570., DataKind::Power),
+        ] {
+            let (a,b) = display_bounds(lo,hi,kind,false);
+            assert!(a <= lo && b >= hi && b - a >= (lo+hi).abs()*0.05);
+            assert_eq!(display_bounds(lo,hi,kind,true), track_bounds(lo,hi));
+        }
+        for (lo,hi) in [(4800., 20200.), (-4800., 4800.), (0., 0.)] {
+            assert_eq!(display_bounds(lo,hi,DataKind::Voltage,false), track_bounds(lo,hi));
+        }
+        assert_eq!(display_bounds(77.,78.,DataKind::Temperature,false),track_bounds(77.,78.));
+    }
+
     #[test]
     fn scale_preserves_sign_and_small_spans() {
         assert_eq!(track_bounds(300., 19300.).0, 0.);

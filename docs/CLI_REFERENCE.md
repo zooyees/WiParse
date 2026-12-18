@@ -230,6 +230,12 @@ Windows PowerShell 示例中的 `--%` 用于把后续带引号的 JSON 直接交
 
 波形页 **DDSSS**：示波器采 VCTX 或 ILTX（线圈电压/电流亦可），加载 ISF 后协议分析选 `DDSSS`，通道指到该曲线。默认 SEQA、无 extension；`--sequence auto` 会试 A–D。可选 `--fop`（Hz，**85 kHz–1.78 MHz**）。波形顶部分四行标注（贴在解码通道上沿，随 Y 轴拖动跟随）：**包名**（如 `CE`）→ **字节** hex → **chip→bit**（`St` / `b0`–`b7` / `P` / `Sp`）→ **chip** 0/1（与扩频序列不一致的 chip 标橙色 `x`；Table 4 门限内 bit 仍解出）。点选数据包可看字段解码。合成检验文件：`docs/examples/ddsss_vctx.isf`（SS / CE / RP8 / CHS / ID）；带误码与更多消息：`docs/examples/ddsss_vctx_errors.isf`（chip `x`、`CHS!` 校验错，`CE P!` 奇偶错）。
 
+### 示波器预览与源文件
+
+- GUI 的 instrument.waveform 返回 accepted，即请求已受理。points 为正整数，省略或 null 时默认 1000，超过 10000 时将上限调至 10000。回执 requested_points 是请求值，points 是生效上限。
+- 在 events.page 找到 instrument.waveform 事件，按 device_id 和 channel 核对。original_points 表示读取的原始点数，returned_points 是实际结果长度，downsampled 表示是否抽稀。抽稀点可能不等距，分桶极值保留原坐标。1 点取首点，2 点取两端，3 点另含相对首点偏差最大的一个内部点。需要完整采样请使用 instrument.waveform_source，并用同一 job_session 和 job_id 查询 instrument.job.get。派生 CSV 在保存时才生成，以成功保存回执为准。
+- 事件历史最多 512 条且合计不超过 8 MiB。单页最多 512 KiB 事件数据。流订阅最多积压 1024 条或 12 MiB。断开后按最后消费的序号恢复，核对 gap、epoch 和 oversized_sequences。不要把空事件页当作采集完成，也不要自动重放状态未知的设备动作。
+
 ## 闭环测试（GUI）
 
 执行器在 `WiParse.exe` 内跑：本地判定 / 宏白名单发送（默认可选 `allow_raw_hex`）/ 证据包落盘。AI 只看 `log brief` 和 `test pack` 摘要。

@@ -891,7 +891,10 @@
               "type": "integer",
               "examples": [
                 1000
-              ]
+              ],
+              "minimum": 1,
+              "default": 1000,
+              "description": "预览上限，超过 10000 按 10000 处理"
             }
           },
           "required": [
@@ -904,7 +907,7 @@
         "params"
       ],
       "title": "instrument.waveform",
-      "description": "采集指定通道波形。device_id、channel、points"
+      "description": "预览指定通道波形。device_id、channel、points 正整数，默认 1000，上限 10000"
     },
     {
       "type": "object",

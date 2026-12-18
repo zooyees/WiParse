@@ -1,7 +1,7 @@
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
@@ -13,13 +13,55 @@ pub struct EventBus {
 struct Inner {
     epoch: std::sync::OnceLock<uuid::Uuid>,
     seq: AtomicU64,
-    subscribers: Mutex<Vec<Sender<String>>>,
-    history: Mutex<VecDeque<(u64, String)>>,
+    subscribers: Mutex<Vec<Subscriber>>,
+    history: Mutex<History>,
 }
 
 const MAX_SUBSCRIBERS: usize = 32;
 const SUBSCRIBER_CAPACITY: usize = 1024;
 const HISTORY_CAPACITY: usize = 512;
+
+const HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const SUBSCRIBER_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Default)]
+struct History {
+    bytes: usize,
+    entries: VecDeque<(u64, Arc<str>)>,
+}
+
+struct Subscriber {
+    tx: Sender<EventLine>,
+    pending: Arc<AtomicUsize>,
+}
+
+// Count a line through the HTTP write, including a stalled socket. Queue
+// rejection, disconnect and normal delivery all release the same reservation.
+#[derive(Debug)]
+pub struct EventLine {
+    text: Arc<str>,
+    pending: Arc<AtomicUsize>,
+}
+impl Drop for EventLine {
+    fn drop(&mut self) { self.pending.fetch_sub(self.text.len(), Ordering::Relaxed); }
+}
+impl std::ops::Deref for EventLine {
+    type Target = str;
+    fn deref(&self) -> &str { &self.text }
+}
+impl std::fmt::Display for EventLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.text) }
+}
+impl Subscriber {
+    fn enqueue(&self, text: Arc<str>) -> bool {
+        // Only one publisher can enqueue at a time under the subscribers lock.
+        if text.len() > SUBSCRIBER_BYTES.saturating_sub(self.pending.load(Ordering::Relaxed)) {
+            return false;
+        }
+        self.pending.fetch_add(text.len(), Ordering::Relaxed);
+        self.tx.try_send(EventLine { text, pending: self.pending.clone() }).is_ok()
+    }
+}
 
 impl EventBus {
     pub fn new() -> Self {
@@ -27,6 +69,10 @@ impl EventBus {
     }
 
     pub fn publish(&self, event_type: &str, data: Value, session_id: Option<String>) {
+        self.publish_payload(event_type, data, session_id);
+    }
+
+    pub(crate) fn publish_payload(&self, event_type: &str, data: impl serde::Serialize, session_id: Option<String>) {
         // A publish and the subscribe replay cut must be ordered together.
         let Ok(mut subs) = self.inner.subscribers.lock() else {
             return;
@@ -40,48 +86,48 @@ impl EventBus {
             data,
         };
         let line = match serde_json::to_string(&envelope) {
-            Ok(s) => s,
+            Ok(s) => Arc::<str>::from(s),
             Err(_) => return,
         };
         if let Ok(mut history) = self.inner.history.lock() {
-            history.push_back((seq, line.clone()));
-            while history.len() > HISTORY_CAPACITY {
-                history.pop_front();
+            // An over-budget entry retains only its sequence as a replay gap.
+            let stored: Arc<str> = if line.len() > HISTORY_BYTES { "".into() } else { line.clone() };
+            history.bytes += stored.len();
+            history.entries.push_back((seq, stored));
+            while history.entries.len() > HISTORY_CAPACITY || history.bytes > HISTORY_BYTES {
+                if let Some((_, old)) = history.entries.pop_front() { history.bytes -= old.len(); }
             }
         }
-        {
-            // A slow subscriber is disconnected when its bounded queue fills.
-            subs.retain(|tx| match tx.try_send(line.clone()) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
-            });
-        }
+        subs.retain(|sub| sub.enqueue(line.clone()));
     }
 
-    pub fn subscribe(&self, since_seq: u64) -> Result<Receiver<String>, &'static str> {
+    pub fn subscribe(&self, since_seq: u64) -> Result<Receiver<EventLine>, &'static str> {
         let (tx, rx) = bounded(SUBSCRIBER_CAPACITY);
+        let subscriber = Subscriber { tx, pending: Arc::default() };
         if let Ok(mut subs) = self.inner.subscribers.lock() {
             if subs.len() >= MAX_SUBSCRIBERS {
                 return Err("too many event subscribers");
             }
             // greet with current seq so clients can sync
             let seq = self.inner.seq.load(Ordering::SeqCst);
-            let (oldest, replay): (Option<u64>, Vec<String>) = self
+            let (oldest, mut replay): (Option<u64>, Vec<Arc<str>>) = self
                 .inner
                 .history
                 .lock()
                 .ok()
                 .map(|h| {
                     (
-                        h.front().map(|x| x.0),
-                        h.iter()
+                        h.entries.front().map(|x| x.0),
+                        h.entries.iter()
                             .filter(|(n, _)| *n > since_seq)
                             .map(|(_, s)| s.clone())
                             .collect(),
                     )
                 })
                 .unwrap_or_default();
-            let gap =
+            let dropped = replay.iter().any(|line| line.is_empty());
+            replay.retain(|line| !line.is_empty());
+            let gap = dropped ||
                 since_seq > 0 && oldest.is_some_and(|first| since_seq.saturating_add(1) < first);
             let hello = json!({
                 "type": "subscribed",
@@ -89,11 +135,11 @@ impl EventBus {
                 "ts": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 "data": { "since_seq": since_seq, "replayed": replay.len(), "gap": gap, "oldest_seq": oldest }
             });
-            let _ = tx.try_send(hello.to_string());
+            if !subscriber.enqueue(hello.to_string().into()) { return Err("subscription unavailable"); }
             for line in replay {
-                let _ = tx.try_send(line);
+                if !subscriber.enqueue(line) { return Err("replay too large"); }
             }
-            subs.push(tx);
+            subs.push(subscriber);
             return Ok(rx);
         }
         Err("event bus unavailable")
@@ -123,21 +169,21 @@ impl EventBus {
             .history
             .lock()
             .map_err(|_| "EVENTS.UNAVAILABLE")?;
-        let newest = h.back().map_or(0, |e| e.0);
+        let newest = h.entries.back().map_or(0, |e| e.0);
         if since > newest {
             return Err("EVENTS.SEQUENCE_RESET: restart with since_seq=0");
         }
-        let oldest = h.front().map(|e| e.0);
+        let oldest = h.entries.front().map(|e| e.0);
         let mut budget = 512 * 1024;
         let mut next = since;
         let mut lines = Vec::new();
         let mut omitted = Vec::new();
-        for (seq, s) in h
+        for (seq, s) in h.entries
             .iter()
             .filter(|(seq, _)| *seq > since)
             .take(limit as usize)
         {
-            if s.len() > 512 * 1024 {
+            if s.is_empty() || s.len() > 512 * 1024 {
                 omitted.push(*seq);
             } else if s.len() > budget {
                 break;
@@ -166,14 +212,14 @@ impl EventBus {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct EventEnvelope {
+struct EventEnvelope<T> {
     #[serde(rename = "type")]
     pub event_type: String,
     pub seq: u64,
     pub ts: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    pub data: Value,
+    pub data: T,
 }
 
 #[cfg(test)]
@@ -237,4 +283,47 @@ fn mcp_event_cursor_replays_without_loss_or_duplicates() {
     assert_eq!(next["gap"], false);
     assert!(bus.page(&json!({"limit":0})).is_err());
     assert!(bus.page(&json!({"since_seq":521})).is_err());
+}
+
+#[test]
+fn scope_preview_slow_readers_share_lines_and_hit_byte_limits() {
+    let bus = EventBus::new();
+    let slow = bus.subscribe(0).unwrap();
+    let fast = bus.subscribe(0).unwrap();
+    slow.recv().unwrap();
+    fast.recv().unwrap();
+    let payload = "x".repeat(470_000);
+    for i in 1..=40 {
+        bus.publish("wave", json!(payload), None);
+        let current = fast.recv().unwrap();
+        if i == 1 {
+            let other = slow.recv().unwrap();
+            assert!(Arc::ptr_eq(&current.text, &other.text));
+        }
+    }
+    let page = bus.page(&json!({"since_seq":1})).unwrap();
+    assert_eq!(page["gap"], true);
+    assert_eq!(page["latest_seq"], 40);
+    let n = slow.len();
+    assert!(n > 0 && n < 38);
+    assert_eq!(slow.try_iter().count(), n);
+    assert!(matches!(slow.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)));
+    let h = bus.inner.history.lock().unwrap();
+    assert!(h.bytes <= HISTORY_BYTES && h.entries.len() < 40);
+    println!("history_bytes={} retained={} slow_queued={} fast=40", h.bytes, h.entries.len(), n);
+}
+
+#[test]
+fn scope_preview_oversized_event_keeps_sequence_and_gap() {
+    let bus = EventBus::new();
+    bus.publish("oversize", json!("x".repeat(HISTORY_BYTES)), None);
+    bus.publish("serial", json!(123), None);
+    let page = bus.page(&json!({})).unwrap();
+    assert_eq!(page["oversized_sequences"], json!([1]));
+    assert_eq!(page["events"][0]["seq"], 2);
+    assert_eq!(page["next_seq"], 2);
+    let rx = bus.subscribe(0).unwrap();
+    let hello: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    assert_eq!(hello["data"]["gap"], true);
+    assert_eq!(hello["data"]["replayed"], 1);
 }

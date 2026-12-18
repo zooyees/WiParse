@@ -108,7 +108,7 @@ pub fn load_waveform_bytes_all(
     load_bytes_with_budget(bytes, hint_ext, default_channel, DEFAULT_AXIS_BYTES)
 }
 
-fn load_bytes_with_budget(bytes: &[u8], hint_ext: &str, default_channel: &str, budget: usize)
+pub fn load_bytes_with_budget(bytes: &[u8], hint_ext: &str, default_channel: &str, budget: usize)
     -> Result<Vec<WaveformTrace>, WaveformFileError> {
     let ext = hint_ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let traces = match ext.as_str() {
@@ -667,7 +667,7 @@ fn estimate_frequency(x: &[f64], y: &[f64], mean: f64) -> (Option<f64>, Option<f
     if x.len() < 4 {
         return (None, None);
     }
-    let mut crossings = Vec::new();
+    let (mut first, mut last, mut count) = (0.0, 0.0, 0usize);
     for i in 1..y.len() {
         let y0 = y[i - 1] - mean;
         let y1 = y[i] - mean;
@@ -678,13 +678,15 @@ fn estimate_frequency(x: &[f64], y: &[f64], mean: f64) -> (Option<f64>, Option<f
             } else {
                 0.0
             };
-            crossings.push(x[i - 1] + frac * (x[i] - x[i - 1]));
+            last = x[i - 1] + frac * (x[i] - x[i - 1]);
+            if count == 0 { first = last; }
+            count += 1;
         }
     }
-    if crossings.len() < 2 {
+    if count < 2 {
         return (None, None);
     }
-    let period = (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f64;
+    let period = (last - first) / (count - 1) as f64;
     if period <= 0.0 || !period.is_finite() {
         return (None, None);
     }

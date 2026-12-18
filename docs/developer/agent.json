@@ -755,7 +755,7 @@
       "method": "events.page",
       "title": "读取有限事件页",
       "input": "since_seq、limit 1–128，续页带 epoch",
-      "returns": "检查 gap，使用 next_seq 续读，代次变化需重新同步",
+      "returns": "检查 gap 和 oversized_sequences，使用 next_seq 续读，代次变化需重新同步。历史最多 512 条或 8 MiB",
       "gui": true,
       "service": false,
       "service_required": false,
@@ -794,7 +794,7 @@
         }
       },
       "result": {
-        "description": "检查 gap，使用 next_seq 续读，代次变化需重新同步",
+        "description": "检查 gap 和 oversized_sequences，使用 next_seq 续读，代次变化需重新同步。历史最多 512 条或 8 MiB",
         "type": "object",
         "properties": {
           "events": {
@@ -1293,9 +1293,9 @@
     },
     {
       "method": "instrument.waveform",
-      "title": "采集指定通道波形",
-      "input": "device_id、channel、points",
-      "returns": "作业回执，等待采集完成",
+      "title": "预览指定通道波形",
+      "input": "device_id、channel、points 正整数，默认 1000，上限 10000",
+      "returns": "accepted 表示受理，events.page 查看 original_points、returned_points 与 downsampled。完整波形用 instrument.waveform_source",
       "gui": true,
       "service": false,
       "service_required": false,
@@ -1331,7 +1331,10 @@
             "type": "integer",
             "examples": [
               1000
-            ]
+            ],
+            "minimum": 1,
+            "default": 1000,
+            "description": "预览上限，超过 10000 按 10000 处理"
           }
         },
         "required": [
@@ -1339,7 +1342,28 @@
         ]
       },
       "result": {
-        "description": "作业回执，等待采集完成"
+        "description": "accepted 表示受理，events.page 查看 original_points、returned_points 与 downsampled。完整波形用 instrument.waveform_source",
+        "type": "object",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "device_id": {
+            "type": "integer"
+          },
+          "channel": {
+            "type": "integer"
+          },
+          "requested_points": {
+            "type": "integer"
+          },
+          "points": {
+            "type": "integer"
+          },
+          "preview": {
+            "type": "boolean"
+          }
+        }
       }
     },
     {

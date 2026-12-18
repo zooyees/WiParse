@@ -60,6 +60,50 @@ impl LogTabPage {
             (self.dropped(), self.dropped() + self.line_count())
         }
     }
+    /// Accept absolute physical rows only. The paused snapshot may have a
+    /// completely different base and length than the current live ring.
+    pub(crate) fn reveal_plot_row(&mut self, absolute: usize) -> bool {
+        let (base, end) = self.plot_bounds();
+        if self.loading || self.is_editing() || !(base..end).contains(&absolute) {
+            return false;
+        }
+        let row = absolute - base;
+        let pane = &mut self.panes[self.selected_pane];
+        pane.resume_tail = false;
+        pane.scroll_pinned = false;
+        pane.scroll_to_master = Some(row);
+        pane.scroll_hold_frames = 0;
+        pane.highlight_master = Some(row);
+        pane.parse_row = None;
+        pane.parse_tip = None;
+        pane.parse_hint.clear();
+        pane.find_jump = None;
+        let idx = pane.find_hits.partition_point(|hit| hit.row < row);
+        pane.find_current = pane.find_hits.get(idx).filter(|hit| hit.row == row).map(|_| idx);
+        if !pane.has_text_selection() {
+            pane.clear_sel();
+        }
+        pane.link.evicted = 0;
+        pane.search_selection.link.reveal = pane.show_search.then_some(absolute);
+        self.auto_scroll = false;
+        true
+    }
+
+    pub(crate) fn resume_plot_follow(&mut self) {
+        if self.live && !self.auto_scroll && self.panes[self.selected_pane].history.is_none() {
+            self.auto_scroll = true;
+            let pane = &mut self.panes[self.selected_pane];
+            pane.resume_tail = true;
+            pane.search_selection.link.reveal = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revealed_row(&self) -> Option<usize> {
+        let pane = &self.panes[self.selected_pane];
+        pane.highlight_master.map(|r| r + self.plot_bounds().0)
+    }
+
     pub(crate) fn plot_rows(
         &self,
         scope: Scope,
@@ -220,6 +264,14 @@ mod tests {
             (rows.at(1), rows.index(8), rows.index(20)),
             (Some(10), None, Some(2))
         );
+        assert!(p.reveal_plot_row(rows.at(1).unwrap()));
+        assert_eq!(p.panes[0].scroll_to_master, Some(3));
+        assert_eq!(p.panes[0].highlight_master, Some(3));
+        assert_eq!(p.panes[0].search_selection.link.reveal, Some(10));
+        assert!(p.panes[0].has_text_selection());
+        assert!(!p.reveal_plot_row(6));
+        assert!(!p.reveal_plot_row(7 + MAX_LIVE_LINES));
+        assert_eq!(p.revealed_row(), Some(10));
         p.panes[0].find_truncated = true;
         assert!(p.plot_rows(Scope::Search, (0, 0), true).is_err());
         p.panes[0].search_selection.anchor = Some(TextCaret { row: 1, col: 0 });

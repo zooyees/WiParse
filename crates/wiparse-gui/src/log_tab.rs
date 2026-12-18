@@ -86,6 +86,8 @@ pub(crate) struct RowClick {
     pub selected:Option<usize>,
     pub pressed:Option<((u64,u64),usize,Pos2)>,
     pub clicked:Option<usize>,
+    pub reveal: Option<usize>,
+    pub evicted: usize,
 }
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SearchSelectionState {
@@ -256,6 +258,8 @@ impl PaneState {
         self.resume_tail = false;
         self.scroll_pinned = true;
         self.scroll_hold_frames = 0;
+        self.link.evicted = 0;
+        self.search_selection.link.reveal = None;
         self.clear_sel();
         self.clear_search_sel();
         self.parse_tip = None;
@@ -316,6 +320,9 @@ impl PaneState {
     fn shift_after_front_eviction(&mut self, evicted: usize) {
         if evicted == 0 || self.history.is_some() {
             return;
+        }
+        if !self.scroll_pinned && self.link.source.is_some() && self.link.selected.is_some() {
+            self.link.evicted = self.link.evicted.saturating_add(evicted);
         }
         let shift_caret = |caret: TextCaret| {
             caret.row.checked_sub(evicted).map(|row| TextCaret {
@@ -1208,7 +1215,7 @@ impl LogTabPage {
     pub(crate) fn link_rows(&mut self,source:Option<(u64,u64)>,selected:Option<usize>){
         for pane in &mut self.panes {
             for link in [&mut pane.link,&mut pane.search_selection.link] {
-                if link.source!=source {link.pressed=None;}
+                if link.source!=source {link.pressed=None;link.reveal=None;link.evicted=0;}
                 link.source=source;
                 link.selected=selected;
                 link.clicked=None;
@@ -1559,9 +1566,9 @@ impl LogTabPage {
         let pane_idx = self.selected_pane.min(self.panes.len().saturating_sub(1));
         if let Some(pane) = self.panes.get(pane_idx) {
             if self.line_count() == 0 { return; }
-            let line = pane
-                .sel_focus
-                .map(|caret| caret.row)
+            let line = pane.highlight_master
+                .filter(|r| pane.link.selected == Some(self.display_base() + r))
+                .or_else(|| pane.sel_focus.map(|caret| caret.row))
                 .or(pane.highlight_master)
                 .or(pane.last_view_row)
                 .unwrap_or(0)

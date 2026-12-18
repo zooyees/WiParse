@@ -164,7 +164,7 @@ impl TabPlot {
         let d = self.local.as_deref().ok_or("PLOT.NO_MATCHING_DATA")?;
         let rows = d.split.rows.as_ref().ok_or("PLOT.MISSING_ROW_MAP")?;
         result["rows"] = json!(rows.len());
-        result["series"]=json!(d.series.iter().enumerate().map(|(i,s)|json!({"index":i,"name":s.label,"unit":s.kind.unit(),"count":s.points.len(),"min":(!s.points.is_empty()).then_some(s.y_min),"max":(!s.points.is_empty()).then_some(s.y_max)})).collect::<Vec<_>>());
+        result["series"]=json!(d.series.iter().enumerate().map(|(i,s)|json!({"index":i,"name":self.fields[i].name,"origin":self.fields[i].origin.label(),"unit":s.kind.unit(),"count":s.points.len(),"min":(!s.points.is_empty()).then_some(s.y_min),"max":(!s.points.is_empty()).then_some(s.y_max)})).collect::<Vec<_>>());
         let off = p["offset"].as_u64().unwrap_or(0) as usize;
         let limit = p["limit"].as_u64().unwrap_or(32) as usize;
         if let Some(channel) = p["channel"].as_u64() {

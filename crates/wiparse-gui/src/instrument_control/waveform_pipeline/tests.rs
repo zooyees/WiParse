@@ -90,7 +90,16 @@ fn secure_multichannel_csv_reports_derivation_and_rejects_partial_conversion() {
         let mut panel = panel();
         panel.handle_event(&egui::Context::default(), event);
         let pending = panel.pending_waveform_save.take().unwrap();
+        assert!(pending.bytes.is_empty(), "do not eagerly allocate a full CSV");
         let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("manual.csv");
+        let saved = save_pending_waveform_source_with_policy(&file, &pending, false);
+        if partial {
+            assert!(saved.is_err() && !file.exists());
+        } else {
+            saved.unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), wiparse_core::waveform_file::waveforms_to_spreadsheet_csv(&pending.traces));
+        }
         let destination = secure_output::Destination::prepare(root.path(), "project-1").unwrap();
         let (save_tx, save_rx) = unbounded();
         save_source(pending, SaveSelection::Secure { destination }, &save_tx);
@@ -102,7 +111,9 @@ fn secure_multichannel_csv_reports_derivation_and_rejects_partial_conversion() {
                     assert!(result.unwrap_err().contains("INCOMPLETE_CHANNELS"));
                     assert!(project_relative.is_none());
                 } else {
-                    assert_eq!(result.unwrap().unwrap()[0].extension().unwrap(), "csv");
+                    let paths = result.unwrap().unwrap();
+                    assert_eq!(paths[0].extension().unwrap(), "csv");
+                    assert_eq!(std::fs::read(&paths[0]).unwrap(), std::fs::read(&file).unwrap());
                     assert!(project_relative.unwrap().starts_with("ai-evidence"));
                 }
             }
@@ -444,6 +455,7 @@ fn waveform_source_processing_is_bounded_and_does_not_block_instrument_commands(
     for id in [1, 2] {
         pipeline
             .try_send(PipelineJob::Preview {
+                original_points: 2,
                 id,
                 trace: WaveformTrace {
                     channel: "CH1".into(),
@@ -457,6 +469,7 @@ fn waveform_source_processing_is_bounded_and_does_not_block_instrument_commands(
     }
     assert!(pipeline
         .try_send(PipelineJob::Preview {
+            original_points: 0,
             id: 3,
             trace: WaveformTrace {
                 channel: "CH1".into(),
@@ -526,4 +539,49 @@ fn waveform_source_million_point_ui_handoff_benchmark() {
         4
     );
     println!("WAVEFORM_BENCH {{\"channels\":4,\"points_per_channel\":{points},\"old_ui_work_ms\":{old_ms:.3},\"new_ui_handoff_ms\":{new_ms:.3},\"sample_buffers_shared\":true}}");
+}
+
+#[test]
+fn scope_preview_manual_export_preserved_event_fits_mcp_page() {
+    let n = 1_000_000;
+    let trace = WaveformTrace {
+        channel: "CH1".into(), x_unit: "s".into(), y_unit: "V".into(),
+        x: (0..n).map(|i| i as f64 * 0.0000000137).collect::<Vec<_>>().into(),
+        y: (0..n).map(|i| (i as f64).sin()).collect::<Vec<_>>().into(),
+    };
+    let event = preview_event(7, trace, n).unwrap();
+    let bus = crate::backend::EventBus::new();
+    let rx = bus.subscribe(0).unwrap();
+    rx.recv().unwrap();
+    publish_instrument_event(&bus, &event, "offline");
+    let line = rx.recv().unwrap();
+    let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(line.len() <= 512 * 1024);
+    let data = &msg["data"];
+    assert_eq!(data["device_id"], 7);
+    assert_eq!(data["original_points"], n);
+    assert_eq!(data["returned_points"], 10000);
+    assert_eq!(data["x"].as_array().unwrap().len(), 10000);
+    assert_eq!(data["y"].as_array().unwrap().len(), 10000);
+    assert_eq!(data["downsampled"], true);
+    assert!(matches!(event, Event::Waveform {trace, ..} if trace.x.len()==n));
+    println!("manual_points={n} event_bytes={} returned=10000", line.len());
+}
+
+#[test]
+fn scope_preview_validates_legacy_defaults_and_excludes_source() {
+    use serde_json::json;
+    for p in [json!({}),json!({"points":null})] {
+        assert_eq!(preview_points(&p), Ok((1000, 1000)));
+    }
+    for n in [json!(-1), json!(0), json!(1.2), json!("100")] {
+        assert!(preview_points(&json!({"points":n})).is_err());
+    }
+    assert_eq!(preview_points(&json!({"points":u64::MAX})), Ok((u64::MAX,10000)));
+    let mut p = panel();
+    assert!(!p.api_waveform(&json!({"device_id":1,"channel":1})).ok);
+    p.waveform_source_job = None;
+    p.admission.previews.insert(1);
+    assert!(!p.api_waveform_source(&json!({"device_id":1})).ok);
+    assert!(p.waveform_source_job.is_none());
 }

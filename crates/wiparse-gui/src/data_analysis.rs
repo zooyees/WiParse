@@ -1239,14 +1239,20 @@ impl DataAnalysisPanel {
             if s.points.is_empty() {
                 continue;
             }
-            let val = if let Some(x) = cursor_x {
-                if live && x >= -0.5 {live_split::exact(&s.points,x.round() as usize)} else if live {None} else {value_at_x(&s.points, x)}
-            } else {
-                s.points.last().map(|p| p[1])
-            };
-            let text = match val {
-                Some(v) => format!("{}{}", format_plain(v), s.unit_override.as_deref().unwrap_or(s.kind.unit())),
-                None => "—".into(),
+            let unit = s.unit_override.as_deref().unwrap_or(s.kind.unit());
+            let text = match cursor_x {
+                Some(x) if live => {
+                    let f = x.round() as usize;
+                    match self.split.readout(&s.points, f).filter(|_| x >= -0.5 && f < self.frame_count) {
+                        Some((origin, v)) => {
+                            let mark = if origin == f { "" } else { "~" };
+                            format!("{mark}{}{unit}", format_plain(v))
+                        }
+                        None => "—".into(),
+                    }
+                }
+                Some(x) => value_at_x(&s.points, x).map_or_else(|| "—".into(), |v| format!("{}{unit}", format_plain(v))),
+                None => format!("{}{unit}", format_plain(s.points.last().unwrap()[1])),
             };
             let label = if s.label.is_empty() { format!("{}",i+1) } else { s.label.strip_prefix("key:").unwrap_or(&s.label).to_string() };
             rows.push((i, ui_theme::readable_on(s.color,tokens.surface_bg), label, text));

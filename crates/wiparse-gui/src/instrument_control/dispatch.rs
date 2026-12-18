@@ -332,14 +332,15 @@ impl InstrumentControlPanel {
                     {
                         return Err("Unsupported waveform channel".into());
                     }
-                    if a.pipeline_down || a.previews.contains(&id) {
+                    if a.pipeline_down || !a.previews.is_empty()
+                        || self.busy_device.is_some() || self.waveform_source_job.is_some() {
                         return Err("Waveform pipeline offline or busy".into());
                     }
                     preview = Some(id);
                 }
                 Job::Capture { job_id, .. } | Job::WaveformSource { job_id, .. } => {
                     let shot = matches!(j, Job::Capture { .. });
-                    if self.busy_device.is_some() || self.waveform_source_job.is_some() {
+                    if self.busy_device.is_some() || self.waveform_source_job.is_some() || !a.previews.is_empty() {
                         return Err("采集中 / Capture pending".into());
                     }
                     if shot && !d.capabilities.screenshot

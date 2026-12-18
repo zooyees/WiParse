@@ -103,3 +103,14 @@ fn optional_timeout_and_unsupported_attribute_do_not_latch_disconnect() {
         assert!(!instrument.connection_lost());
     }
 }
+
+#[test]
+fn scope_preview_incomplete_transfer_is_not_a_shorter_success() {
+    let mut reads = vec![(VI_SUCCESS, b"#21012345".to_vec())];
+    reads.extend((0..8).map(|_| (VI_ERROR_TMO, Vec::new())));
+    let instrument = fixture(reads);
+    assert!(instrument.read_raw().unwrap_err().to_string().contains("incomplete IEEE"));
+    let complete = fixture(vec![(VI_SUCCESS, b"#21012345".to_vec()), (VI_SUCCESS, b"67890".to_vec())]);
+    assert_eq!(complete.read_raw().unwrap(), b"#2101234567890");
+    assert!(complete.read_bytes(usize::MAX).is_err());
+}

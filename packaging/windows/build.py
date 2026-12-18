@@ -16,7 +16,7 @@ parser.add_argument(
 parser.add_argument("output", type=Path, help="Fresh setup EXE under dist")
 args = parser.parse_args()
 src = Path(__file__).resolve().parent
-work = r / "target/setup-128"
+work = r / "target/setup-128-scope"
 work.mkdir(parents=True, exist_ok=True)
 archive = args.archive.resolve()
 output = args.output.resolve()

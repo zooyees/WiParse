@@ -1460,35 +1460,56 @@ impl InstrumentDevice {
         channel: u8,
         density: ScopeWaveformDensity,
     ) -> Result<WaveformTrace, InstrumentError> {
+        self.read_scope_waveform_inner(channel, density, None).map(|(trace, _)| trace)
+    }
+
+    /// Preserve the full acquisition interval. Limit expansion into f64 arrays,
+    /// not the hardware STOP index (which would crop the end of the capture).
+    pub fn read_scope_preview(&mut self, channel: u8, points: usize)
+        -> Result<(WaveformTrace, usize), InstrumentError>
+    {
+        if !(1..=MAX_PREVIEW_POINTS).contains(&points) {
+            return Err(InstrumentError::Unsupported("invalid waveform preview size".into()));
+        }
+        self.read_scope_waveform_inner(channel, ScopeWaveformDensity::Source, Some(points))
+    }
+
+    fn read_scope_waveform_inner(
+        &mut self,
+        channel: u8,
+        density: ScopeWaveformDensity,
+        limit: Option<usize>,
+    ) -> Result<(WaveformTrace, usize), InstrumentError> {
         self.require(InstrumentKind::Oscilloscope, "waveform")?;
         let channel = channel.clamp(1, 8);
         if self.vendor_is("TEKTRONIX") {
-            return self.read_tek_screen_waveform(channel);
+            return self.read_tek_screen_waveform(channel, limit);
         }
         if self.is_keysight_family() {
-            return self.read_keysight_waveform(channel, density);
+            return self.read_keysight_waveform(channel, density, limit);
         }
         if self.is_rigol_siglent_family() {
-            return self.read_rigol_waveform(channel, density);
+            return self.read_rigol_waveform(channel, density, limit);
         }
-        if let Ok(t) = self.read_keysight_waveform(channel, density) {
-            if !t.x.is_empty() {
+        if let Ok(t) = self.read_keysight_waveform(channel, density, limit) {
+            if !t.0.x.is_empty() {
                 return Ok(t);
             }
         }
-        if let Ok(t) = self.read_rigol_waveform(channel, density) {
-            if !t.x.is_empty() {
+        if let Ok(t) = self.read_rigol_waveform(channel, density, limit) {
+            if !t.0.x.is_empty() {
                 return Ok(t);
             }
         }
-        self.read_tek_screen_waveform(channel)
+        self.read_tek_screen_waveform(channel, limit)
     }
 
     fn read_rigol_waveform(
         &mut self,
         channel: u8,
         density: ScopeWaveformDensity,
-    ) -> Result<WaveformTrace, InstrumentError> {
+        limit: Option<usize>,
+    ) -> Result<(WaveformTrace, usize), InstrumentError> {
         let points = self.prepare_rigol_waveform(channel, density)?;
         let _ = self.session.write(":WAV:STAR 1");
         let _ = self.session.write(&format!(":WAV:STOP {points}"));
@@ -1508,7 +1529,7 @@ impl InstrumentDevice {
         let raw = self.session.read_raw()?;
         let data = parse_ieee_block(&raw);
         decode_scope_bytes(
-            data,
+            data, limit,
             channel,
             xincr,
             xzero,
@@ -1560,7 +1581,8 @@ impl InstrumentDevice {
         &mut self,
         channel: u8,
         density: ScopeWaveformDensity,
-    ) -> Result<WaveformTrace, InstrumentError> {
+        limit: Option<usize>,
+    ) -> Result<(WaveformTrace, usize), InstrumentError> {
         self.prepare_keysight_waveform(channel, density)?;
         let (points, xincr, xzero, xref, ymult, yoff, yzero) =
             if let Ok(pre) = self.session.query(":WAVeform:PREamble?") {
@@ -1578,7 +1600,7 @@ impl InstrumentDevice {
         let raw = self.session.read_raw()?;
         let data = parse_ieee_block(&raw);
         decode_scope_bytes(
-            data,
+            data, limit,
             channel,
             xincr,
             xzero,
@@ -1621,7 +1643,8 @@ impl InstrumentDevice {
     fn read_tek_screen_waveform(
         &mut self,
         channel: u8,
-    ) -> Result<WaveformTrace, InstrumentError> {
+        limit: Option<usize>,
+    ) -> Result<(WaveformTrace, usize), InstrumentError> {
         self.with_tek_stable_capture(|dev| {
             dev.session.write("DATa:ENCdg RIBINARY")?;
             dev.session.write("DATa:WIDth 1")?;
@@ -1642,7 +1665,7 @@ impl InstrumentDevice {
                 ));
             }
             decode_scope_bytes(
-                data,
+                data, limit,
                 channel,
                 xincr,
                 xzero,
@@ -2383,6 +2406,14 @@ impl InstrumentDevice {
                         curve.len()
                     )));
                 }
+                // DATa:WIDth is one byte. A driver ignoring STARt/STOP can
+                // otherwise append a full record for every chunk, unbounded.
+                let max_bytes = (e - s + 1).saturating_mul(if pt_fmt.to_ascii_uppercase().contains("ENV") { 2 } else { 1 });
+                if payload.len() > max_bytes {
+                    return Err(InstrumentError::Unsupported(format!(
+                        "CURVe {s}..{e} exceeded requested window ({} > {max_bytes} bytes)", payload.len()
+                    )));
+                }
                 Ok(payload.to_vec())
             };
 
@@ -2454,7 +2485,7 @@ impl InstrumentDevice {
             }
 
             // If scope still reports ENV (mode change ignored), collapse min/max pairs.
-            let samples = collapse_tek_env_curve_bytes(&samples, &pt_fmt);
+            let samples = collapse_tek_env_curve_bytes(samples, &pt_fmt);
             let n = samples.len();
             let preamble = patch_wfmp_nr_pt(&preamble, n);
             let preamble = patch_wfmp_pt_fmt_y(&preamble);
@@ -3064,8 +3095,62 @@ fn scale_scope_y(kind: YScaleKind, code: f64, ymult: f64, yoff: f64, yzero: f64)
     }
 }
 
+/// Fits two double arrays in a 512 KiB event page even for long exponents.
+pub const MAX_PREVIEW_POINTS: usize = 10_000;
+
+// Keep endpoints and actual extrema in chronological order. No index vector
+// proportional to record length, no averaging or fabricated sample positions.
+fn select_preview(len: usize, n: usize, value: impl Fn(usize) -> f64, mut emit: impl FnMut(usize)) {
+    if len <= n {
+        (0..len).for_each(emit);
+        return;
+    }
+    if n == 0 { return; }
+    emit(0);
+    if n == 1 { return; }
+    let bins = (n - 2) / 2;
+    if n == 3 {
+        let first = value(0);
+        let mut peak = 1;
+        for i in 2..len - 1 {
+            if (value(i) - first).abs() > (value(peak) - first).abs() { peak = i; }
+        }
+        emit(peak);
+    }
+    for bin in 0..bins {
+        let start = 1 + (len - 2) * bin / bins;
+        let end = 1 + (len - 2) * (bin + 1) / bins;
+        let (mut lo, mut hi) = (start, start);
+        let (mut min, mut max) = (value(start), value(start));
+        for i in start + 1..end {
+            let y = value(i);
+            if y < min { lo = i; min = y; }
+            if y >= max { hi = i; max = y; }
+        }
+        emit(lo.min(hi));
+        if hi != lo { emit(lo.max(hi)); }
+    }
+    emit(len - 1);
+}
+
+impl WaveformTrace {
+    /// Bound the event copy even when the user opened a full manual trace for CSV.
+    pub fn event_preview(&self) -> Self {
+        let len = self.x.len().min(self.y.len());
+        if self.x.len().max(self.y.len()) <= MAX_PREVIEW_POINTS { return self.clone(); }
+        let mut x = Vec::with_capacity(MAX_PREVIEW_POINTS);
+        let mut y = Vec::with_capacity(MAX_PREVIEW_POINTS);
+        select_preview(len, MAX_PREVIEW_POINTS, |i| self.y[i], |i| {
+            x.push(self.x[i]);
+            y.push(self.y[i]);
+        });
+        Self { x: x.into(), y: y.into(), ..self.clone() }
+    }
+}
+
 fn decode_scope_bytes(
     data: &[u8],
+    limit: Option<usize>,
     channel: u8,
     xincr: f64,
     xzero: f64,
@@ -3077,28 +3162,33 @@ fn decode_scope_bytes(
     y_scale: YScaleKind,
     x_unit: &str,
     y_unit: &str,
-) -> Result<WaveformTrace, InstrumentError> {
+) -> Result<(WaveformTrace, usize), InstrumentError> {
     if data.is_empty() {
         return Err(InstrumentError::Unsupported("empty waveform block".into()));
     }
-    let mut x = Vec::with_capacity(data.len());
-    let mut y = Vec::with_capacity(data.len());
-    for (index, byte) in data.iter().copied().enumerate() {
-        let code = if signed {
-            (byte as i8) as f64
-        } else {
-            byte as f64
-        };
-        x.push(xzero + (index as f64 - pt_off) * xincr);
-        y.push(scale_scope_y(y_scale, code, ymult, yoff, yzero));
+    let n = data.len().min(limit.unwrap_or(data.len()));
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    for axis in [&mut x, &mut y] {
+        axis.try_reserve_exact(n).map_err(|_| InstrumentError::Unsupported(
+            "not enough memory for waveform axes".into()))?;
     }
-    Ok(WaveformTrace {
+    let value = |index: usize| {
+        let byte = data[index];
+        let code = if signed { (byte as i8) as f64 } else { byte as f64 };
+        scale_scope_y(y_scale, code, ymult, yoff, yzero)
+    };
+    select_preview(data.len(), n, value, |index| {
+        x.push(xzero + (index as f64 - pt_off) * xincr);
+        y.push(value(index));
+    });
+    Ok((WaveformTrace {
         channel: format!("CH{channel}"),
         x: x.into(),
         y: y.into(),
         x_unit: normalize_wave_unit(x_unit, "s"),
         y_unit: normalize_wave_unit(y_unit, "V"),
-    })
+    }, data.len()))
 }
 
 /// Strip quotes / NULs from instrument unit strings (`"A"`, `A\0…`, `Amps` → `A`).
@@ -3305,25 +3395,21 @@ fn tek_waveform_source_bytes_ok(bytes: &[u8], ext: &str) -> bool {
 }
 
 /// Collapse Tek ENV (min/max pair) CURVe bytes into midpoints for Y-format ISF.
-fn collapse_tek_env_curve_bytes(samples: &[u8], pt_fmt: &str) -> Vec<u8> {
+fn collapse_tek_env_curve_bytes(mut samples: Vec<u8>, pt_fmt: &str) -> Vec<u8> {
     // Only true Envelope point format (min/max pairs). Do not treat "PEAK" or
     // substring false-positives as ENV — that zig-zag halves points and looks distorted.
     let fmt = pt_fmt.to_ascii_uppercase();
     let is_env = fmt == "ENV" || fmt.ends_with(" ENV") || fmt.contains("PT_FMT ENV");
-    if !is_env || samples.len() < 2 {
-        return samples.to_vec();
+    if is_env {
+        let pairs = samples.len() / 2;
+        for i in 0..pairs {
+            let a = samples[2 * i] as i8 as i16;
+            let b = samples[2 * i + 1] as i8 as i16;
+            samples[i] = ((a + b) / 2) as i8 as u8;
+        }
+        if pairs > 0 { samples.truncate(pairs); }
     }
-    let mut out = Vec::with_capacity(samples.len() / 2);
-    for pair in samples.chunks_exact(2) {
-        let a = pair[0] as i8 as i16;
-        let b = pair[1] as i8 as i16;
-        out.push(((a + b) / 2) as i8 as u8);
-    }
-    if out.is_empty() {
-        samples.to_vec()
-    } else {
-        out
-    }
+    samples
 }
 
 fn patch_wfmp_pt_fmt_y(preamble: &str) -> String {
@@ -3901,5 +3987,53 @@ mod tests {
             humanize_scope_reading_text("48.2", ScopeMeasType::DutyCycle),
             "48.2 %"
         );
+    }
+}
+
+#[cfg(test)]
+mod scope_preview_tests {
+    use super::*;
+
+    #[test]
+    fn scope_preview_large_capture_preserves_spikes_and_positions() {
+        let mut raw = vec![0u8; 10_000_000];
+        raw[12345] = 127;
+        raw[12346] = 128;
+        let started = std::time::Instant::now();
+        let (trace, total) = decode_scope_bytes(&raw, Some(1000), 1, 0.5, 4., 2.,
+            -2., 0., 0., true, YScaleKind::Tek, "s", "V").unwrap();
+        assert_eq!(total, raw.len());
+        assert_eq!(trace.x.len(), 1000);
+        assert_eq!(trace.x[0], 3.);
+        assert_eq!(*trace.x.last().unwrap(), 5_000_002.5);
+        let i = trace.y.iter().position(|&v| v == -254.).unwrap();
+        assert_eq!(trace.y[i+1], 256.);
+        assert_eq!(trace.x[i], 6175.5);
+        assert!(trace.x.windows(2).all(|p| p[0] < p[1]));
+        println!("raw={} returned={} axis_bytes={} elapsed_ms={}", total, trace.x.len(),
+            trace.x.len()*16, started.elapsed().as_millis());
+    }
+
+    #[test]
+    fn scope_preview_env_only_collapses_true_pairs() {
+        let raw = vec![255, 3, 254, 6];
+        assert_eq!(collapse_tek_env_curve_bytes(raw.clone(), "Y"), raw);
+        assert_eq!(collapse_tek_env_curve_bytes(raw.clone(), "PEAK"), raw);
+        assert_eq!(collapse_tek_env_curve_bytes(raw, "ENV"), [1, 2]);
+    }
+
+    #[test]
+    fn scope_preview_bounds_small_flat_odd_and_full_records() {
+        for len in 1..100 {
+            for n in 1..=len+2 {
+                let mut indices = vec![];
+                select_preview(len, n, |_| 1., |i| indices.push(i));
+                assert!(indices.len() <= n && indices.len() <= len);
+                assert_eq!(indices[0], 0);
+                if n > 1 { assert_eq!(*indices.last().unwrap(), len - 1); }
+                assert!(indices.windows(2).all(|p| p[0] < p[1]));
+                if n >= len { assert_eq!(indices.len(), len); }
+            }
+        }
     }
 }

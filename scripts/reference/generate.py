@@ -36,6 +36,7 @@ DETAIL = {
     "convert.radix": {"value": "s", "source_base": "i", "target_base": "i"},
     "wave.session": {"points": "a", "offset": "i", "next_offset": "?", "complete": "b"},
     "parse.file": {"lines_read": "i", "next_offset": "?"},
+    "instrument.waveform": {"accepted": "b", "device_id": "i", "channel": "i", "requested_points": "i", "points": "i", "preview": "b"},
     "instrument.job.get": {"state": "s", "job_id": "i", "ok": "b"},
     "job.list": {"jobs": "a", "next": "?"},
     "device.lease.acquire": {"resource": "s", "ttl_s": "i", "lease_token": "s"},
@@ -122,6 +123,8 @@ def schema(name, fields, examples):
         )
         result["if"] = {"properties": {"scope": {"const": "range"}}}
         result["then"] = {"required": ["first_line", "last_line"]}
+    if name == "instrument.waveform":
+        props["points"].update(minimum=1, default=1000, description="预览上限，超过 10000 按 10000 处理")
     if name == "device.lease.acquire":
         props["ttl_s"].update(minimum=1, maximum=3600)
     if name in (

@@ -12,11 +12,48 @@ use wiparse_core::extract::FieldCatalog;
 const POINT_LIMIT: usize = 8_000_000;
 const SAMPLE_BYTES: usize = 512 * 1024;
 
+// A field name alone is ambiguous in mixed wireless charging logs. Keep the
+// chosen source on each auto field across live batches. Explicit selectors
+// continue to match every record unless the user chooses a source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Origin {
+    #[default]
+    All,
+    Ask,
+    Fsk,
+    Power,
+}
+impl Origin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Ask => "ASK",
+            Self::Fsk => "FSK",
+            Self::Power => "Ptx/Prx",
+        }
+    }
+    fn of(line: &str) -> Self {
+        use std::sync::LazyLock;
+        static FRAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"(?i)(?:^|[^a-z0-9_])(?:(ASK|FSK)(?:[ \t]+(?:0x)?[0-9a-f]{1,2}){2}(?:[ \t,]|$)|(?:Ptx|Prx)[ \t]*[:=][ \t]*[+\-]?[0-9])").unwrap()
+        });
+        match FRAME.captures(line) {
+            None => Self::All,
+            Some(c) => match c.get(1) {
+                Some(m) if m.as_str().eq_ignore_ascii_case("ASK") => Self::Ask,
+                Some(_) => Self::Fsk,
+                None => Self::Power,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Field {
     name: String,
     rule: String,
     kind: DataKind,
+    origin: Origin,
 }
 impl Field {
     fn detected(name: &str, rule: &str) -> Self {
@@ -26,7 +63,7 @@ impl Field {
             | "voltage" | "电压" => DataKind::Voltage,
             "iin" | "iout" | "ipa" | "ibus" | "ibat" | "ibrg" | "icoil" | "i" | "ma"
             | "current" | "电流" => DataKind::Current,
-            "power" | "pwr" | "pout" | "pin" | "ppa" | "mw" | "p" | "功率" => DataKind::Power,
+            "ptx" | "prx" | "ploss" | "power" | "pwr" | "pout" | "pin" | "ppa" | "mw" | "p" | "功率" => DataKind::Power,
             "temp" | "temperature" | "tcoil" | "tempe" | "温度" => DataKind::Temperature,
             "freq" | "frequency" | "hz" | "频率" => DataKind::Frequency,
             _ => DataKind::Scalar,
@@ -35,6 +72,14 @@ impl Field {
             name: name.into(),
             rule: rule.into(),
             kind,
+            origin: Origin::All,
+        }
+    }
+    fn display(&self) -> String {
+        if self.origin == Origin::All {
+            self.name.clone()
+        } else {
+            format!("{} · {}", self.name, self.origin.label())
         }
     }
 }
@@ -66,6 +111,63 @@ impl Drop for Job {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+fn automatic_fields(text: &str, catalog: &FieldCatalog) -> Vec<Field> {
+    // Inspect only the bounded discovery sample. Do not use numeric magnitude
+    // to identify the record: an actual transient must remain in the trace.
+    let mut sources = std::collections::HashMap::<&str, [usize; 3]>::new();
+    let mut packet = false;
+    for line in text.lines() {
+        let source = Origin::of(line);
+        let slot = match source {
+            Origin::Ask => 0,
+            Origin::Fsk => 1,
+            Origin::Power => 2,
+            Origin::All => continue,
+        };
+        packet |= slot < 2;
+        static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?:^|[^\p{L}\p{N}_])([\p{L}_][\p{L}\p{N}_.-]*)(?:[ \t]*[:=][ \t]*|[ \t]+)[+-]?(?:[0-9]|\.[0-9])").unwrap()
+        });
+        for m in NAMED.captures_iter(line) {
+            sources.entry(m.get(1).unwrap().as_str()).or_default()[slot] += 1;
+        }
+    }
+    let mut fields = Vec::new();
+    for (name, rule) in &catalog.fields {
+        let mut f = Field::detected(name, rule);
+        if packet && matches!(rule.to_ascii_uppercase().as_str(), "KEY:ASK" | "KEY:FSK" | "KEY:CE" | "KEY:CH") {
+            // Leave the selector in the picker, just skip it for auto plotting.
+            continue;
+        }
+        if let Some(counts) = rule.strip_prefix("key:").and_then(|key| sources.get(key)) {
+            if f.kind != DataKind::Scalar {
+                f.origin = if counts[0] >= counts[1] && counts[0] > 0 {
+                    Origin::Ask
+                } else if counts[1] > 0 {
+                    Origin::Fsk
+                } else if matches!(name.to_ascii_lowercase().as_str(), "vcoil" | "icoil") {
+                    Origin::Power
+                } else {
+                    Origin::All
+                };
+            }
+        }
+        fields.push(f);
+    }
+    if packet && fields.iter().any(|f| f.kind != DataKind::Scalar) {
+        // A packet payload may contain tokens such as "ebcf 12". Keep raw
+        // fields selectable, but don't use them to fill spare plot lanes.
+        fields.retain(|f| f.kind != DataKind::Scalar);
+        fields.sort_by_key(|f| match f.origin {
+            Origin::Ask | Origin::Fsk => 0,
+            _ if f.kind == DataKind::Power => 1,
+            _ => 2,
+        });
+    }
+    fields.truncate(MAX_SERIES);
+    fields
 }
 
 fn scan(
@@ -124,23 +226,23 @@ fn scan(
             .fields
             .sort_by_key(|(label, rule)| Field::detected(label, rule).kind == DataKind::Scalar);
         if fields.is_empty() && mode != Mode::Catalog {
-            fields = detected
-                .fields
-                .iter()
-                .take(MAX_SERIES)
-                .map(|(a, b)| Field::detected(a, b))
-                .collect();
+            fields = automatic_fields(&text, &detected);
         }
         catalog = Some(detected);
     }
     let mut channels: Vec<_> = fields.iter().map(|_| Channel::default()).collect();
     if mode != Mode::Catalog && !fields.is_empty() {
         let rules = compile_filters(&fields.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>())?;
+        let scoped = fields.iter().any(|f| f.origin != Origin::All);
         let mut points = 0;
         for x in 0..input.rows.len() {
             let line = row(x)?;
             let record = Record::new(&line);
+            let origin = if scoped { Origin::of(&line) } else { Origin::All };
             for ((s, field), selector) in channels.iter_mut().zip(&fields).zip(&rules) {
+                if field.origin != Origin::All && field.origin != origin {
+                    continue;
+                }
                 if let Some(y) = sample_value(selector.as_ref(), &record, &line, field.kind)
                     .filter(|v| v.is_finite())
                 {
@@ -236,8 +338,9 @@ impl TabPlot {
         let d = self.local.as_deref().unwrap_or(main);
         let id = page.ai_view_id();
         let row =
-            if self.key.is_some_and(|k| k.0 == id) && (self.local.is_some() || self.using_main()) {
-                d.split_row()
+            if self.key.is_some_and(|k| (k.0, k.1) == page.plot_key()) && (self.local.is_some() || self.using_main()) {
+                let (base, end) = page.plot_bounds();
+                d.split_row().filter(|r| (base..end).contains(r))
             } else {
                 None
             };
@@ -393,6 +496,7 @@ impl TabPlot {
                 }
                 s.points.seal();
             }
+            d.invalidate_lod();
             d.live_cursor = output.rows.end;
             d.frame_count += output.rows.len();
             if let Some(r) = &mut d.split.rows {
@@ -411,7 +515,7 @@ impl TabPlot {
         }
         d.ensure_series_shells(lang);
         for ((s, c), f) in d.series.iter_mut().zip(output.channels).zip(&output.fields) {
-            s.label = f.name.clone();
+            s.label = f.display();
             s.points = c.points;
             s.y_min = c.min;
             s.y_max = c.max;
@@ -478,7 +582,7 @@ impl TabPlot {
         let mut apply = false;
         let mut reset = false;
         let h = (ctx.screen_rect().height() - 330.).clamp(112., 330.);
-        let width = (ctx.screen_rect().width() - 48.).clamp(244., 420.);
+        let width = (ctx.screen_rect().width() - 48.).clamp(244., 460.);
         egui::Window::new(tr("选择绘图数据", "Select plot data"))
             .id(egui::Id::new("serial-select-data"))
             .open(&mut open)
@@ -570,6 +674,7 @@ impl TabPlot {
                 }
                 let mut change = None;
                 let mut unit_change = None;
+                let mut origin_change = None;
                 egui::ScrollArea::vertical()
                     .id_salt("choices")
                     .auto_shrink([false, true])
@@ -604,7 +709,7 @@ impl TabPlot {
                                         let name_response = ui
                                             .allocate_ui_with_layout(
                                                 egui::vec2(
-                                                    (ui.available_width() - 98.).max(56.),
+                                                    (ui.available_width() - if checked { 184. } else { 8. }).max(44.),
                                                     25.,
                                                 ),
                                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -623,6 +728,25 @@ impl TabPlot {
                                             change = Some((index, Field::detected(name, rule)));
                                         }
                                         if let Some(n) = index {
+                                            let mut origin = self.draft[n].origin;
+                                            let label = |o: Origin| if o == Origin::All { tr("全来源", "All") } else { o.label() };
+                                            let source_button = egui::ComboBox::from_id_salt("origin")
+                                                .width(76.)
+                                                .selected_text(label(origin))
+                                                .show_ui(ui, |ui| {
+                                                    for o in [Origin::All, Origin::Ask, Origin::Fsk, Origin::Power] {
+                                                        let option = ui.selectable_value(&mut origin, o, label(o));
+                                                        #[cfg(test)]
+                                                        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("plot-origin", n, o.label())), option.rect));
+                                                        let _ = option;
+                                                    }
+                                                });
+                                            #[cfg(test)]
+                                            ctx.data_mut(|d| d.insert_temp(egui::Id::new(("plot-origin-picker", n)), source_button.response.rect));
+                                            let _ = source_button;
+                                            if origin != self.draft[n].origin {
+                                                origin_change = Some((n, origin));
+                                            }
                                             let mut kind = self.draft[n].kind;
                                             egui::ComboBox::from_id_salt("unit")
                                                 .width(77.)
@@ -648,6 +772,9 @@ impl TabPlot {
                             });
                         }
                     });
+                if let Some((i, origin)) = origin_change {
+                    self.draft[i].origin = origin;
+                }
                 if let Some((i, k)) = unit_change {
                     self.draft[i].kind = k;
                 }
@@ -684,8 +811,8 @@ impl TabPlot {
                     }
                 });
                 ui.small(tr(
-                    "抽样识别，绘制时读取所选范围。请核对单位，— 为原值。",
-                    "Sampled suggestions. Plots read the chosen range. Check units (— = raw).",
+                    "同名字段可选报文来源。全来源保留全部匹配行。— 为原值。",
+                    "Choose a source per field. All includes every matching row. — = raw.",
                 ));
                 if !self.error.is_empty() {
                     ui.colored_label(t.warning, &self.error);
@@ -744,7 +871,7 @@ impl TabPlot {
         ui: &mut egui::Ui,
         lang: Lang,
         t: &Tokens,
-        page: &LogTabPage,
+        page: &mut LogTabPage,
         main: &mut DataAnalysisPanel,
         primary: bool,
         source: (u64, usize),
@@ -806,6 +933,7 @@ impl TabPlot {
                 .map(|(s, k)| Field {
                     name: s.trim().trim_start_matches("key:").into(),
                     rule: s.trim().to_owned(),
+                    origin: Origin::All,
                     kind: *k,
                 })
                 .collect();
@@ -894,6 +1022,7 @@ impl TabPlot {
                     .map(|(s, k)| Field {
                         name: s.trim().trim_start_matches("key:").into(),
                         rule: s.trim().to_owned(),
+                        origin: Origin::All,
                         kind: *k,
                     })
                     .collect()
@@ -916,10 +1045,10 @@ impl TabPlot {
         if self.job.as_ref().is_some_and(|j| j.mode == Mode::Replace) {
             ui.label(tr("正在提取所选日志…", "Extracting selected log…"));
         } else if self.using_main() {
-            close |= main.paint_split(ui, lang, t, source, self.pending_click.take());
+            close |= main.paint_split(ui, lang, t, source, self.pending_click.take(), page);
         } else if let Some(d) = self.local.as_mut() {
             let first = d.split.rows.as_ref().map_or(0, |r| r.first);
-            close |= d.paint_split(ui, lang, t, (0, first), self.pending_click.take());
+            close |= d.paint_split(ui, lang, t, (0, first), self.pending_click.take(), page);
         } else {
             ui.label(if page.line_count() == 0 {
                 tr("等待当前标签的数据", "Waiting for data in this tab")
@@ -937,6 +1066,54 @@ impl TabPlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn extract_lines(lines: &[&str], fields: Vec<Field>, mode: Mode) -> Output {
+        let mut tab = LogTabPage::live_tab(Lang::Zh);
+        tab.append_lines(lines.iter().map(|s| s.to_string()), true);
+        let rows = tab.plot_rows(Scope::All, (0, 0), true).unwrap();
+        scan(tab.plot_input(rows).unwrap(), fields, mode, mode != Mode::Append, &AtomicBool::new(false), true).unwrap()
+    }
+
+    #[test]
+    fn mixed_packet_fields_keep_source_and_physical_rows() {
+        let lines = [
+            "[18:29:33.072] ASK 03 0 3 CH ebcf 12 CE=0 Vin=19923 Iin=962 Vpa=11119 Ipa=1396 Vcoil=23859 Icoil=3130 Tcoil=78",
+            "FOD vbrg 11122 ibrg 1400 vcoil_raw 24441 vcoil 24479 icoil 3277",
+            "Ptx=15570 Prx=17697 Vcoil=24441 Icoil=3277 prx_cali=6151 Ploss=9419",
+            "[18:29:34.427] ASK 31 0 2d 4e 52 Vin=19830 Iin=803 Vpa=11107 Ipa=1386 Vcoil=23804 Icoil=3130 Tcoil=78",
+        ];
+        let out = extract_lines(&lines, vec![], Mode::Replace);
+        assert_eq!(out.fields.len(), 8);
+        let data = |key: &str| &out.channels[out.fields.iter().position(|f| f.name == key).unwrap()].points;
+        assert_eq!(*data("Vcoil"), vec![[0., 23859.], [3., 23804.]]);
+        assert_eq!(*data("Icoil"), vec![[0., 3130.], [3., 3130.]]);
+        assert_eq!(*data("Ptx"), vec![[2., 15570.]]);
+        assert_eq!(out.rows.at(3), Some(3));
+        assert!(out.catalog.unwrap().fields.iter().any(|(_,r)| r=="key:ASK"));
+        let all = Field::detected("Vcoil", "key:Vcoil");
+        let mut power = all.clone();
+        power.origin = Origin::Power;
+        let manual = extract_lines(&lines, vec![all, power], Mode::Replace);
+        assert_eq!(manual.channels[0].points.len(), 3);
+        assert_eq!(manual.channels[1].points, vec![[2., 24441.]]);
+    }
+
+    #[test]
+    fn source_locked_before_first_power_batch_keeps_real_transient() {
+        let first = extract_lines(&["ASK 03 ff Vcoil=23859 Icoil=3130"], vec![], Mode::Replace);
+        assert_eq!(first.fields[0].origin, Origin::Ask);
+        assert_eq!(first.fields.len(), 2);
+        let next = extract_lines(&[
+            "Ptx=15570 Vcoil=24441 Icoil=3277",
+            "FSK 03 ff Vcoil=25600",
+            "ASK 31 ff Vcoil=30000",
+        ], first.fields, Mode::Append);
+        assert_eq!(next.channels[0].points, vec![[2., 30000.]]);
+        assert!(next.channels[1].points.is_empty());
+        let ordinary = extract_lines(&["ASK=5 Vin=10", "Vin=11", "MASK 03 00 Vin=12"], vec![], Mode::Replace);
+        assert!(ordinary.fields.iter().all(|f| f.origin == Origin::All));
+        assert_eq!(ordinary.channels[0].points.len(), 3);
+    }
+
     #[test]
     fn tab_plot_selects_range_and_normalizes_power() {
         let mut tab = LogTabPage::live_tab(Lang::Zh);

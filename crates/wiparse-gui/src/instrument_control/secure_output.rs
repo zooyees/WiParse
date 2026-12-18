@@ -48,6 +48,11 @@ impl Destination {
     }
 
     pub(super) fn write_new(&self, bytes: &[u8], extension: &str, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<PathBuf, String> {
+        self.write_stream(extension, cancel, |file| file.write_all(bytes))
+    }
+
+    pub(super) fn write_stream(&self, extension: &str, cancel: Option<&std::sync::atomic::AtomicBool>,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<PathBuf, String> {
         #[cfg(windows)] {
             if extension.is_empty() || extension.len() > 8 || !extension.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err("AI.EVIDENCE_INVALID_EXTENSION".into());
@@ -60,7 +65,7 @@ impl Destination {
             let partial_path = self.display_dir.join(&partial);
             let directory = self.directories.last().ok_or("AI.EVIDENCE_DIRECTORY_UNAVAILABLE")?;
             let mut file = windows::create_file(directory, &partial)?;
-            file.write_all(bytes).map_err(|e| format!("AI.EVIDENCE_WRITE_FAILED: {e}; partial file may remain at {}", partial_path.display()))?;
+            write(&mut file).map_err(|e| format!("AI.EVIDENCE_WRITE_FAILED: {e}; partial file may remain at {}", partial_path.display()))?;
             file.sync_all().map_err(|e| format!("AI.EVIDENCE_SYNC_FAILED: {e}; partial file may remain at {}", partial_path.display()))?;
             if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(format!("AI.CANCELLED_BEFORE_COMMIT: partial file may remain at {}", partial_path.display()));
@@ -81,7 +86,7 @@ impl Destination {
             Ok(path)
         }
         #[cfg(not(windows))] {
-            let _ = (bytes, extension, cancel);
+            let _ = (write, extension, cancel);
             Err("AI.SECURE_ARCHIVE_UNSUPPORTED".into())
         }
     }

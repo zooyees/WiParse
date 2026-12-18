@@ -6,7 +6,7 @@ ui.show|切换主页面|tab 采用 serial、data_analysis、instruments、wavefo
 ui.panels|调整面板开关|serial、calculator、instruments、waveform 按需传布尔值|更新后的界面状态
 ui.prefs|更改界面偏好|language、theme、debug 按需提供|设置回执，可能持久化
 agent.tasks|查看工程任务或回放事件|limit 限制数量，回放携带 task_id 和 after_seq|任务摘要或该任务后续事件
-events.page|读取有限事件页|since_seq、limit 1–128，续页带 epoch|检查 gap，使用 next_seq 续读，代次变化需重新同步
+events.page|读取有限事件页|since_seq、limit 1–128，续页带 epoch|检查 gap 和 oversized_sequences，使用 next_seq 续读，代次变化需重新同步。历史最多 512 条或 8 MiB
 serial.ports|枚举串口|无参数，可能触发设备枚举|本机端口列表，不代表已连接
 serial.select|选择串口及速率|port 或 baud 至少一个，先停止监控|port、baud、monitoring，选择不会开始接收
 serial.monitor.start|开始主口接收|port 与 baud 使用已核对的端口和波特率|接收回执，再查 serial.monitor.status
@@ -72,7 +72,7 @@ instrument.disconnect|断开指定仪器|device_id 取自当前会话|断开回�
 instrument.command|提交仪器指令|device_id 和 command 对象，先确认型号与控制授权|命令回执，用同一回执的 job_session、job_id 追踪
 instrument.measure|请求仪器单次测量|device_id 取自当前会话|测量作业回执，稍后核对读数和单位
 instrument.capture|获取仪器截图|device_id 绑定目标会话|采集作业回执，完成后核对截图归属
-instrument.waveform|采集指定通道波形|device_id、channel、points|作业回执，等待采集完成
+instrument.waveform|预览指定通道波形|device_id、channel、points 正整数，默认 1000，上限 10000|accepted 表示受理，events.page 查看 original_points、returned_points 与 downsampled。完整波形用 instrument.waveform_source
 instrument.waveform_source|读取示波器源文件|device_id、dir、filename，建议 overwrite=false|核对作业结果及实际保存路径
 instrument.job.get|追踪仪表命令|job_id 为整数，MCP 必须同时传同一回执的 job_session|核对 state 和内层 ok，跨会话结果按未知处理
 ui.serial.open|打开离线串口日志|path 为已批准的本地文件|打开回执，用 serial.view 核对来源

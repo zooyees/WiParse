@@ -566,6 +566,16 @@ pub fn show_virtual_log_pane(
                 scroll_area = scroll_area.horizontal_scroll_offset(0.0);
                 pane.reset_horizontal_scroll = false;
             }
+            // Preserve manual scrolling around a sample as older rows leave the FIFO.
+            let evicted = std::mem::take(&mut pane.link.evicted);
+            if evicted > 0 && scroll_to_row.is_none() && history.is_none() && !resumed {
+                let id = ui.make_persistent_id(egui::Id::new(salt));
+                if let Some(state) = egui::scroll_area::State::load(ui.ctx(), id) {
+                    scroll_area = scroll_area.vertical_scroll_offset(
+                        (state.offset.y - evicted as f32 * line_h).max(0.0),
+                    );
+                }
+            }
             if let Some(row) = scroll_to_row {
                 let h_off = current_hit
                     .filter(|(hit_row, _, _)| *hit_row == row)
@@ -892,12 +902,21 @@ pub fn show_virtual_log_pane(
     );
     for (top, bottom, row) in gutter_rows {
         let y = (top + bottom) * 0.5;
-        ui.painter().with_clip_rect(gutter_clip).text(
+        let selected = linked && pane.link.selected == Some(base + row);
+        let gutter = ui.painter().with_clip_rect(gutter_clip);
+        if selected {
+            let mark = Rect::from_min_max(
+                Pos2::new(gutter_clip.left(), top), Pos2::new(gutter_clip.right(), bottom),
+            );
+            gutter.rect_filled(mark, 0., t.accent_soft);
+            gutter.rect_filled(Rect::from_min_size(mark.min, Vec2::new(3., mark.height())), 0., t.accent);
+        }
+        gutter.text(
             Pos2::new(gutter_clip.right() - 4.0, y),
             Align2::RIGHT_CENTER,
             format!("{}", base + row + 1),
             FontId::monospace(pane.font_size),
-            t.text_muted,
+            if selected { t.accent } else { t.text_muted },
         );
     }
     if live {
@@ -1258,13 +1277,22 @@ pub fn show_virtual_search_pane<S: LogStore + ?Sized>(
                 return;
             }
 
-            egui::ScrollArea::both()
+            let mut results = egui::ScrollArea::both()
                 .id_salt(salt)
                 .auto_shrink([false, false])
                 .drag_to_scroll(false)
                 .max_width(viewport_rect.width())
                 .max_height(viewport_rect.height())
-                .animated(false)
+                .animated(false);
+            if let Some(index) = selection.link.reveal.take()
+                .and_then(|r| r.checked_sub(base))
+                .and_then(|r| search_map.binary_search(&r).ok())
+            {
+                results = results.vertical_scroll_offset(
+                    vertical_offset_for_row(index, line_h, viewport_rect.height()),
+                );
+            }
+            results
                 .show(ui, |ui| {
                     let total_h = search_map.len() as f32 * line_h;
                     // Keep the last result row above the horizontal scrollbar so

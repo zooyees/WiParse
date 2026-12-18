@@ -227,7 +227,18 @@ fn split_pointer() {
     b.frame(&ctx, vec![Event::PointerMoved(q)]);
     assert_eq!(b.data.probe().unwrap().0, 3);
     assert_eq!(b.data.probe().unwrap().2[1], None);
-    println!("hover X=3 missing current remains empty");
+    let card = |i: usize| -> (Option<(usize, f64)>, String) {
+        ctx.data(|d| d.get_temp(Id::new(("split-card-readout", i)))).unwrap()
+    };
+    assert_eq!(card(1), (Some((2, 1240.)), "~1240".into()));
+    b.frame(&ctx, vec![button(q, true)]);
+    b.frame(&ctx, vec![button(q, false)]);
+    b.frame(&ctx, vec![Event::PointerGone]);
+    assert_eq!(b.data.split_row(), Some(3));
+    assert_eq!(b.serial.tabs[0].revealed_row(), Some(3));
+    assert_eq!(card(0), (Some((3, 4830.)), "4830".into()));
+    assert_eq!(card(1), (Some((2, 1240.)), "~1240".into()));
+    println!("X=3 kept line 4, VIN=4830 exact, I=~1240 from X=2, raw I remains missing");
     let old = b.data.split_row();
     b.serial.tabs.push(LogTabPage::live_tab(Lang::Zh));
     b.serial.active_tab = 1;
@@ -346,6 +357,116 @@ fn fixture_file(n: usize) -> LogTabPage {
     assert_eq!(tab.line_count(), n);
     tab
 }
+fn assert_plot_reveal(b: &Bench, ctx: &Context, absolute: usize) {
+    let tab = &b.serial.tabs[b.serial.active_tab];
+    assert_eq!(tab.revealed_row(), Some(absolute));
+    let p = line(ctx, absolute);
+    let (_, clip, h, _, _): (Rect, Rect, f32, f32, usize) =
+        ctx.data(|d| d.get_temp(Id::new("split-log"))).unwrap();
+    assert!((p.y - clip.center().y).abs() < h, "target={p:?}, clip={clip:?}");
+    println!("visible centred original line={} y={} middle={}", absolute+1, p.y, clip.center().y);
+}
+
+#[test]
+#[ignore = "isolated"]
+fn split_reverse_pointer() {
+    let mut b = Bench::new(2);
+    let ctx = Context::default();
+    crate::fonts::install_cjk_fonts(&ctx);
+    b.serial.split_open = true;
+    b.add(5020);
+    for _ in 0..5 { b.frame(&ctx, vec![]); }
+    let graph = rect(&ctx, "split-graph");
+    // X0 starts at absolute row 20. The pointer stays in the channel gutter gap
+    // between traces, so this also tests picking frames without a nearby point.
+    let p = pos2(graph.left() + graph.width() * 731.5 / 5000., graph.center().y);
+    b.frame(&ctx, vec![Event::PointerMoved(p)]);
+    assert_eq!(b.serial.tabs[0].revealed_row(), None);
+    b.frame(&ctx, vec![button(p, true)]);
+    b.add(160);
+    b.frame(&ctx, vec![button(p, false)]);
+    for _ in 0..4 { b.frame(&ctx, vec![]); }
+    assert_eq!(b.data.split_row(), Some(751));
+    assert_plot_reveal(&b, &ctx, 751);
+    b.add(41);
+    for _ in 0..3 { b.frame(&ctx, vec![]); }
+    assert_plot_reveal(&b, &ctx, 751);
+    let next = rect(&ctx, "split-next").center();
+    b.frame(&ctx, vec![Event::PointerMoved(next),button(next,true)]);
+    b.frame(&ctx, vec![button(next,false)]);
+    b.frame(&ctx, vec![]);
+    assert_plot_reveal(&b, &ctx, 752);
+    let follow = rect(&ctx, "split-follow").center();
+    b.frame(&ctx, vec![Event::PointerMoved(follow),button(follow,true)]);
+    b.frame(&ctx, vec![button(follow,false)]);
+    for _ in 0..3 { b.frame(&ctx, vec![]); }
+    assert_eq!(b.serial.tabs[0].revealed_row(), None);
+    assert!(b.data.split_row().is_none());
+    line(&ctx, b.serial.live_abs_len()-1);
+    let full = rect(&ctx, "split-full").center();
+    b.frame(&ctx, vec![Event::PointerMoved(full),button(full,true)]);
+    b.frame(&ctx, vec![button(full,false)]);
+    b.frame(&ctx, vec![]);
+    let g = rect(&ctx, "split-graph");
+    let old = pos2(g.left()+1., g.center().y);
+    b.frame(&ctx, vec![Event::PointerMoved(old),button(old,true)]);
+    b.frame(&ctx, vec![button(old,false)]);
+    b.frame(&ctx, vec![]);
+    assert!(b.serial.tabs[0].revealed_row().is_none(), "expired must not clamp");
+    assert!(b.data.split_row().is_none());
+}
+
+#[test]
+#[ignore = "isolated"]
+fn split_origin_pointer() {
+    let mut b = Bench::new(2);
+    b.data = DataAnalysisPanel::new(&AppConfig::default());
+    let ctx = Context::default();
+    crate::fonts::install_cjk_fonts(&ctx);
+    b.serial.tabs.push(LogTabPage::live_tab(Lang::Zh));
+    b.serial.active_tab = 1;
+    b.serial.split_open = true;
+    b.serial.tabs[1].append_lines(["ASK 03 0 3 CH ebcf 12 Vcoil=23859".into()], true);
+    let draw = |b: &mut Bench| {
+        for _ in 0..8 {
+            b.frame(&ctx, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let click = |b: &mut Bench, p: Pos2| {
+        b.frame(&ctx, vec![Event::PointerMoved(p), button(p, true)]);
+        b.frame(&ctx, vec![button(p, false)]);
+        draw(b);
+    };
+    draw(&mut b);
+    let wait = |b: &mut Bench, expect| {
+        let start = std::time::Instant::now();
+        loop {
+            draw(b);
+            if b.serial.tab_plot.chart().is_some_and(|d| d.metrics().0 == 3 && d.test_hit(1) == expect) { break; }
+            assert!(start.elapsed().as_secs() < 5, "did not reach {expect:?}");
+        }
+    };
+    let started = std::time::Instant::now();
+    while b.serial.tab_plot.chart().is_none() {
+        draw(&mut b);
+        assert!(started.elapsed().as_secs() < 5);
+    }
+    b.serial.tabs[1].append_lines(["Ptx=15570 Vcoil=24441".into(), "ASK 31 0 2d Vcoil=23804".into()], true);
+    wait(&mut b, None);
+    assert_eq!(b.serial.tab_plot.chart().unwrap().test_hit(2), Some(23804.));
+    for (choice, expected) in [("All", Some(24441.)), ("ASK", None)] {
+        click(&mut b, rect(&ctx, "plot-select").center());
+        let picker: Rect = ctx.data(|d| d.get_temp(Id::new(("plot-origin-picker", 0usize)))).unwrap();
+        click(&mut b, picker.center());
+        let option: Rect = ctx.data(|d| d.get_temp(Id::new(("plot-origin", 0usize, choice)))).unwrap();
+        click(&mut b, option.center());
+        click(&mut b, rect(&ctx, "plot-apply").center());
+        wait(&mut b, expected);
+        println!("live append and source selection {choice} row 2 = {expected:?}");
+    }
+}
+
 #[test]
 #[ignore = "isolated"]
 fn split_tab_pointer() {
@@ -384,6 +505,13 @@ fn split_tab_pointer() {
     let chart = b.serial.tab_plot.chart().unwrap();
     assert_eq!(chart.test_hit(0), Some(5100.));
     assert_eq!(chart.test_hit(5399), Some((5100 + 5399 % 151) as f64));
+    for _ in 0..3 { b.frame(&ctx, vec![]); }
+    let graph = rect(&ctx, "split-graph");
+    let p = pos2(graph.left()+graph.width()*331.5/5400., graph.center().y);
+    click(&mut b, p);
+    for _ in 0..4 { b.frame(&ctx, vec![]); }
+    assert_plot_reveal(&b, &ctx, 331);
+    assert_eq!(b.serial.tab_plot.chart().unwrap().split_row(),Some(331));
     click(&mut b, rect(&ctx, "plot-select").center());
     for _ in 0..5 {
         b.frame(&ctx, vec![])
@@ -455,6 +583,11 @@ fn split_tab_pointer() {
         b.frame(&ctx, vec![])
     }
     assert_eq!(b.serial.tab_plot.chart().unwrap().metrics().0, 3);
+    let graph = rect(&ctx, "split-graph");
+    click(&mut b, pos2(graph.left()+graph.width()/6.,graph.center().y));
+    b.frame(&ctx, vec![]);
+    assert_eq!(b.serial.tabs[2].revealed_row(), Some(1));
+    assert!(b.serial.tabs[2].plot_rows(crate::log_tab::plot::Scope::Selection, (0,0), true).is_ok());
     click(&mut b, line(&ctx, 2));
     assert_eq!(b.serial.tab_plot.chart().unwrap().split_row(), Some(2));
     assert_eq!(b.serial.tab_plot.chart().unwrap().probe().unwrap().0, 1);
@@ -779,4 +912,91 @@ mod native {
             assert!(check.join(format!("{name}.png")).is_file());
         }
     }
+}
+
+#[test]
+#[ignore = "isolated simulated scope and serial input"]
+fn scope_preview_during_serial_analysis() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let mut b = Bench::new(4);
+    b.serial.split_open = true;
+    let (tx, rx) = bounded(401);
+    b.serial.rx = Some(rx);
+    b.serial.monitoring = true;
+    let ctx = Context::default();
+    let api = crate::backend::ApiBridge::new();
+    let bus = api.events.clone();
+    let stream = bus.subscribe(0).unwrap();
+    let mut panel = crate::instrument_control::InstrumentControlPanel::new(&AppConfig::default());
+    let conn = panel.api_connect(&json!({"resource":"DEMO::Oscilloscope",
+        "kind":wiparse_core::instrument::InstrumentKind::Oscilloscope}), Lang::Zh);
+    assert!(conn.ok);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while panel.first_oscilloscope_id().is_none() {
+        panel.pump_with_bus(&ctx, Some(&bus));
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let id = panel.first_oscilloscope_id().unwrap();
+    let start = Instant::now();
+    let mut published = 0;
+    for batch in 0..30 {
+        let reply = panel.api_waveform(&json!({"device_id":id,"channel":1,"points":64}));
+        assert!(reply.ok, "{:?}", reply.error);
+        assert_eq!(reply.data["points"],64);
+        for i in batch * 400..batch * 400 + 400 {
+            tx.try_send(SerialEvent::Line(row(i))).unwrap();
+        }
+        while !tx.is_empty() { b.serial.drain_events_with_bus(true, Some(&api)); }
+        while b.serial.poll_analysis(&mut b.data, Lang::Zh) {}
+        b.frame(&ctx, vec![]);
+        let mut done = false;
+        while !done {
+            panel.pump_with_bus(&ctx, Some(&bus));
+            for line in stream.try_iter() {
+                let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if msg["type"] == "serial.line" { published += 1; }
+                if msg["type"] == "instrument.waveform" {
+                    let data = &msg["data"];
+                    assert_eq!(data["device_id"], id);
+                    assert_eq!(data["returned_points"],64);
+                    assert_eq!(data["downsampled"],true);
+                    done = true;
+                }
+            }
+            assert!(Instant::now() < deadline, "no waveform for batch {batch}");
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(b.data.metrics().0, 12_000);
+    assert_eq!(b.data.test_hit(11999), Some((4800 + 11999 % 30 * 10) as f64));
+    assert_eq!(published, 12000);
+    let dir = tempfile::tempdir().unwrap();
+    let accepted = panel.api_waveform_source(&json!({"device_id":id,"dir":dir.path()}));
+    assert!(accepted.ok, "{:?}", accepted.error);
+    assert!(!panel.api_waveform(&json!({"device_id":id,"points":64})).ok);
+    for i in 12000..12400 {
+        tx.try_send(SerialEvent::Line(row(i))).unwrap();
+    }
+    while !tx.is_empty() { b.serial.drain_events_with_bus(true, Some(&api)); }
+    while b.serial.poll_analysis(&mut b.data, Lang::Zh) {}
+    loop {
+        panel.pump_with_bus(&ctx, Some(&bus));
+        let job = panel.api_job_get(&accepted.data);
+        if job.data["state"] == "completed" {
+            assert_eq!(job.data["ok"], true, "{}", job.data);
+            let detail = &job.data["detail"];
+            let saved = std::fs::metadata(detail["path"].as_str().unwrap()).unwrap();
+            assert!(saved.len() > 0);
+            assert_eq!(detail["bytes"], saved.len());
+            println!("demo_source_saved_bytes={}", saved.len());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(b.data.metrics().0, 12400);
+    assert_eq!(b.data.test_hit(12399), Some((4800 + 12399 % 30 * 10) as f64));
+    println!("demo_previews=30 serial_lines={} elapsed_ms={}", b.data.metrics().0, start.elapsed().as_millis());
 }

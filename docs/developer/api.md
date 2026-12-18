@@ -626,7 +626,7 @@ Action disabled by WIPARSE_MCP_READ_ONLY.
 
 **输入**　since_seq、limit 1–128，续页带 epoch
 
-**结果**　检查 gap，使用 next_seq 续读，代次变化需重新同步
+**结果**　检查 gap 和 oversized_sequences，使用 next_seq 续读，代次变化需重新同步。历史最多 512 条或 8 MiB
 
 宿主说明
 
@@ -1001,13 +1001,13 @@ Action disabled by WIPARSE_MCP_READ_ONLY.
 }
 ~~~
 
-## instrument.waveform · 采集指定通道波形
+## instrument.waveform · 预览指定通道波形
 
 桌面 · wiparse_action
 
-**输入**　device_id、channel、points
+**输入**　device_id、channel、points 正整数，默认 1000，上限 10000
 
-**结果**　作业回执，等待采集完成
+**结果**　accepted 表示受理，events.page 查看 original_points、returned_points 与 downsampled。完整波形用 instrument.waveform_source
 
 只读限制
 
@@ -1037,7 +1037,10 @@ Action disabled by WIPARSE_MCP_READ_ONLY.
       "type": "integer",
       "examples": [
         1000
-      ]
+      ],
+      "minimum": 1,
+      "default": 1000,
+      "description": "预览上限，超过 10000 按 10000 处理"
     }
   },
   "required": [

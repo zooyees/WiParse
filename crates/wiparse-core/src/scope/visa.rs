@@ -1,7 +1,7 @@
 //! Runtime NI-VISA / TekVISA bindings via `visa64.dll` / `visa32.dll` (no link-time dep).
 
 use libloading::Library;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::io::{self, Read, Write};
 use std::ptr;
 use std::sync::Arc;
@@ -255,13 +255,13 @@ impl VisaApi {
         if status >= VI_SUCCESS {
             return Ok(());
         }
-        let mut buf = [0i8; 256];
+        let mut buf = [0u8; 256];
         if let Some(desc) = self.status_desc {
             unsafe {
-                desc(session, status, buf.as_mut_ptr());
+                desc(session, status, buf.as_mut_ptr().cast());
             }
         }
-        let raw = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_bytes();
+        let raw = buf.split(|&b| b == 0).next().unwrap_or_default();
         let desc = decode_status_desc(raw);
         let msg = if desc.is_empty() {
             status_label(status).to_string()
@@ -298,14 +298,14 @@ impl ResourceManager {
         let c_expr = CString::new(expr).map_err(|e| VisaError::Io(e.to_string()))?;
         let mut find_list = 0;
         let mut count = 0u32;
-        let mut buf = [0i8; VI_FIND_BUFLEN];
+        let mut buf = [0u8; VI_FIND_BUFLEN];
         let st = unsafe {
             (self.api.find_rsrc)(
                 self.session,
                 c_expr.as_ptr(),
                 &mut find_list,
                 &mut count,
-                buf.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
             )
         };
         if st < 0 {
@@ -314,14 +314,18 @@ impl ResourceManager {
         }
         let mut out = Vec::new();
         if count > 0 {
-            out.push(unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() });
+            if let Some(end) = buf.iter().position(|&b| b == 0) {
+                out.push(String::from_utf8_lossy(&buf[..end]).into_owned());
+            }
             for _ in 1..count {
-                let mut next = [0i8; VI_FIND_BUFLEN];
-                let st = unsafe { (self.api.find_next)(find_list, next.as_mut_ptr()) };
+                let mut next = [0u8; VI_FIND_BUFLEN];
+                let st = unsafe { (self.api.find_next)(find_list, next.as_mut_ptr().cast()) };
                 if st < 0 {
                     break;
                 }
-                out.push(unsafe { CStr::from_ptr(next.as_ptr()).to_string_lossy().into_owned() });
+                if let Some(end) = next.iter().position(|&b| b == 0) {
+                    out.push(String::from_utf8_lossy(&next[..end]).into_owned());
+                }
             }
         }
         let _ = unsafe { (self.api.close)(find_list) };
@@ -473,9 +477,17 @@ impl Instrument {
 
     pub fn read_bytes(&self, max: usize) -> Result<Vec<u8>, VisaError> {
         self.ensure_connected()?;
-        let mut buf = vec![0u8; max];
+        if max > Self::MAX_RAW_READ_BYTES {
+            return Err(VisaError::Io("VISA read exceeds buffer limit".into()));
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(max).map_err(|_| VisaError::Io("VISA read buffer allocation failed".into()))?;
+        buf.resize(max, 0u8);
         let mut ret = 0;
         let st = unsafe { (self.api.read)(self.session, buf.as_mut_ptr(), max as u32, &mut ret) };
+        if ret as usize > buf.len() {
+            return Err(VisaError::Io("VISA returned invalid byte count".into()));
+        }
         // PyVISA often returns VI_ERROR_TMO with retCount > 0 for terminated reads.
         if st < 0 {
             if ret > 0 && st == VI_ERROR_TMO {
@@ -542,6 +554,8 @@ impl Instrument {
                             Self::MAX_RAW_READ_BYTES / (1024 * 1024)
                         )));
                     }
+                    all.try_reserve(chunk.len()).map_err(|_| VisaError::Io(
+                        "VISA binary buffer allocation failed".into()))?;
                     all.extend_from_slice(&chunk);
                     if done(&all) {
                         break;
@@ -581,6 +595,13 @@ impl Instrument {
                     }
                 }
             }
+        }
+        // Do not pass partial waveform data on to the decoder after timeouts.
+        // Keep the established HARDCopy exception for a complete embedded PNG.
+        if ieee_block_header_offset(&all).is_some() && !ieee_block_complete(&all)
+            && !png_complete(parse_ieee_block(&all))
+        {
+            return Err(VisaError::Io(format!("incomplete IEEE block ({} bytes received)", all.len())));
         }
         Ok(all)
     }
